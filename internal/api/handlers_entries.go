@@ -33,10 +33,27 @@ type createEntryPayload struct {
 	Tags           []string              `json:"tags"`
 	EntityIDs      []string              `json:"entity_ids"`
 	SharedEventID  *string               `json:"shared_event_id"`
-	Links          []archive.RecordLink  `json:"links"`
-	Sources        []archive.SourceRef   `json:"sources"`
-	ExternalID     *string               `json:"external_id"`
-	Extensions     map[string]any        `json:"extensions"`
+	Links          []archive.RecordLink    `json:"links"`
+	Sources        []archive.SourceRef     `json:"sources"`
+	Media          []archive.MediaManifest `json:"media"`
+	ExternalID     *string                 `json:"external_id"`
+	Extensions     map[string]any          `json:"extensions"`
+}
+
+func serverDraftedBy(p *auth.Principal) *string {
+	if p == nil || p.TokenKind == "session" || p.TokenKind == "nip98" {
+		return nil
+	}
+	prefix := "agent"
+	if p.TokenKind == "peer_app" {
+		prefix = "importer"
+	}
+	lbl := strings.TrimSpace(p.TokenLabel)
+	if lbl == "" {
+		lbl = p.TokenID
+	}
+	v := prefix + ":" + lbl
+	return &v
 }
 
 func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
@@ -190,7 +207,7 @@ func (s *Server) handleCreateEntry(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, err)
 		return
 	}
-	manifest, st, _, err := s.createEntryOnDiskAndDB(r.Context(), acc, p, req, nil)
+	manifest, st, _, err := s.createEntryOnDiskAndDB(r.Context(), acc, p, req, serverDraftedBy(p))
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -237,6 +254,10 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 		req.Times.RecordedUTC = nowStr
 	}
 
+	mediaList := req.Media
+	if mediaList == nil {
+		mediaList = []archive.MediaManifest{}
+	}
 	m := archive.EntryManifest{
 		ArchiveID: acc.ArchiveID,
 		Revision: archive.RevisionInfo{
@@ -260,7 +281,7 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 		SharedEventID:  req.SharedEventID,
 		Links:          req.Links,
 		Sources:        req.Sources,
-		Media:          []archive.MediaManifest{},
+		Media:          mediaList,
 		ExternalID:     req.ExternalID,
 		Extensions:     req.Extensions,
 	}
@@ -323,6 +344,7 @@ func (s *Server) handleGetEntry(w http.ResponseWriter, r *http.Request, p *auth.
 		return
 	}
 	entryID := r.PathValue("id")
+	defer s.locker.Lock(entryID)()
 	nowStr := s.now().Format(time.RFC3339)
 	visCond, visArgs := visibleEntryWhere("e", p, nowStr, "all")
 
@@ -409,6 +431,170 @@ func (s *Server) handleGetEntry(w http.ResponseWriter, r *http.Request, p *auth.
 	})
 }
 
+type visibleEntryMeta struct {
+	Relpath    string
+	OwnerUID   string
+	Visibility string
+	CurrentRev int
+	SHA256     string
+}
+
+func (s *Server) loadVisibleEntry(ctx context.Context, archiveID, entryID string, p *auth.Principal, deletedOnly bool) (visibleEntryMeta, error) {
+	mode := "active"
+	if deletedOnly {
+		mode = "deleted"
+	}
+	nowStr := s.now().Format(time.RFC3339)
+	visCond, visArgs := visibleEntryAccessWhere("e", p, nowStr, "all", mode)
+	var meta visibleEntryMeta
+	query := fmt.Sprintf(
+		`SELECT e.manifest_relpath, e.owner_user_id, e.visibility, e.current_revision, e.manifest_sha256
+		   FROM entries e
+		  WHERE e.archive_id = ? AND e.id = ? AND %s`,
+		visCond,
+	)
+	args := append([]any{archiveID, entryID}, visArgs...)
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(&meta.Relpath, &meta.OwnerUID, &meta.Visibility, &meta.CurrentRev, &meta.SHA256)
+	if errors.Is(err, sql.ErrNoRows) {
+		return visibleEntryMeta{}, auth.ErrNotFound
+	}
+	if err != nil {
+		return visibleEntryMeta{}, err
+	}
+	return meta, nil
+}
+
+func (s *Server) reviseEntryCore(
+	ctx context.Context,
+	acc archiveAccess,
+	p *auth.Principal,
+	entryID string,
+	expectedRev int,
+	expectedSHA string,
+	body []byte,
+	rawFields map[string]json.RawMessage,
+	draftedBy *string,
+) (archive.EntryManifest, error) {
+	meta, err := s.loadVisibleEntry(ctx, acc.ArchiveID, entryID, p, false)
+	if err != nil {
+		return archive.EntryManifest{}, err
+	}
+	if expectedSHA != "" {
+		if !strings.EqualFold(expectedSHA, meta.SHA256) {
+			return archive.EntryManifest{}, fmt.Errorf("%w: If-Match manifest hash mismatch", archive.ErrConflict)
+		}
+		expectedRev = meta.CurrentRev
+	}
+
+	isOwner := meta.OwnerUID == p.UserID
+	if !isOwner {
+		// SCHEMA.md §2: non-owner contributor/owner on a visible family entry may ONLY correct transcripts.
+		if meta.Visibility != "family" && meta.Visibility != "public" {
+			return archive.EntryManifest{}, auth.ErrNotFound
+		}
+		for k := range rawFields {
+			if k != "expected_revision" && k != "transcript_corrections" {
+				return archive.EntryManifest{}, fmt.Errorf("%w: only the owner may edit %q", auth.ErrForbidden, k)
+			}
+		}
+	}
+
+	archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
+	absPath := filepath.Join(archDir, filepath.FromSlash(meta.Relpath))
+	entryDir := filepath.Dir(absPath)
+	rawCur, err := os.ReadFile(absPath)
+	if err != nil {
+		return archive.EntryManifest{}, err
+	}
+	var next archive.EntryManifest
+	if err := archive.DecodeJSONUseNumber(rawCur, &next); err != nil {
+		return archive.EntryManifest{}, err
+	}
+
+	if err := s.applyEntryPatch(&next, body, rawFields); err != nil {
+		return archive.EntryManifest{}, err
+	}
+	if len(next.TranscriptCorrections) > 0 {
+		mediaSet := make(map[string]bool, len(next.Media))
+		for _, med := range next.Media {
+			mediaSet[med.ID] = true
+		}
+		for mid := range next.TranscriptCorrections {
+			if !mediaSet[mid] {
+				return archive.EntryManifest{}, fmt.Errorf("%w: transcript_corrections key %q does not match any media ID on entry", auth.ErrValidation, mid)
+			}
+		}
+	}
+	if !p.AllowsVisibility(next.Visibility) {
+		return archive.EntryManifest{}, auth.ErrForbidden
+	}
+	// Never widen visibility via PATCH or Draft Done (use POST /share for widening).
+	if !isNarrowerOrSameVisibility(meta.Visibility, next.Visibility) {
+		return archive.EntryManifest{}, fmt.Errorf("%w: widening visibility requires POST /share", auth.ErrValidation)
+	}
+	if err := s.validateEntryRefs(ctx, acc.ArchiveID, p.UserID, next.Visibility, next.AuthorEntityID, next.EntityIDs, next.SharedEventID); err != nil {
+		return archive.EntryManifest{}, err
+	}
+	nowStr := s.now().Format(time.RFC3339)
+	next.Revision.CreatedUTC = nowStr
+	next.Revision.CreatedByUsername = p.Username
+	next.Revision.DraftedBy = draftedBy
+
+	newSHA, err := archive.ReviseEntry(entryDir, next, expectedRev)
+	if err != nil {
+		return archive.EntryManifest{}, err
+	}
+
+	narrowedFromWider := false
+	if next.Visibility != meta.Visibility {
+		movedDir, err := archive.MoveEntryForVisibility(archDir, entryDir, next.Visibility, next.OwnerUsername)
+		if err != nil {
+			return archive.EntryManifest{}, err
+		}
+		entryDir = movedDir
+		if (meta.Visibility == "family" || meta.Visibility == "public") && (next.Visibility == "private" || next.Visibility == "after_death") {
+			narrowedFromWider = true
+		}
+	}
+
+	rawNew, err := os.ReadFile(filepath.Join(entryDir, "entry.json"))
+	if err != nil {
+		return archive.EntryManifest{}, err
+	}
+	_ = archive.DecodeJSONUseNumber(rawNew, &next)
+	var st archive.EntryState
+	if rawSt, err := os.ReadFile(filepath.Join(entryDir, "entry.state.json")); err == nil {
+		_ = archive.DecodeJSONUseNumber(rawSt, &st)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return archive.EntryManifest{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := s.indexEntryInTx(ctx, tx, acc.ArchiveID, archDir, entryDir, next, st, newSHA, meta.OwnerUID, p.UserID); err != nil {
+		return archive.EntryManifest{}, err
+	}
+	if narrowedFromWider {
+		remSeq, err := db.NextChangeSeq(ctx, tx)
+		if err != nil {
+			return archive.EntryManifest{}, err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO entry_removals (change_seq, entry_id, archive_id, owner_user_id, was_visibility, reason, removed_utc)
+			 VALUES (?, ?, ?, ?, ?, 'narrowed', ?)`,
+			remSeq, entryID, acc.ArchiveID, meta.OwnerUID, meta.Visibility, nowStr,
+		); err != nil {
+			return archive.EntryManifest{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return archive.EntryManifest{}, err
+	}
+	return next, nil
+}
+
 func (s *Server) handlePatchEntry(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
 	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
 	if err != nil {
@@ -425,133 +611,16 @@ func (s *Server) handlePatchEntry(w http.ResponseWriter, r *http.Request, p *aut
 		s.writeError(w, err)
 		return
 	}
-	expectedRev := extractExpectedRevision(r, rawFields)
-	if expectedRev <= 0 {
-		s.writeError(w, fmt.Errorf("%w: expected_revision is required", auth.ErrValidation))
+	expectedRev, expectedSHA := extractExpectedCondition(r, rawFields)
+	if expectedRev <= 0 && expectedSHA == "" {
+		s.writeError(w, fmt.Errorf("%w: expected_revision or If-Match is required", auth.ErrValidation))
 		return
 	}
 
 	entryID := r.PathValue("id")
-	nowStr := s.now().Format(time.RFC3339)
-	visCond, visArgs := visibleEntryWhere("e", p, nowStr, "all")
-	var relpath, ownerUID, curVis string
-	var curRev int
-	query := fmt.Sprintf(`SELECT e.manifest_relpath, e.owner_user_id, e.visibility, e.current_revision FROM entries e WHERE e.archive_id = ? AND e.id = ? AND %s`, visCond)
-	args := append([]any{acc.ArchiveID, entryID}, visArgs...)
-	if err := s.db.QueryRowContext(r.Context(), query, args...).Scan(&relpath, &ownerUID, &curVis, &curRev); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			s.writeError(w, auth.ErrNotFound)
-			return
-		}
-		s.writeError(w, err)
-		return
-	}
-
-	isOwner := ownerUID == p.UserID
-	if !isOwner {
-		// SCHEMA.md §2: non-owner contributor/owner on a visible family entry may ONLY correct transcripts.
-		if curVis != "family" && curVis != "public" {
-			s.writeError(w, auth.ErrForbidden)
-			return
-		}
-		for k := range rawFields {
-			if k != "expected_revision" && k != "transcript_corrections" {
-				s.writeError(w, fmt.Errorf("%w: only the owner may edit %q", auth.ErrForbidden, k))
-				return
-			}
-		}
-	}
-
-	absPath := filepath.Join(s.cfg.DataDir, "archives", acc.Slug, filepath.FromSlash(relpath))
-	entryDir := filepath.Dir(absPath)
-	rawCur, err := os.ReadFile(absPath)
+	defer s.locker.Lock(entryID)()
+	next, err := s.reviseEntryCore(r.Context(), acc, p, entryID, expectedRev, expectedSHA, body, rawFields, serverDraftedBy(p))
 	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-	var next archive.EntryManifest
-	if err := json.Unmarshal(rawCur, &next); err != nil {
-		s.writeError(w, err)
-		return
-	}
-
-	// Apply requested patches onto next.
-	if err := s.applyEntryPatch(&next, body, rawFields); err != nil {
-		s.writeError(w, err)
-		return
-	}
-	// Never widen visibility via PATCH (use /share for widening).
-	if isNarrowerOrSameVisibility(curVis, next.Visibility) == false {
-		s.writeError(w, fmt.Errorf("%w: widening visibility requires POST /share", auth.ErrValidation))
-		return
-	}
-	if err := s.validateEntryRefs(r.Context(), acc.ArchiveID, p.UserID, next.Visibility, next.AuthorEntityID, next.EntityIDs, next.SharedEventID); err != nil {
-		s.writeError(w, err)
-		return
-	}
-	next.Revision.CreatedUTC = nowStr
-	next.Revision.CreatedByUsername = p.Username
-	next.Revision.DraftedBy = nil
-
-	newSHA, err := archive.ReviseEntry(entryDir, next, expectedRev)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-
-	archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
-	narrowedFromWider := false
-	if next.Visibility != curVis {
-		movedDir, err := archive.MoveEntryForVisibility(archDir, entryDir, next.Visibility, next.OwnerUsername)
-		if err != nil {
-			s.writeError(w, err)
-			return
-		}
-		entryDir = movedDir
-		if (curVis == "family" || curVis == "public") && (next.Visibility == "private" || next.Visibility == "after_death") {
-			narrowedFromWider = true
-		}
-	}
-
-	// Reload manifest & state and re-index row in SQLite.
-	rawNew, err := os.ReadFile(filepath.Join(entryDir, "entry.json"))
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-	_ = json.Unmarshal(rawNew, &next)
-	var st archive.EntryState
-	if rawSt, err := os.ReadFile(filepath.Join(entryDir, "entry.state.json")); err == nil {
-		_ = json.Unmarshal(rawSt, &st)
-	}
-
-	tx, err := s.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if err := s.indexEntryInTx(r.Context(), tx, acc.ArchiveID, archDir, entryDir, next, st, newSHA, ownerUID, p.UserID); err != nil {
-		s.writeError(w, err)
-		return
-	}
-	if narrowedFromWider {
-		remSeq, err := db.NextChangeSeq(r.Context(), tx)
-		if err != nil {
-			s.writeError(w, err)
-			return
-		}
-		if _, err := tx.ExecContext(r.Context(),
-			`INSERT INTO entry_removals (change_seq, entry_id, archive_id, owner_user_id, was_visibility, reason, removed_utc)
-			 VALUES (?, ?, ?, ?, ?, 'narrowed', ?)`,
-			remSeq, entryID, acc.ArchiveID, ownerUID, curVis, nowStr,
-		); err != nil {
-			s.writeError(w, err)
-			return
-		}
-	}
-	if err := tx.Commit(); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -569,39 +638,50 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request, p *au
 		return
 	}
 	entryID := r.PathValue("id")
-	var relpath, ownerUID, vis string
-	var delUTC sql.NullString
-	err = s.db.QueryRowContext(r.Context(),
-		`SELECT manifest_relpath, owner_user_id, visibility, deleted_utc FROM entries WHERE archive_id = ? AND id = ?`,
-		acc.ArchiveID, entryID,
-	).Scan(&relpath, &ownerUID, &vis, &delUTC)
-	if errors.Is(err, sql.ErrNoRows) {
-		s.writeError(w, auth.ErrNotFound)
-		return
-	}
+	defer s.locker.Lock(entryID)()
+	meta, err := s.loadVisibleEntry(r.Context(), acc.ArchiveID, entryID, p, false)
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
-	if ownerUID != p.UserID {
+	if meta.OwnerUID != p.UserID {
 		s.writeError(w, auth.ErrForbidden)
 		return
 	}
 
-	absManifest := filepath.Join(s.cfg.DataDir, "archives", acc.Slug, filepath.FromSlash(relpath))
+	absManifest := filepath.Join(s.cfg.DataDir, "archives", acc.Slug, filepath.FromSlash(meta.Relpath))
 	entryDir := filepath.Dir(absManifest)
 	nowStr := s.now().Format(time.RFC3339)
 
-	tx, err := s.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	hard := r.URL.Query().Get("hard") == "true"
 	if hard {
+		// Atomic hard delete: move out of indexed tree to .trash-<id> before DB commit,
+		// remove any drafts targeting this entry, commit, then delete trashDir.
+		trashDir := filepath.Join(filepath.Dir(entryDir), ".trash-"+entryID)
+		_ = os.RemoveAll(trashDir)
+		if err := os.Rename(entryDir, trashDir); err != nil {
+			s.writeError(w, err)
+			return
+		}
+		movedToTrash := true
+		defer func() {
+			if movedToTrash {
+				_ = os.Rename(trashDir, entryDir)
+			}
+		}()
+
+		tx, err := s.db.BeginTx(r.Context(), nil)
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+		defer func() { _ = tx.Rollback() }()
+
 		if _, err := tx.ExecContext(r.Context(), `DELETE FROM entries_fts WHERE entry_id = ?`, entryID); err != nil {
+			s.writeError(w, err)
+			return
+		}
+		if _, err := tx.ExecContext(r.Context(), `DELETE FROM drafts WHERE target_id = ? AND archive_id = ?`, entryID, acc.ArchiveID); err != nil {
 			s.writeError(w, err)
 			return
 		}
@@ -617,7 +697,7 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request, p *au
 		if _, err := tx.ExecContext(r.Context(),
 			`INSERT INTO entry_removals (change_seq, entry_id, archive_id, owner_user_id, was_visibility, reason, removed_utc)
 			 VALUES (?, ?, ?, ?, ?, 'hard_delete', ?)`,
-			remSeq, entryID, acc.ArchiveID, ownerUID, vis, nowStr,
+			remSeq, entryID, acc.ArchiveID, meta.OwnerUID, meta.Visibility, nowStr,
 		); err != nil {
 			s.writeError(w, err)
 			return
@@ -626,24 +706,24 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request, p *au
 			s.writeError(w, err)
 			return
 		}
-		_ = os.RemoveAll(entryDir)
+		movedToTrash = false
+		_ = os.RemoveAll(trashDir)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
-	// Soft delete: mark deleted_utc in entry.state.json + SQLite, remove from FTS5.
-	var st archive.EntryState
-	statePath := filepath.Join(entryDir, "entry.state.json")
-	if rawSt, err := os.ReadFile(statePath); err == nil {
-		_ = json.Unmarshal(rawSt, &st)
-	}
-	st.DeletedUTC = &nowStr
-	rawSt, err := archive.MarshalCanonical(st)
+	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
-	if err := archive.WriteFileAtomic(statePath, rawSt, 0o644); err != nil {
+	defer func() { _ = tx.Rollback() }()
+
+	// Soft delete: mark deleted_utc in entry.state.json + SQLite, remove from FTS5.
+	if err := archive.UpdateEntryStateAtomic(nil, entryDir, entryID, func(st *archive.EntryState) error {
+		st.DeletedUTC = &nowStr
+		return nil
+	}); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -671,7 +751,7 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request, p *au
 }
 
 func (s *Server) handleRestoreEntry(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
-	if p.Role != "admin" {
+	if !p.HasScope("write") || p.Role != "admin" {
 		s.writeError(w, auth.ErrForbidden)
 		return
 	}
@@ -681,22 +761,15 @@ func (s *Server) handleRestoreEntry(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 	entryID := r.PathValue("id")
-	var relpath, ownerUID, shaHex string
-	err = s.db.QueryRowContext(r.Context(),
-		`SELECT manifest_relpath, owner_user_id, manifest_sha256 FROM entries WHERE archive_id = ? AND id = ? AND deleted_utc IS NOT NULL`,
-		acc.ArchiveID, entryID,
-	).Scan(&relpath, &ownerUID, &shaHex)
-	if errors.Is(err, sql.ErrNoRows) {
-		s.writeError(w, auth.ErrNotFound)
-		return
-	}
+	defer s.locker.Lock(entryID)()
+	meta, err := s.loadVisibleEntry(r.Context(), acc.ArchiveID, entryID, p, true)
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
 
 	archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
-	absManifest := filepath.Join(archDir, filepath.FromSlash(relpath))
+	absManifest := filepath.Join(archDir, filepath.FromSlash(meta.Relpath))
 	entryDir := filepath.Dir(absManifest)
 	rawM, err := os.ReadFile(absManifest)
 	if err != nil {
@@ -704,17 +777,17 @@ func (s *Server) handleRestoreEntry(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 	var m archive.EntryManifest
-	_ = json.Unmarshal(rawM, &m)
-	var st archive.EntryState
-	statePath := filepath.Join(entryDir, "entry.state.json")
-	if rawSt, err := os.ReadFile(statePath); err == nil {
-		_ = json.Unmarshal(rawSt, &st)
-	}
-	st.DeletedUTC = nil
-	rawSt, _ := archive.MarshalCanonical(st)
-	if err := archive.WriteFileAtomic(statePath, rawSt, 0o644); err != nil {
+	_ = archive.DecodeJSONUseNumber(rawM, &m)
+	if err := archive.UpdateEntryStateAtomic(nil, entryDir, entryID, func(st *archive.EntryState) error {
+		st.DeletedUTC = nil
+		return nil
+	}); err != nil {
 		s.writeError(w, err)
 		return
+	}
+	var st archive.EntryState
+	if rawSt, err := os.ReadFile(filepath.Join(entryDir, "entry.state.json")); err == nil {
+		_ = json.Unmarshal(rawSt, &st)
 	}
 
 	tx, err := s.db.BeginTx(r.Context(), nil)
@@ -723,7 +796,7 @@ func (s *Server) handleRestoreEntry(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := s.indexEntryInTx(r.Context(), tx, acc.ArchiveID, archDir, entryDir, m, st, shaHex, ownerUID, p.UserID); err != nil {
+	if err := s.indexEntryInTx(r.Context(), tx, acc.ArchiveID, archDir, entryDir, m, st, meta.SHA256, meta.OwnerUID, p.UserID); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -756,38 +829,33 @@ func (s *Server) handleShareEntry(w http.ResponseWriter, r *http.Request, p *aut
 	if req.Visibility == "" {
 		req.Visibility = "family"
 	}
+	if !p.AllowsVisibility(req.Visibility) {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
 	if req.ExpectedRevision <= 0 {
 		s.writeError(w, fmt.Errorf("%w: expected_revision is required", auth.ErrValidation))
 		return
 	}
 
 	entryID := r.PathValue("id")
-	var relpath, ownerUID string
-	var curRev int
-	err = s.db.QueryRowContext(r.Context(),
-		`SELECT manifest_relpath, owner_user_id, current_revision
-		   FROM entries WHERE archive_id = ? AND id = ? AND deleted_utc IS NULL`,
-		acc.ArchiveID, entryID,
-	).Scan(&relpath, &ownerUID, &curRev)
-	if errors.Is(err, sql.ErrNoRows) {
-		s.writeError(w, auth.ErrNotFound)
-		return
-	}
+	defer s.locker.Lock(entryID)()
+	meta, err := s.loadVisibleEntry(r.Context(), acc.ArchiveID, entryID, p, false)
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
-	if ownerUID != p.UserID {
+	if meta.OwnerUID != p.UserID {
 		s.writeError(w, auth.ErrForbidden)
 		return
 	}
-	if curRev != req.ExpectedRevision {
-		s.writeError(w, fmt.Errorf("%w: expected revision %d, current is %d", archive.ErrConflict, req.ExpectedRevision, curRev))
+	if meta.CurrentRev != req.ExpectedRevision {
+		s.writeError(w, fmt.Errorf("%w: expected revision %d, current is %d", archive.ErrConflict, req.ExpectedRevision, meta.CurrentRev))
 		return
 	}
 
 	archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
-	srcDir := filepath.Dir(filepath.Join(archDir, filepath.FromSlash(relpath)))
+	srcDir := filepath.Dir(filepath.Join(archDir, filepath.FromSlash(meta.Relpath)))
 	rawSrc, err := os.ReadFile(filepath.Join(srcDir, "entry.json"))
 	if err != nil {
 		s.writeError(w, err)
@@ -833,7 +901,7 @@ func (s *Server) handleShareEntry(w http.ResponseWriter, r *http.Request, p *aut
 		allowedExt[ref] = true
 	}
 
-	destDir, copied, copiedSHA, err := archive.ShareEntryCopy(archDir, srcDir, archive.ShareOptions{
+	shareOpts := archive.ShareOptions{
 		TargetVisibility:     req.Visibility,
 		AllowedEntityIDs:     allowedEnts,
 		KeepSharedEvent:      keepEvent,
@@ -841,15 +909,48 @@ func (s *Server) handleShareEntry(w http.ResponseWriter, r *http.Request, p *aut
 		AllowedExternalRefs:  allowedExt,
 		CreatedByUsername:    p.Username,
 		CreatedUTC:           s.now().Format(time.RFC3339),
-	})
-	if err != nil {
-		s.writeError(w, err)
+	}
+
+	// Should-Fix: re-sharing revises the existing active shared copy rather than duplicating it.
+	var existingID, existingOwner, existingRel string
+	var existingRev int
+	findErr := s.db.QueryRowContext(r.Context(),
+		`SELECT id, owner_user_id, manifest_relpath, current_revision
+		   FROM entries
+		  WHERE archive_id = ? AND shared_from_entry_id = ? AND visibility = ? AND deleted_utc IS NULL
+		  LIMIT 1`,
+		acc.ArchiveID, entryID, req.Visibility,
+	).Scan(&existingID, &existingOwner, &existingRel, &existingRev)
+
+	var destDir, resultSHA string
+	var copied archive.EntryManifest
+	statusCode := http.StatusCreated
+	if findErr == nil {
+		if existingID != entryID {
+			defer s.locker.Lock(existingID)()
+		}
+		destDir = filepath.Dir(filepath.Join(archDir, filepath.FromSlash(existingRel)))
+		copied, resultSHA, err = archive.ReviseSharedCopy(srcDir, destDir, existingRev, shareOpts)
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+		statusCode = http.StatusOK
+	} else if errors.Is(findErr, sql.ErrNoRows) {
+		destDir, copied, resultSHA, err = archive.ShareEntryCopy(archDir, srcDir, shareOpts)
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+		existingOwner = p.UserID
+	} else {
+		s.writeError(w, findErr)
 		return
 	}
 
 	var st archive.EntryState
 	if rawSt, err := os.ReadFile(filepath.Join(destDir, "entry.state.json")); err == nil {
-		_ = json.Unmarshal(rawSt, &st)
+		_ = archive.DecodeJSONUseNumber(rawSt, &st)
 	}
 	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
@@ -857,7 +958,7 @@ func (s *Server) handleShareEntry(w http.ResponseWriter, r *http.Request, p *aut
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := s.indexEntryInTx(r.Context(), tx, acc.ArchiveID, archDir, destDir, copied, st, copiedSHA, p.UserID, p.UserID); err != nil {
+	if err := s.indexEntryInTx(r.Context(), tx, acc.ArchiveID, archDir, destDir, copied, st, resultSHA, existingOwner, p.UserID); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -865,7 +966,7 @@ func (s *Server) handleShareEntry(w http.ResponseWriter, r *http.Request, p *aut
 		s.writeError(w, err)
 		return
 	}
-	s.writeJSON(w, http.StatusCreated, copied)
+	s.writeJSON(w, statusCode, copied)
 }
 
 func (s *Server) indexEntryInTx(
@@ -1173,7 +1274,7 @@ func (s *Server) validateEntryRefs(ctx context.Context, archiveID, userID, entry
 		}
 		if vis == "private" {
 			if owner.String != userID {
-				return auth.ErrNotFound
+				return fmt.Errorf("%w: unknown entity %s", auth.ErrValidation, eid)
 			}
 			if entryVis == "family" || entryVis == "public" {
 				return fmt.Errorf("%w: family entry cannot reference private entity %s (promote it first)", auth.ErrValidation, eid)
@@ -1192,7 +1293,7 @@ func (s *Server) validateEntryRefs(ctx context.Context, archiveID, userID, entry
 		}
 		if vis == "private" {
 			if owner.String != userID {
-				return auth.ErrNotFound
+				return fmt.Errorf("%w: unknown shared_event %s", auth.ErrValidation, *sharedEventID)
 			}
 			if entryVis == "family" || entryVis == "public" {
 				return fmt.Errorf("%w: family entry cannot reference private shared_event %s (promote it first)", auth.ErrValidation, *sharedEventID)
@@ -1223,20 +1324,34 @@ func (s *Server) isRefArchiveVisible(ctx context.Context, archiveID, ref string)
 	}
 }
 
-func extractExpectedRevision(r *http.Request, rawFields map[string]json.RawMessage) int {
+func extractExpectedCondition(r *http.Request, rawFields map[string]json.RawMessage) (int, string) {
 	if raw, ok := rawFields["expected_revision"]; ok {
 		var n int
 		if json.Unmarshal(raw, &n) == nil && n > 0 {
-			return n
+			return n, ""
 		}
 	}
 	if h := strings.TrimSpace(r.Header.Get("If-Match")); h != "" {
-		h = strings.Trim(h, `"`)
+		h = strings.TrimPrefix(h, "W/")
+		h = strings.Trim(strings.TrimSpace(h), `"`)
+		if len(h) == 64 && isHexString(h) {
+			return 0, strings.ToLower(h)
+		}
 		if n, err := strconv.Atoi(h); err == nil && n > 0 {
-			return n
+			return n, ""
 		}
 	}
-	return 0
+	return 0, ""
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func isNarrowerOrSameVisibility(cur, next string) bool {

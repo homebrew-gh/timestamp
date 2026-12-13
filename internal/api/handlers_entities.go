@@ -1,14 +1,12 @@
 package api
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -132,6 +130,10 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		s.writeError(w, fmt.Errorf("%w: visibility must be archive or private", auth.ErrValidation))
 		return
 	}
+	if err := archive.ValidateEntityInput(req.Kind, req.Visibility, req.Birth, req.Death, nil); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	if req.NostrPubkey != nil && strings.TrimSpace(*req.NostrPubkey) != "" {
 		norm, err := auth.NormalizePubkey(*req.NostrPubkey)
 		if err != nil {
@@ -150,11 +152,14 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 	}
 	id := u.String()
 	nowStr := s.now().Format(time.RFC3339)
-	extBytes, _ := json.Marshal(nonNilJSONMap(req.Extensions))
+	extMap := nonNilJSONMap(req.Extensions)
+	extBytes, _ := json.Marshal(extMap)
 
-	var ownerUID *string
+	var ownerUID, ownerUsername *string
 	if req.Visibility == "private" {
 		ownerUID = &p.UserID
+		uname := p.Username
+		ownerUsername = &uname
 	}
 	var bSort, bStart, bEnd, bPrec, bLabel *string
 	if req.Birth != nil {
@@ -163,6 +168,30 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 	var dSort, dStart, dEnd, dPrec, dLabel *string
 	if req.Death != nil {
 		dSort, dStart, dEnd, dPrec, dLabel = req.Death.Sort, req.Death.Start, req.Death.End, req.Death.Precision, req.Death.Label
+	}
+
+	archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
+	createdBy := p.Username
+	entManifest := archive.EntityManifest{
+		ID:                id,
+		Kind:              req.Kind,
+		Visibility:        req.Visibility,
+		OwnerUsername:     ownerUsername,
+		Name:              req.Name,
+		ShortName:         req.ShortName,
+		Birth:             req.Birth,
+		Death:             req.Death,
+		NostrPubkey:       req.NostrPubkey,
+		Notes:             req.Notes,
+		ExternalID:        req.ExternalID,
+		Extensions:        extMap,
+		Links:             []archive.RecordLink{},
+		CreatedByUsername: &createdBy,
+		CreatedUTC:        nowStr,
+	}
+	if err := archive.AddEntityOnDisk(s.locker, archDir, entManifest); err != nil {
+		s.writeError(w, err)
+		return
 	}
 
 	if _, err := s.db.ExecContext(r.Context(),
@@ -177,11 +206,6 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		dSort, dStart, dEnd, dPrec, dLabel,
 		req.NostrPubkey, req.Notes, req.ExternalID, string(extBytes), p.UserID, nowStr,
 	); err != nil {
-		s.writeError(w, err)
-		return
-	}
-
-	if err := s.syncEntitiesFiles(r.Context(), acc.Slug, acc.ArchiveID); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -222,14 +246,17 @@ func (s *Server) handleMakeEntityArchiveWide(w http.ResponseWriter, r *http.Requ
 		s.writeError(w, auth.ErrNotFound)
 		return
 	}
+	if vis == "private" {
+		archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
+		if err := archive.PromoteEntityOnDisk(s.locker, archDir, p.Username, entID); err != nil {
+			s.writeError(w, err)
+			return
+		}
+	}
 	if _, err := s.db.ExecContext(r.Context(),
 		`UPDATE entities SET visibility = 'archive' WHERE id = ? AND archive_id = ?`,
 		entID, acc.ArchiveID,
 	); err != nil {
-		s.writeError(w, err)
-		return
-	}
-	if err := s.syncEntitiesFiles(r.Context(), acc.Slug, acc.ArchiveID); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -317,6 +344,23 @@ func (s *Server) handleCreateEntityLink(w http.ResponseWriter, r *http.Request, 
 		s.writeError(w, err)
 		return
 	}
+	if strings.TrimSpace(req.Relation) == "" {
+		s.writeError(w, fmt.Errorf("%w: relation is required", auth.ErrValidation))
+		return
+	}
+	if req.StartDate != nil && *req.StartDate != "" {
+		if err := archive.ValidateDateYYYYMMDD(*req.StartDate); err != nil {
+			s.writeError(w, err)
+			return
+		}
+	}
+	if req.EndDate != nil && *req.EndDate != "" {
+		if err := archive.ValidateDateYYYYMMDD(*req.EndDate); err != nil {
+			s.writeError(w, err)
+			return
+		}
+	}
+	privOwner := ""
 	for _, eid := range []string{req.FromEntityID, req.ToEntityID} {
 		var vis string
 		var owner sql.NullString
@@ -331,9 +375,26 @@ func (s *Server) handleCreateEntityLink(w http.ResponseWriter, r *http.Request, 
 			s.writeError(w, err)
 			return
 		}
+		if vis == "private" {
+			privOwner = p.Username
+		}
 	}
 	id, err := uuid.NewV7()
 	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
+	elManifest := archive.EntityLinkManifest{
+		ID:           id.String(),
+		FromEntityID: req.FromEntityID,
+		ToEntityID:   req.ToEntityID,
+		Relation:     req.Relation,
+		StartDate:    req.StartDate,
+		EndDate:      req.EndDate,
+		Notes:        req.Notes,
+	}
+	if err := archive.AddEntityLinkOnDisk(s.locker, archDir, privOwner, elManifest); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -342,10 +403,6 @@ func (s *Server) handleCreateEntityLink(w http.ResponseWriter, r *http.Request, 
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		id.String(), acc.ArchiveID, req.FromEntityID, req.ToEntityID, req.Relation, req.StartDate, req.EndDate, req.Notes,
 	); err != nil {
-		s.writeError(w, err)
-		return
-	}
-	if err := s.syncEntitiesFiles(r.Context(), acc.Slug, acc.ArchiveID); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -444,24 +501,53 @@ func (s *Server) handleCreateSharedEvent(w http.ResponseWriter, r *http.Request,
 	if req.DatePrecision == "" {
 		req.DatePrecision = "exact"
 	}
+	for _, ds := range []string{req.DateSort, req.DateStart, req.DateEnd} {
+		if err := archive.ValidateDateYYYYMMDD(ds); err != nil {
+			s.writeError(w, err)
+			return
+		}
+	}
+	switch req.DatePrecision {
+	case "exact", "month", "year", "circa", "range":
+	default:
+		s.writeError(w, fmt.Errorf("%w: invalid date_precision %q", auth.ErrValidation, req.DatePrecision))
+		return
+	}
 	id, err := uuid.NewV7()
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
-	var ownerUID *string
+	var ownerUID, ownerUsername *string
 	if req.Visibility == "private" {
 		ownerUID = &p.UserID
+		uname := p.Username
+		ownerUsername = &uname
+	}
+	archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
+	createdBy := p.Username
+	evManifest := archive.SharedEventManifest{
+		ID:                id.String(),
+		Visibility:        req.Visibility,
+		OwnerUsername:     ownerUsername,
+		Title:             req.Title,
+		DateSort:          req.DateSort,
+		DateStart:         req.DateStart,
+		DateEnd:           req.DateEnd,
+		DatePrecision:     req.DatePrecision,
+		Summary:           req.Summary,
+		Links:             []archive.RecordLink{},
+		CreatedByUsername: &createdBy,
+	}
+	if err := archive.AddSharedEventOnDisk(s.locker, archDir, evManifest); err != nil {
+		s.writeError(w, err)
+		return
 	}
 	if _, err := s.db.ExecContext(r.Context(),
 		`INSERT INTO shared_events (id, archive_id, visibility, owner_user_id, title, date_sort, date_start, date_end, date_precision, summary, created_by_user_id)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id.String(), acc.ArchiveID, req.Visibility, ownerUID, req.Title, req.DateSort, req.DateStart, req.DateEnd, req.DatePrecision, req.Summary, p.UserID,
 	); err != nil {
-		s.writeError(w, err)
-		return
-	}
-	if err := s.syncEntitiesFiles(r.Context(), acc.Slug, acc.ArchiveID); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -497,6 +583,13 @@ func (s *Server) handleMakeEventArchiveWide(w http.ResponseWriter, r *http.Reque
 		s.writeError(w, err)
 		return
 	}
+	if vis == "private" {
+		archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
+		if err := archive.PromoteSharedEventOnDisk(s.locker, archDir, p.Username, evID); err != nil {
+			s.writeError(w, err)
+			return
+		}
+	}
 	if _, err := s.db.ExecContext(r.Context(),
 		`UPDATE shared_events SET visibility = 'archive' WHERE id = ? AND archive_id = ?`,
 		evID, acc.ArchiveID,
@@ -504,215 +597,7 @@ func (s *Server) handleMakeEventArchiveWide(w http.ResponseWriter, r *http.Reque
 		s.writeError(w, err)
 		return
 	}
-	if err := s.syncEntitiesFiles(r.Context(), acc.Slug, acc.ArchiveID); err != nil {
-		s.writeError(w, err)
-		return
-	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"id": evID, "visibility": "archive"})
-}
-
-// syncEntitiesFiles atomically rewrites entities.json and per-user
-// private/<username>/entities.json on disk from SQLite.
-func (s *Server) syncEntitiesFiles(ctx context.Context, archiveSlug, archiveID string) error {
-	archiveDir := filepath.Join(s.cfg.DataDir, "archives", archiveSlug)
-	archFile := archive.EntitiesFile{
-		Entities:     []archive.EntityManifest{},
-		EntityLinks:  []archive.EntityLinkManifest{},
-		SameAs:       []archive.EntitySameAsPair{},
-		SharedEvents: []archive.SharedEventManifest{},
-	}
-	privFiles := map[string]*archive.EntitiesFile{}
-	getPriv := func(username string) *archive.EntitiesFile {
-		if f, ok := privFiles[username]; ok {
-			return f
-		}
-		f := &archive.EntitiesFile{
-			Entities:     []archive.EntityManifest{},
-			EntityLinks:  []archive.EntityLinkManifest{},
-			SameAs:       []archive.EntitySameAsPair{},
-			SharedEvents: []archive.SharedEventManifest{},
-		}
-		privFiles[username] = f
-		return f
-	}
-
-	entOwner := map[string]string{} // entity id -> private owner username (empty if archive-wide)
-
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT e.id, e.kind, e.visibility, uo.username, e.name, e.short_name,
-		        e.birth_date_sort, e.birth_date_start, e.birth_date_end, e.birth_date_precision, e.birth_date_label,
-		        e.death_date_sort, e.death_date_start, e.death_date_end, e.death_date_precision, e.death_date_label,
-		        ul.username, e.nostr_pubkey, e.notes, e.external_id, e.extensions_json, uc.username, e.drafted_by, e.created_utc
-		   FROM entities e
-		   LEFT JOIN users uo ON uo.id = e.owner_user_id
-		   LEFT JOIN users ul ON ul.id = e.linked_user_id
-		   LEFT JOIN users uc ON uc.id = e.created_by_user_id
-		  WHERE e.archive_id = ?
-		  ORDER BY e.id ASC`,
-		archiveID,
-	)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var em archive.EntityManifest
-		var ownerName, shortName, linkedName, nostrPK, notes, extID, createdBy, draftedBy sql.NullString
-		var bSort, bStart, bEnd, bPrec, bLabel sql.NullString
-		var dSort, dStart, dEnd, dPrec, dLabel sql.NullString
-		var extJSON string
-		if err := rows.Scan(
-			&em.ID, &em.Kind, &em.Visibility, &ownerName, &em.Name, &shortName,
-			&bSort, &bStart, &bEnd, &bPrec, &bLabel,
-			&dSort, &dStart, &dEnd, &dPrec, &dLabel,
-			&linkedName, &nostrPK, &notes, &extID, &extJSON, &createdBy, &draftedBy, &em.CreatedUTC,
-		); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		if ownerName.Valid {
-			em.OwnerUsername = &ownerName.String
-		}
-		if shortName.Valid {
-			em.ShortName = &shortName.String
-		}
-		if bPrec.Valid {
-			em.Birth = nullFuzzyDate(bSort, bStart, bEnd, bPrec, bLabel)
-		}
-		if dPrec.Valid {
-			em.Death = nullFuzzyDate(dSort, dStart, dEnd, dPrec, dLabel)
-		}
-		if linkedName.Valid {
-			em.LinkedUsername = &linkedName.String
-		}
-		if nostrPK.Valid {
-			em.NostrPubkey = &nostrPK.String
-		}
-		if notes.Valid {
-			em.Notes = &notes.String
-		}
-		if extID.Valid {
-			em.ExternalID = &extID.String
-		}
-		if createdBy.Valid {
-			em.CreatedByUsername = &createdBy.String
-		}
-		if draftedBy.Valid {
-			em.DraftedBy = &draftedBy.String
-		}
-		em.Extensions = map[string]any{}
-		_ = json.Unmarshal([]byte(extJSON), &em.Extensions)
-		em.Links = []archive.RecordLink{}
-
-		if em.Visibility == "private" && ownerName.Valid {
-			entOwner[em.ID] = ownerName.String
-			f := getPriv(ownerName.String)
-			f.Entities = append(f.Entities, em)
-		} else {
-			archFile.Entities = append(archFile.Entities, em)
-		}
-	}
-	_ = rows.Close()
-
-	lRows, err := s.db.QueryContext(ctx,
-		`SELECT id, from_entity_id, to_entity_id, relation, start_date, end_date, notes
-		   FROM entity_links WHERE archive_id = ? ORDER BY id ASC`,
-		archiveID,
-	)
-	if err != nil {
-		return err
-	}
-	for lRows.Next() {
-		var el archive.EntityLinkManifest
-		var st, en, notes sql.NullString
-		if err := lRows.Scan(&el.ID, &el.FromEntityID, &el.ToEntityID, &el.Relation, &st, &en, &notes); err != nil {
-			_ = lRows.Close()
-			return err
-		}
-		if st.Valid {
-			el.StartDate = &st.String
-		}
-		if en.Valid {
-			el.EndDate = &en.String
-		}
-		if notes.Valid {
-			el.Notes = &notes.String
-		}
-		if privOwner := entOwner[el.FromEntityID]; privOwner != "" {
-			f := getPriv(privOwner)
-			f.EntityLinks = append(f.EntityLinks, el)
-		} else if privOwner := entOwner[el.ToEntityID]; privOwner != "" {
-			f := getPriv(privOwner)
-			f.EntityLinks = append(f.EntityLinks, el)
-		} else {
-			archFile.EntityLinks = append(archFile.EntityLinks, el)
-		}
-	}
-	_ = lRows.Close()
-
-	evRows, err := s.db.QueryContext(ctx,
-		`SELECT se.id, se.visibility, uo.username, se.title, se.date_sort, se.date_start, se.date_end, se.date_precision, se.summary, uc.username, se.drafted_by
-		   FROM shared_events se
-		   LEFT JOIN users uo ON uo.id = se.owner_user_id
-		   LEFT JOIN users uc ON uc.id = se.created_by_user_id
-		  WHERE se.archive_id = ? ORDER BY se.id ASC`,
-		archiveID,
-	)
-	if err != nil {
-		return err
-	}
-	for evRows.Next() {
-		var ev archive.SharedEventManifest
-		var ownerName, summary, createdBy, draftedBy sql.NullString
-		if err := evRows.Scan(&ev.ID, &ev.Visibility, &ownerName, &ev.Title, &ev.DateSort, &ev.DateStart, &ev.DateEnd, &ev.DatePrecision, &summary, &createdBy, &draftedBy); err != nil {
-			_ = evRows.Close()
-			return err
-		}
-		if ownerName.Valid {
-			ev.OwnerUsername = &ownerName.String
-		}
-		if summary.Valid {
-			ev.Summary = &summary.String
-		}
-		if createdBy.Valid {
-			ev.CreatedByUsername = &createdBy.String
-		}
-		if draftedBy.Valid {
-			ev.DraftedBy = &draftedBy.String
-		}
-		ev.Links = []archive.RecordLink{}
-		if ev.Visibility == "private" && ownerName.Valid {
-			f := getPriv(ownerName.String)
-			f.SharedEvents = append(f.SharedEvents, ev)
-		} else {
-			archFile.SharedEvents = append(archFile.SharedEvents, ev)
-		}
-	}
-	_ = evRows.Close()
-
-	rawArch, err := archive.MarshalCanonical(archFile)
-	if err != nil {
-		return err
-	}
-	if err := archive.WriteFileAtomic(filepath.Join(archiveDir, "entities.json"), rawArch, 0o644); err != nil {
-		return err
-	}
-
-	users := make([]string, 0, len(privFiles))
-	for u := range privFiles {
-		users = append(users, u)
-	}
-	sort.Strings(users)
-	for _, uname := range users {
-		rawPriv, err := archive.MarshalCanonical(privFiles[uname])
-		if err != nil {
-			return err
-		}
-		p := filepath.Join(archiveDir, "private", uname, "entities.json")
-		if err := archive.WriteFileAtomic(p, rawPriv, 0o644); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func nullFuzzyDate(sortV, startV, endV, precV, labelV sql.NullString) *archive.FuzzyDate {

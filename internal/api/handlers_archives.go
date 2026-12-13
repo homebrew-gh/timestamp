@@ -259,8 +259,9 @@ func (s *Server) handleExportFolder(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 	var req struct {
-		IncludeOwnPrivate bool `json:"include_own_private"`
-		IncludeOwnLegacy  bool `json:"include_own_legacy"`
+		IncludeOwnPrivate bool   `json:"include_own_private"`
+		IncludeOwnLegacy  bool   `json:"include_own_legacy"`
+		Scope             string `json:"scope"`
 	}
 	if len(strings.TrimSpace(string(body))) > 0 {
 		if err := decodeJSON(body, &req); err != nil {
@@ -271,6 +272,7 @@ func (s *Server) handleExportFolder(w http.ResponseWriter, r *http.Request, p *a
 	res, err := export.ExportFolder(r.Context(), s.cfg.DataDir, s.db, acc.Slug, p.Username, acc.Role == "owner", export.Options{
 		IncludeOwnPrivate: req.IncludeOwnPrivate && p.AllowsVisibility("private"),
 		IncludeOwnLegacy:  req.IncludeOwnLegacy && p.AllowsVisibility("after_death"),
+		Scope:             req.Scope,
 		Now:               s.now(),
 	})
 	if err != nil {

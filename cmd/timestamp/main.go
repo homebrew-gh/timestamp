@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,6 +43,10 @@ func main() {
 		os.Exit(runReindex(os.Args[2:]))
 	case "backup":
 		os.Exit(runBackup(os.Args[2:]))
+	case "restore":
+		os.Exit(runRestore(os.Args[2:]))
+	case "reclaim":
+		os.Exit(runReclaim(os.Args[2:]))
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", os.Args[1])
 		usage()
@@ -55,11 +61,13 @@ Usage:
   timestamp <command> [flags]
 
 Commands:
-  serve      Run the TimeStamp HTTP API server and nightly backup loop
+  serve      Run the TimeStamp HTTP API server and scheduled backup loop
   bootstrap  Create the first admin account (and optional initial archive)
+  reclaim    Restore access to an unclaimed user after archives-only DB recovery
   check      Verify single-filesystem layout, server.key, and SQLite migrations
   reindex    Rebuild SQLite index tables from archive folders on disk
   backup     Write a VACUUM INTO SQLite backup copy to <data>/backups/
+  restore    Restore timestamp.db from a backup snapshot and reconcile disk
   version    Print version`)
 }
 
@@ -67,9 +75,11 @@ func runServe(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
 	listen := fs.String("listen", config.Default().ListenAddr, "HTTP listen address")
+	publicURL := fs.String("public-url", config.Default().PublicURL, "canonical public base URL for NIP-98 verification and cookies")
+	trustProxy := fs.Bool("trust-proxy", false, "trust X-Forwarded-Proto and X-Forwarded-Host headers from a reverse proxy")
 	_ = fs.Parse(args)
 
-	cfg := config.Config{DataDir: *dataDir, ListenAddr: *listen}
+	cfg := config.Config{DataDir: *dataDir, ListenAddr: *listen, PublicURL: *publicURL, TrustProxy: *trustProxy}
 	if err := config.EnsureLayout(cfg.DataDir); err != nil {
 		fmt.Fprintf(os.Stderr, "layout error: %v\n", err)
 		return 1
@@ -82,6 +92,13 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "server key error: %v\n", err)
 		return 1
 	}
+
+	dataLock, err := archive.AcquireDataDirLock(cfg.DataDir, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lock error: %v\n", err)
+		return 1
+	}
+	defer dataLock.Release()
 
 	sqlDB, err := db.Open(cfg.DBPath())
 	if err != nil {
@@ -102,17 +119,22 @@ func runServe(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Nightly VACUUM INTO backup ticker.
+	// Wall-clock backup: check immediately at startup, then hourly if >24h old (keep 14).
+	if p, ran, bErr := db.BackupIfStale(ctx, sqlDB, cfg.BackupsDir(), time.Now().UTC(), 24*time.Hour, 14); bErr != nil {
+		fmt.Fprintf(os.Stderr, "startup backup warning: %v\n", bErr)
+	} else if ran {
+		fmt.Printf("startup backup written: %s\n", p)
+	}
 	go func() {
-		ticker := time.NewTicker(24 * time.Hour)
+		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
-				if _, bErr := db.Backup(ctx, sqlDB, cfg.BackupsDir(), now.UTC()); bErr != nil {
-					fmt.Fprintf(os.Stderr, "nightly backup error: %v\n", bErr)
+				if _, _, bErr := db.BackupIfStale(ctx, sqlDB, cfg.BackupsDir(), now.UTC(), 24*time.Hour, 14); bErr != nil {
+					fmt.Fprintf(os.Stderr, "scheduled backup error: %v\n", bErr)
 				}
 			}
 		}
@@ -219,6 +241,13 @@ func runCheck(args []string) int {
 		return 1
 	}
 	cfg := config.Config{DataDir: *dataDir}
+	dataLock, err := archive.AcquireDataDirLock(*dataDir, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lock error: %v\n", err)
+		return 1
+	}
+	defer dataLock.Release()
+
 	sqlDB, err := db.Open(cfg.DBPath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "db error: %v\n", err)
@@ -243,6 +272,13 @@ func runReindex(args []string) int {
 		return 1
 	}
 	cfg := config.Config{DataDir: *dataDir}
+	dataLock, err := archive.AcquireDataDirLock(*dataDir, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lock error: %v\n", err)
+		return 1
+	}
+	defer dataLock.Release()
+
 	sqlDB, err := db.Open(cfg.DBPath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "db error: %v\n", err)
@@ -270,6 +306,13 @@ func runBackup(args []string) int {
 	_ = fs.Parse(args)
 
 	cfg := config.Config{DataDir: *dataDir}
+	dataLock, err := archive.AcquireDataDirLock(*dataDir, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lock error: %v\n", err)
+		return 1
+	}
+	defer dataLock.Release()
+
 	sqlDB, err := db.Open(cfg.DBPath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "db error: %v\n", err)
@@ -283,5 +326,123 @@ func runBackup(args []string) int {
 		return 1
 	}
 	fmt.Printf("backup written: %s\n", outPath)
+	return 0
+}
+
+// extractFirstPositional removes the first non-flag argument from args while preserving flag pairs.
+func extractFirstPositional(args []string) (pos string, flagArgs []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if pos == "" && !strings.HasPrefix(a, "-") {
+			pos = a
+			continue
+		}
+		flagArgs = append(flagArgs, a)
+	}
+	return pos, flagArgs
+}
+
+func runReclaim(args []string) int {
+	posUser, flagArgs := extractFirstPositional(args)
+	fs := flag.NewFlagSet("reclaim", flag.ExitOnError)
+	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
+	username := fs.String("username", posUser, "username to reclaim")
+	password := fs.String("password", "", "new password for account")
+	passwordPrompt := fs.Bool("password-prompt", false, "read new password from stdin")
+	npub := fs.String("npub", "", "Nostr npub or hex pubkey to attach")
+	grantAdmin := fs.Bool("admin", false, "grant admin role to reclaimed user")
+	_ = fs.Parse(flagArgs)
+
+	if *username == "" && fs.NArg() > 0 {
+		*username = fs.Arg(0)
+	}
+	if strings.TrimSpace(*username) == "" {
+		fmt.Fprintln(os.Stderr, "usage: timestamp reclaim <username> [--data ...] [--password-prompt | --password ...] [--npub ...] [--admin]")
+		return 2
+	}
+	if *passwordPrompt && *password == "" {
+		fmt.Fprint(os.Stderr, "New password: ")
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil && len(line) == 0 {
+			fmt.Fprintf(os.Stderr, "read password: %v\n", err)
+			return 1
+		}
+		*password = strings.TrimRight(line, "\r\n")
+	}
+
+	cfg := config.Config{DataDir: *dataDir}
+	dataLock, err := archive.AcquireDataDirLock(*dataDir, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lock error: %v\n", err)
+		return 1
+	}
+	defer dataLock.Release()
+
+	sqlDB, err := db.Open(cfg.DBPath())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "db error: %v\n", err)
+		return 1
+	}
+	defer sqlDB.Close()
+
+	authSvc := auth.NewService(sqlDB)
+	u, err := authSvc.ReclaimUser(context.Background(), *username, *password, *npub, *grantAdmin)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "reclaim failed: %v\n", err)
+		return 1
+	}
+	fmt.Printf("reclaimed user %q (id=%s, role=%s, status=%s)\n", u.Username, u.ID, u.Role, u.Status)
+	return 0
+}
+
+func runRestore(args []string) int {
+	posPath, flagArgs := extractFirstPositional(args)
+	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
+	_ = fs.Parse(flagArgs)
+
+	backupPath := posPath
+	if backupPath == "" && fs.NArg() > 0 {
+		backupPath = fs.Arg(0)
+	}
+	if strings.TrimSpace(backupPath) == "" {
+		fmt.Fprintln(os.Stderr, "usage: timestamp restore <backup-file> [--data ...]")
+		return 2
+	}
+
+	if err := config.EnsureLayout(*dataDir); err != nil {
+		fmt.Fprintf(os.Stderr, "layout error: %v\n", err)
+		return 1
+	}
+	if err := config.CheckSingleFilesystem(*dataDir); err != nil {
+		fmt.Fprintf(os.Stderr, "filesystem check failed: %v\n", err)
+		return 1
+	}
+
+	cfg := config.Config{DataDir: *dataDir}
+	dataLock, err := archive.AcquireDataDirLock(*dataDir, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lock error: %v\n", err)
+		return 1
+	}
+	defer dataLock.Release()
+
+	if err := db.Restore(backupPath, cfg.DBPath()); err != nil {
+		fmt.Fprintf(os.Stderr, "restore failed: %v\n", err)
+		return 1
+	}
+	sqlDB, err := db.Open(cfg.DBPath())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "reopen restored db: %v\n", err)
+		return 1
+	}
+	defer sqlDB.Close()
+
+	rep, err := archive.ReconcileStartup(context.Background(), *dataDir, sqlDB, archive.NewEntryLocker())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "reconcile restored db failed: %v\n", err)
+		return 1
+	}
+	fmt.Printf("restored %s -> %s (%d folders moved, %d entries synced)\n", backupPath, cfg.DBPath(), rep.FoldersMoved, rep.EntriesSynced)
 	return 0
 }

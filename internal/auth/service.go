@@ -25,7 +25,10 @@ var (
 	ErrNotFound       = errors.New("not found")
 )
 
-const SessionCookieName = "timestamp_session"
+const (
+	SessionCookieName = "timestamp_session"
+	SessionTTL        = 30 * 24 * time.Hour
+)
 
 // Principal describes the authenticated caller on an HTTP or MCP request.
 type Principal struct {
@@ -35,6 +38,7 @@ type Principal struct {
 	Role                string
 	TokenID             string
 	TokenKind           string
+	TokenLabel          string
 	ArchiveIDs          []string
 	AllowedVisibilities []string
 	Scopes              []string
@@ -83,13 +87,20 @@ type SessionResult struct {
 	User      UserView   `json:"user"`
 }
 
+// JoinedArchive reports an archive membership auto-accepted during sign-in.
+type JoinedArchive struct {
+	ArchiveID string `json:"archive_id"`
+	Role      string `json:"role"`
+}
+
 // VerifyChallengeResult is returned by VerifyNostrSignIn.
 type VerifyChallengeResult struct {
-	Status       string         `json:"status"` // "authenticated" | "needs_profile"
-	Session      *SessionResult `json:"session,omitempty"`
-	SignupTicket string         `json:"signup_ticket,omitempty"`
-	ArchiveID    string         `json:"archive_id,omitempty"`
-	Role         string         `json:"role,omitempty"`
+	Status         string          `json:"status"` // "authenticated" | "needs_profile"
+	Session        *SessionResult  `json:"session,omitempty"`
+	SignupTicket   string          `json:"signup_ticket,omitempty"`
+	ArchiveID      string          `json:"archive_id,omitempty"`
+	Role           string          `json:"role,omitempty"`
+	JoinedArchives []JoinedArchive `json:"joined_archives,omitempty"`
 }
 
 // UserView is a safe public representation of an account.
@@ -163,7 +174,8 @@ func ValidateUsername(u string) error {
 	return nil
 }
 
-// BootstrapAdmin creates the initial server admin when no users exist yet.
+// BootstrapAdmin creates the initial server admin atomically inside BEGIN IMMEDIATE
+// when no users exist yet.
 func (s *Service) BootstrapAdmin(ctx context.Context, username, displayName, email, password, nostrPubkey string) (*SessionResult, error) {
 	if err := ValidateUsername(username); err != nil {
 		return nil, err
@@ -173,14 +185,6 @@ func (s *Service) BootstrapAdmin(ctx context.Context, username, displayName, ema
 	}
 	if password == "" && strings.TrimSpace(nostrPubkey) == "" {
 		return nil, fmt.Errorf("%w: password or nostr pubkey required", ErrValidation)
-	}
-
-	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM users`).Scan(&count); err != nil {
-		return nil, err
-	}
-	if count > 0 {
-		return nil, fmt.Errorf("%w: users already exist; use invitations", ErrConflict)
 	}
 
 	var pwHash *string
@@ -211,13 +215,31 @@ func (s *Service) BootstrapAdmin(ctx context.Context, username, displayName, ema
 	}
 	nowStr := s.now().Format(time.RFC3339)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer conn.Close()
 
-	if _, err := tx.ExecContext(ctx,
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return nil, fmt.Errorf("begin immediate bootstrap: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	var count int
+	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM users`).Scan(&count); err != nil {
+		return nil, err
+	}
+	if count > 0 {
+		return nil, fmt.Errorf("%w: users already exist; use invitations", ErrConflict)
+	}
+
+	if _, err := conn.ExecContext(ctx,
 		`INSERT INTO users (id, username, display_name, email, password_hash, status, role, created_utc)
 		 VALUES (?, ?, ?, ?, ?, 'active', 'admin', ?)`,
 		uid.String(), username, displayName, emailPtr, pwHash, nowStr,
@@ -225,7 +247,7 @@ func (s *Service) BootstrapAdmin(ctx context.Context, username, displayName, ema
 		return nil, fmt.Errorf("create admin user: %w", err)
 	}
 	if pkHex != nil {
-		if _, err := tx.ExecContext(ctx,
+		if _, err := conn.ExecContext(ctx,
 			`INSERT INTO user_nostr_keys (pubkey, user_id, label, added_utc) VALUES (?, ?, 'Primary key', ?)`,
 			*pkHex, uid.String(), nowStr,
 		); err != nil {
@@ -233,15 +255,32 @@ func (s *Service) BootstrapAdmin(ctx context.Context, username, displayName, ema
 		}
 	}
 
-	sess, err := s.issueTokenTx(ctx, tx, uid.String(), "session", "Bootstrap session", []string{"*"}, allVisibilities(), fullUserScopes(), pkHex, nil)
+	rawTok, tokHash, err := GenerateOpaqueToken()
 	if err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	tid, err := uuid.NewV7()
+	if err != nil {
 		return nil, err
 	}
+	archB, _ := json.Marshal([]string{"*"})
+	visB, _ := json.Marshal(allVisibilities())
+	scB, _ := json.Marshal(fullUserScopes())
+	expStr := s.now().Add(SessionTTL).Format(time.RFC3339)
+	if _, err := conn.ExecContext(ctx,
+		`INSERT INTO auth_tokens (id, user_id, token_hash, kind, label, archive_ids_json, allowed_visibilities_json, scopes_json, signed_in_with_pubkey, expires_utc, created_utc)
+		 VALUES (?, ?, ?, 'session', 'Bootstrap session', ?, ?, ?, ?, ?, ?)`,
+		tid.String(), uid.String(), tokHash, string(archB), string(visB), string(scB), pkHex, expStr, nowStr,
+	); err != nil {
+		return nil, err
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return nil, err
+	}
+	committed = true
+
 	return &SessionResult{
-		Token: sess.Token,
+		Token: rawTok,
 		User: UserView{
 			ID:                uid.String(),
 			Username:          username,
@@ -273,6 +312,7 @@ func (s *Service) LoginPassword(ctx context.Context, identifier, password string
 		ident, strings.ToLower(ident),
 	).Scan(&u.ID, &u.Username, &u.DisplayName, &email, &resetAllowed, &u.Status, &u.Role, &pwHash)
 	if errors.Is(err, sql.ErrNoRows) || u.Status != "active" || !pwHash.Valid {
+		_ = VerifyPassword(password, dummyPasswordHash)
 		return nil, ErrUnauthorized
 	}
 	if err != nil {
@@ -292,7 +332,8 @@ func (s *Service) LoginPassword(ctx context.Context, identifier, password string
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	tok, err := s.issueTokenTx(ctx, tx, u.ID, "session", "Password session", []string{"*"}, allVisibilities(), fullUserScopes(), nil, nil)
+	expStr := s.now().Add(SessionTTL).Format(time.RFC3339)
+	tok, err := s.issueTokenTx(ctx, tx, u.ID, "session", "Password session", []string{"*"}, allVisibilities(), fullUserScopes(), nil, &expStr)
 	if err != nil {
 		return nil, err
 	}
@@ -314,6 +355,8 @@ func (s *Service) CreateChallenge(ctx context.Context, purpose string, userID *s
 	if err != nil {
 		return "", "", err
 	}
+	nowStr := s.now().Format(time.RFC3339)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM auth_challenges WHERE expires_utc <= ? OR used_utc IS NOT NULL`, nowStr)
 	exp := s.now().Add(5 * time.Minute).Format(time.RFC3339)
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO auth_challenges (challenge, purpose, user_id, expires_utc) VALUES (?, ?, ?, ?)`,
@@ -346,23 +389,52 @@ func (s *Service) VerifyNostrSignIn(ctx context.Context, ev *nostr.Event, expect
 		return nil, err
 	}
 
-	var uid string
+	var uid, uStatus string
 	err = tx.QueryRowContext(ctx,
-		`SELECT u.id
+		`SELECT u.id, u.status
 		   FROM user_nostr_keys k
 		   JOIN users u ON u.id = k.user_id
-		  WHERE k.pubkey = ? AND u.status = 'active'`,
+		  WHERE k.pubkey = ?`,
 		pubkey,
-	).Scan(&uid)
+	).Scan(&uid, &uStatus)
 	if err == nil {
+		if uStatus != "active" {
+			return nil, ErrUnauthorized
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE user_nostr_keys SET last_used_utc = ? WHERE pubkey = ?`, nowStr, pubkey); err != nil {
 			return nil, err
+		}
+		// Auto-accept any pending npub invitations for this existing key so inviting
+		// an existing Nostr user to a second archive seamlessly grants membership.
+		invRows, invErr := tx.QueryContext(ctx,
+			`SELECT id, archive_id, role FROM invitations WHERE nostr_pubkey = ? AND accepted_utc IS NULL AND expires_utc > ?`,
+			pubkey, nowStr,
+		)
+		var joined []JoinedArchive
+		if invErr == nil {
+			for invRows.Next() {
+				var iid, aid, r string
+				if invRows.Scan(&iid, &aid, &r) == nil {
+					joined = append(joined, JoinedArchive{ArchiveID: aid, Role: r})
+					_, _ = tx.ExecContext(ctx, `UPDATE invitations SET accepted_utc = ?, accepted_user_id = ? WHERE id = ?`, nowStr, uid, iid)
+				}
+			}
+			_ = invRows.Close()
+		}
+		for _, ja := range joined {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO archive_members (archive_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT(archive_id, user_id) DO NOTHING`,
+				ja.ArchiveID, uid, ja.Role,
+			); err != nil {
+				return nil, err
+			}
 		}
 		u, err := loadUserViewTx(ctx, tx, uid)
 		if err != nil {
 			return nil, err
 		}
-		tok, err := s.issueTokenTx(ctx, tx, uid, "session", "Nostr session", []string{"*"}, allVisibilities(), fullUserScopes(), &pubkey, nil)
+		expStr := s.now().Add(SessionTTL).Format(time.RFC3339)
+		tok, err := s.issueTokenTx(ctx, tx, uid, "session", "Nostr session", []string{"*"}, allVisibilities(), fullUserScopes(), &pubkey, &expStr)
 		if err != nil {
 			return nil, err
 		}
@@ -370,8 +442,9 @@ func (s *Service) VerifyNostrSignIn(ctx context.Context, ev *nostr.Event, expect
 			return nil, err
 		}
 		return &VerifyChallengeResult{
-			Status:  "authenticated",
-			Session: &SessionResult{Token: tok.Token, User: u},
+			Status:         "authenticated",
+			Session:        &SessionResult{Token: tok.Token, User: u},
+			JoinedArchives: joined,
 		}, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -510,8 +583,16 @@ func (s *Service) RemoveNostrKey(ctx context.Context, userID, pubkeyOrNpub strin
 	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ? AND signed_in_with_pubkey = ?`, userID, pubkey); err != nil {
 		return err
 	}
-	// Disable any nostr_dm notification channels matching this key on this account.
-	if _, err := tx.ExecContext(ctx, `UPDATE notification_channels SET enabled = 0 WHERE user_id = ? AND kind = 'nostr_dm'`, userID); err != nil {
+	// Disable only nostr_dm notification channels targeting this removed pubkey/npub
+	// (or all nostr_dm channels if this was the user's last key).
+	npubStr, _ := EncodeNpub(pubkey)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE notification_channels
+		    SET enabled = 0
+		  WHERE user_id = ? AND kind = 'nostr_dm'
+		    AND (config_json LIKE ? OR (? != '' AND config_json LIKE ?) OR NOT EXISTS (SELECT 1 FROM user_nostr_keys k WHERE k.user_id = ?))`,
+		userID, "%"+pubkey+"%", npubStr, "%"+npubStr+"%", userID,
+	); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -637,18 +718,8 @@ func (s *Service) RevokeInvite(ctx context.Context, archiveID, inviteID string) 
 	return nil
 }
 
-// AcceptEmailInvite accepts an email invite, creates an active user + archive membership, and returns a session.
+// AcceptEmailInvite accepts an email invite, creates (or joins) an active user + archive membership, and returns a session.
 func (s *Service) AcceptEmailInvite(ctx context.Context, token, username, displayName, password string) (*AcceptInviteResult, error) {
-	if err := ValidateUsername(username); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(displayName) == "" {
-		displayName = username
-	}
-	pwHash, err := HashPassword(password)
-	if err != nil {
-		return nil, err
-	}
 	nowStr := s.now().Format(time.RFC3339)
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -657,6 +728,7 @@ func (s *Service) AcceptEmailInvite(ctx context.Context, token, username, displa
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Validate invitation token BEFORE running argon2id hashing (Should-Fix DoS defense).
 	var invID, archiveID, role, email string
 	err = tx.QueryRowContext(ctx,
 		`SELECT id, archive_id, role, email
@@ -671,38 +743,71 @@ func (s *Service) AcceptEmailInvite(ctx context.Context, token, username, displa
 		return nil, err
 	}
 
-	uid, err := uuid.NewV7()
-	if err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO users (id, username, display_name, email, email_verified_utc, password_hash, status, role, created_utc)
-		 VALUES (?, ?, ?, ?, ?, ?, 'active', 'member', ?)`,
-		uid.String(), username, displayName, email, nowStr, pwHash, nowStr,
-	); err != nil {
-		if strings.Contains(err.Error(), "UNIQUE") {
-			return nil, fmt.Errorf("%w: username or email already taken", ErrConflict)
+	// If an active user already exists with this invited email, verify password and add membership.
+	var existingUID, existingStatus string
+	var existingHash sql.NullString
+	err = tx.QueryRowContext(ctx,
+		`SELECT id, status, password_hash FROM users WHERE email = ?`,
+		email,
+	).Scan(&existingUID, &existingStatus, &existingHash)
+	var uidStr string
+	if err == nil {
+		if existingStatus != "active" {
+			return nil, ErrUnauthorized
 		}
+		if !existingHash.Valid || !VerifyPassword(password, existingHash.String) {
+			return nil, ErrUnauthorized
+		}
+		uidStr = existingUID
+	} else if errors.Is(err, sql.ErrNoRows) {
+		if err := ValidateUsername(username); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(displayName) == "" {
+			displayName = username
+		}
+		pwHash, err := HashPassword(password)
+		if err != nil {
+			return nil, err
+		}
+		uid, err := uuid.NewV7()
+		if err != nil {
+			return nil, err
+		}
+		uidStr = uid.String()
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO users (id, username, display_name, email, email_verified_utc, password_hash, status, role, created_utc)
+			 VALUES (?, ?, ?, ?, ?, ?, 'active', 'member', ?)`,
+			uidStr, username, displayName, email, nowStr, pwHash, nowStr,
+		); err != nil {
+			if strings.Contains(err.Error(), "UNIQUE") {
+				return nil, fmt.Errorf("%w: username or email already taken", ErrConflict)
+			}
+			return nil, err
+		}
+	} else {
 		return nil, err
 	}
+
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO archive_members (archive_id, user_id, role) VALUES (?, ?, ?)`,
-		archiveID, uid.String(), role,
+		`INSERT INTO archive_members (archive_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT(archive_id, user_id) DO NOTHING`,
+		archiveID, uidStr, role,
 	); err != nil {
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE invitations SET accepted_utc = ?, accepted_user_id = ? WHERE id = ?`,
-		nowStr, uid.String(), invID,
+		nowStr, uidStr, invID,
 	); err != nil {
 		return nil, err
 	}
 
-	u, err := loadUserViewTx(ctx, tx, uid.String())
+	u, err := loadUserViewTx(ctx, tx, uidStr)
 	if err != nil {
 		return nil, err
 	}
-	tok, err := s.issueTokenTx(ctx, tx, uid.String(), "session", "Email invite session", []string{"*"}, allVisibilities(), fullUserScopes(), nil, nil)
+	expStr := s.now().Add(SessionTTL).Format(time.RFC3339)
+	tok, err := s.issueTokenTx(ctx, tx, uidStr, "session", "Email invite session", []string{"*"}, allVisibilities(), fullUserScopes(), nil, &expStr)
 	if err != nil {
 		return nil, err
 	}
@@ -806,7 +911,8 @@ func (s *Service) AcceptNpubInvite(ctx context.Context, signupTicket, username, 
 	if err != nil {
 		return nil, err
 	}
-	tok, err := s.issueTokenTx(ctx, tx, uid.String(), "session", "Nostr session", []string{"*"}, allVisibilities(), fullUserScopes(), &pubkey, nil)
+	expStr := s.now().Add(SessionTTL).Format(time.RFC3339)
+	tok, err := s.issueTokenTx(ctx, tx, uid.String(), "session", "Nostr session", []string{"*"}, allVisibilities(), fullUserScopes(), &pubkey, &expStr)
 	if err != nil {
 		return nil, err
 	}
@@ -839,12 +945,13 @@ type ProfilePatch struct {
 	DisplayName       *string `json:"display_name"`
 	Email             *string `json:"email"`
 	EmailResetAllowed *bool   `json:"email_reset_allowed"`
+	CurrentPassword   *string `json:"current_password"`
 	Password          *string `json:"password"`
 	RemovePassword    bool    `json:"remove_password"`
 }
 
 // UpdateProfile applies allowed profile changes while enforcing sign-in safety triggers.
-func (s *Service) UpdateProfile(ctx context.Context, userID string, p ProfilePatch) (*UserView, error) {
+func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID string, p ProfilePatch) (*UserView, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -869,6 +976,12 @@ func (s *Service) UpdateProfile(ctx context.Context, userID string, p ProfilePat
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET email = ?, email_verified_utc = NULL WHERE id = ?`, val, userID); err != nil {
 			return nil, err
 		}
+		if val != nil {
+			evExp := s.now().Add(24 * time.Hour).Format(time.RFC3339)
+			if _, err := s.issueTokenTx(ctx, tx, userID, "email_verify", "Email verification", []string{}, []string{}, []string{}, nil, &evExp); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if p.EmailResetAllowed != nil {
 		v := 0
@@ -879,19 +992,35 @@ func (s *Service) UpdateProfile(ctx context.Context, userID string, p ProfilePat
 			return nil, err
 		}
 	}
-	if p.RemovePassword {
-		if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = NULL WHERE id = ?`, userID); err != nil {
-			if strings.Contains(err.Error(), "at least one Nostr key") {
-				return nil, fmt.Errorf("%w: %s", ErrValidation, err.Error())
+
+	if p.RemovePassword || p.Password != nil {
+		var curHash sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = ?`, userID).Scan(&curHash); err != nil {
+			return nil, err
+		}
+		if curHash.Valid && curHash.String != "" {
+			if p.CurrentPassword == nil || !VerifyPassword(*p.CurrentPassword, curHash.String) {
+				return nil, fmt.Errorf("%w: valid current_password is required", ErrForbidden)
 			}
-			return nil, err
 		}
-	} else if p.Password != nil {
-		h, err := HashPassword(*p.Password)
-		if err != nil {
-			return nil, err
+		if p.RemovePassword {
+			if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = NULL WHERE id = ?`, userID); err != nil {
+				if strings.Contains(err.Error(), "at least one Nostr key") {
+					return nil, fmt.Errorf("%w: %s", ErrValidation, err.Error())
+				}
+				return nil, err
+			}
+		} else if p.Password != nil {
+			h, err := HashPassword(*p.Password)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE id = ?`, h, userID); err != nil {
+				return nil, err
+			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE id = ?`, h, userID); err != nil {
+		// Must-Fix #20: revoke all other sessions and tokens after credential change.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ? AND id != ?`, userID, currentTokenID); err != nil {
 			return nil, err
 		}
 	}
@@ -906,13 +1035,20 @@ func (s *Service) UpdateProfile(ctx context.Context, userID string, p ProfilePat
 	return &u, nil
 }
 
-// AdminResetPassword sets a user's password and activates 'unclaimed' accounts.
+// AdminResetPassword sets a user's password, activates 'unclaimed' accounts,
+// and revokes all existing sessions and tokens for targetUserID (Must-Fix #20).
 func (s *Service) AdminResetPassword(ctx context.Context, targetUserID, newPassword string) error {
 	h, err := HashPassword(newPassword)
 	if err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx,
 		`UPDATE users SET password_hash = ?, status = CASE WHEN status = 'unclaimed' THEN 'active' ELSE status END WHERE id = ?`,
 		h, targetUserID,
 	)
@@ -923,7 +1059,98 @@ func (s *Service) AdminResetPassword(ctx context.Context, targetUserID, newPassw
 	if n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ?`, targetUserID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ReclaimUser restores access to an unclaimed (or locked-out) account after archives-only
+// DB recovery by setting new credentials and optionally granting admin (Must-Fix #16).
+func (s *Service) ReclaimUser(ctx context.Context, username, password, npubOrHex string, grantAdmin bool) (*UserView, error) {
+	if strings.TrimSpace(username) == "" {
+		return nil, fmt.Errorf("%w: username is required", ErrValidation)
+	}
+	var pwHash *string
+	if password != "" {
+		h, err := HashPassword(password)
+		if err != nil {
+			return nil, err
+		}
+		pwHash = &h
+	}
+	var pkHex *string
+	if strings.TrimSpace(npubOrHex) != "" {
+		pk, err := NormalizePubkey(npubOrHex)
+		if err != nil {
+			return nil, err
+		}
+		pkHex = &pk
+	}
+
+	nowStr := s.now().Format(time.RFC3339)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var uid string
+	var curPW sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT id, password_hash FROM users WHERE username = ?`, username).Scan(&uid, &curPW)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if pwHash != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE id = ?`, *pwHash, uid); err != nil {
+			return nil, err
+		}
+	}
+	if pkHex != nil {
+		var existingOwner string
+		kErr := tx.QueryRowContext(ctx, `SELECT user_id FROM user_nostr_keys WHERE pubkey = ?`, *pkHex).Scan(&existingOwner)
+		if kErr == nil && existingOwner != uid {
+			return nil, fmt.Errorf("%w: pubkey belongs to another user", ErrConflict)
+		}
+		if errors.Is(kErr, sql.ErrNoRows) {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO user_nostr_keys (pubkey, user_id, label, added_utc) VALUES (?, ?, 'Reclaimed key', ?)`,
+				*pkHex, uid, nowStr,
+			); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	var keyCount int
+	_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_nostr_keys WHERE user_id = ?`, uid).Scan(&keyCount)
+	if pwHash == nil && !curPW.Valid && keyCount == 0 {
+		return nil, fmt.Errorf("%w: must provide --password/--password-prompt or --npub", ErrValidation)
+	}
+
+	roleClause := "role"
+	if grantAdmin {
+		roleClause = "'admin'"
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE users SET status = 'active', role = `+roleClause+` WHERE id = ?`,
+		uid,
+	); err != nil {
+		return nil, err
+	}
+
+	u, err := loadUserViewTx(ctx, tx, uid)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &u, nil
 }
 
 // AdminAttachNostrKey attaches a Nostr key to targetUserID and activates 'unclaimed' accounts.
@@ -964,22 +1191,53 @@ func (s *Service) AdminAttachNostrKey(ctx context.Context, targetUserID, npubOrH
 	return &NostrKeyView{Pubkey: pk, Npub: npub, Label: label, AddedUTC: nowStr}, nil
 }
 
-// CreateScopedToken issues a scoped 'api', 'mcp', or 'peer_app' token for userID.
-func (s *Service) CreateScopedToken(ctx context.Context, userID, kind, label string, archiveIDs, allowedVis, scopes []string, ttl *time.Duration) (*TokenView, error) {
+// CreateScopedToken issues a scoped 'api', 'mcp', or 'peer_app' token for caller.
+// Scopes, visibilities, and archives are validated and bounded to a subset of caller's own rights.
+func (s *Service) CreateScopedToken(ctx context.Context, caller *Principal, kind, label string, archiveIDs, allowedVis, scopes []string, ttl *time.Duration) (*TokenView, error) {
+	if caller == nil || (caller.TokenKind != "session" && caller.TokenKind != "nip98") {
+		return nil, ErrForbidden
+	}
 	if kind != "api" && kind != "mcp" && kind != "peer_app" {
 		return nil, fmt.Errorf("%w: token kind must be api, mcp, or peer_app", ErrValidation)
 	}
 	if strings.TrimSpace(label) == "" {
 		return nil, fmt.Errorf("%w: token label is required", ErrValidation)
 	}
+	if ttl != nil && *ttl <= 0 {
+		return nil, fmt.Errorf("%w: ttl_seconds must be positive", ErrValidation)
+	}
 	if len(archiveIDs) == 0 {
-		archiveIDs = []string{"*"}
+		archiveIDs = slices.Clone(caller.ArchiveIDs)
+	} else {
+		for _, aid := range archiveIDs {
+			if !caller.AllowsArchive(aid) {
+				return nil, ErrForbidden
+			}
+		}
 	}
 	if len(allowedVis) == 0 {
 		allowedVis = []string{"family", "public"}
 	}
+	for _, v := range allowedVis {
+		if v != "private" && v != "family" && v != "after_death" && v != "public" {
+			return nil, fmt.Errorf("%w: invalid visibility %q", ErrValidation, v)
+		}
+		if !caller.AllowsVisibility(v) {
+			return nil, ErrForbidden
+		}
+	}
 	if len(scopes) == 0 {
 		scopes = []string{"read"}
+	}
+	for _, sc := range scopes {
+		switch sc {
+		case "read", "draft", "write", "backlink":
+		default:
+			return nil, fmt.Errorf("%w: unknown scope %q", ErrValidation, sc)
+		}
+		if !caller.HasScope(sc) {
+			return nil, ErrForbidden
+		}
 	}
 	var exp *string
 	if ttl != nil {
@@ -992,7 +1250,7 @@ func (s *Service) CreateScopedToken(ctx context.Context, userID, kind, label str
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	tv, err := s.issueTokenTx(ctx, tx, userID, kind, label, archiveIDs, allowedVis, scopes, nil, exp)
+	tv, err := s.issueTokenTx(ctx, tx, caller.UserID, kind, label, archiveIDs, allowedVis, scopes, caller.SignedInWithPubkey, exp)
 	if err != nil {
 		return nil, err
 	}
@@ -1050,11 +1308,12 @@ func (s *Service) RevokeToken(ctx context.Context, userID, tokenID string) error
 	return nil
 }
 
-// AuthenticateRequest verifies Bearer token, session cookie, or per-request NIP-98 auth.
-func (s *Service) AuthenticateRequest(ctx context.Context, r *http.Request, bodyBytes []byte) (*Principal, error) {
+// AuthenticateRequest verifies Bearer token, session cookie, or per-request NIP-98 auth
+// against expectedURL (which must be derived from the configured server PublicURL, never Host).
+func (s *Service) AuthenticateRequest(ctx context.Context, r *http.Request, expectedURL string, bodyBytes []byte) (*Principal, error) {
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(authz, "Nostr ") {
-		return s.authenticateNIP98Request(ctx, r, strings.TrimSpace(strings.TrimPrefix(authz, "Nostr ")), bodyBytes)
+		return s.authenticateNIP98Request(ctx, r, expectedURL, strings.TrimSpace(strings.TrimPrefix(authz, "Nostr ")), bodyBytes)
 	}
 
 	rawToken := ""
@@ -1073,16 +1332,19 @@ func (s *Service) AuthenticateRequest(ctx context.Context, r *http.Request, body
 	var pubkey, exp sql.NullString
 	err := s.db.QueryRowContext(ctx,
 		`SELECT u.id, u.username, u.display_name, u.role,
-		        t.id, t.kind, t.archive_ids_json, t.allowed_visibilities_json, t.scopes_json, t.signed_in_with_pubkey, t.expires_utc
+		        t.id, t.kind, t.label, t.archive_ids_json, t.allowed_visibilities_json, t.scopes_json, t.signed_in_with_pubkey, t.expires_utc
 		   FROM auth_tokens t
 		   JOIN users u ON u.id = t.user_id
 		  WHERE t.token_hash = ?
 		    AND u.status = 'active'
 		    AND t.kind IN ('session', 'device_tv', 'mcp', 'api', 'peer_app')
-		    AND (t.expires_utc IS NULL OR t.expires_utc > ?)`,
+		    AND (t.expires_utc IS NULL OR t.expires_utc > ?)
+		    AND (t.signed_in_with_pubkey IS NULL OR EXISTS (
+		        SELECT 1 FROM user_nostr_keys k WHERE k.user_id = u.id AND k.pubkey = t.signed_in_with_pubkey
+		    ))`,
 		HashToken(rawToken), nowStr,
 	).Scan(&p.UserID, &p.Username, &p.DisplayName, &p.Role,
-		&p.TokenID, &p.TokenKind, &archJ, &visJ, &scJ, &pubkey, &exp)
+		&p.TokenID, &p.TokenKind, &p.TokenLabel, &archJ, &visJ, &scJ, &pubkey, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrUnauthorized
 	}
@@ -1099,7 +1361,7 @@ func (s *Service) AuthenticateRequest(ctx context.Context, r *http.Request, body
 	return &p, nil
 }
 
-func (s *Service) authenticateNIP98Request(ctx context.Context, r *http.Request, encodedEvent string, bodyBytes []byte) (*Principal, error) {
+func (s *Service) authenticateNIP98Request(ctx context.Context, r *http.Request, expectedURL, encodedEvent string, bodyBytes []byte) (*Principal, error) {
 	rawJSON, err := base64.StdEncoding.DecodeString(encodedEvent)
 	if err != nil {
 		rawJSON, err = base64.RawURLEncoding.DecodeString(encodedEvent)
@@ -1111,7 +1373,7 @@ func (s *Service) authenticateNIP98Request(ctx context.Context, r *http.Request,
 	if err := json.Unmarshal(rawJSON, &ev); err != nil {
 		return nil, fmt.Errorf("%w: invalid nip-98 event json", ErrUnauthorized)
 	}
-	pubkey, err := VerifyNIP98Event(&ev, RequestURL(r), r.Method, bodyBytes, "", s.now(), s.replay)
+	pubkey, err := VerifyNIP98Event(&ev, expectedURL, r.Method, bodyBytes, "", s.now(), s.replay)
 	if err != nil {
 		return nil, err
 	}

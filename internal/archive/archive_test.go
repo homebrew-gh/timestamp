@@ -330,8 +330,8 @@ func TestReindexEndToEnd(t *testing.T) {
 		t.Fatalf("rewrite orphan manifest: %v", err)
 	}
 
-	// Drop a stray *.tmp-* file to verify cleanup during Reindex.
-	if err := os.WriteFile(filepath.Join(privDir, "entry.json.tmp-stale"), []byte("partial"), 0o644); err != nil {
+	// Drop a stray exact atomic temp file to verify cleanup during Reindex.
+	if err := os.WriteFile(filepath.Join(privDir, "entry.json.tmp-000000000001"), []byte("partial"), 0o644); err != nil {
 		t.Fatalf("write stale tmp file: %v", err)
 	}
 
@@ -436,8 +436,8 @@ func TestCrashDrill25Revisions(t *testing.T) {
 	}
 
 	for rev := 1; rev < 25; rev++ {
-		// Simulate an interrupted write leaving behind partial entry.json.tmp-* garbage.
-		if err := os.WriteFile(filepath.Join(entryDir, fmt.Sprintf("entry.json.tmp-crash-%d", rev)), []byte("{truncated"), 0o644); err != nil {
+		// Simulate an interrupted write leaving behind partial entry.json.tmp-<12hex> garbage.
+		if err := os.WriteFile(filepath.Join(entryDir, fmt.Sprintf("entry.json.tmp-%012x", rev)), []byte("{truncated"), 0o644); err != nil {
 			t.Fatalf("write simulated crash tmp: %v", err)
 		}
 		next := base

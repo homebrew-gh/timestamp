@@ -22,6 +22,17 @@ const (
 	saltLen      = 16
 )
 
+var (
+	argon2Sem         = make(chan struct{}, 4)
+	dummyPasswordHash string
+)
+
+func init() {
+	// Precompute a valid PHC hash so LoginPassword performs equal argon2 work
+	// on unknown/unclaimed accounts (Should-Fix timing oracle).
+	dummyPasswordHash, _ = HashPassword("timestamp-dummy-timing-guard-2026")
+}
+
 // HashPassword derives a PHC-formatted argon2id hash for password.
 func HashPassword(password string) (string, error) {
 	if len(password) < 8 {
@@ -31,7 +42,9 @@ func HashPassword(password string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("generate salt: %w", err)
 	}
+	argon2Sem <- struct{}{}
 	sum := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	<-argon2Sem
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
 		argon2.Version,
 		argonMemory,
@@ -86,7 +99,9 @@ func VerifyPassword(password, encoded string) bool {
 	if err != nil || len(want) == 0 {
 		return false
 	}
+	argon2Sem <- struct{}{}
 	got := argon2.IDKey([]byte(password), salt, iter, mem, par, uint32(len(want)))
+	<-argon2Sem
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 

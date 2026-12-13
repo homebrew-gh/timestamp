@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,6 +99,7 @@ func TestPhase1ExitDrillsHTTP(t *testing.T) {
 	authSvc := auth.NewService(sqlDB)
 	srv := NewServer(cfg, sqlDB, authSvc)
 	ts := httptest.NewServer(srv)
+	srv.SetPublicURL(ts.URL)
 	defer ts.Close()
 	client := ts.Client()
 
@@ -105,18 +107,15 @@ func TestPhase1ExitDrillsHTTP(t *testing.T) {
 	skAmber := nostr.GeneratePrivateKey()
 	pkAmber, _ := nostr.GetPublicKey(skAmber)
 	npubAmber, _ := auth.EncodeNpub(pkAmber)
-	code, bootRes := doJSON(t, client, "POST", ts.URL+"/api/v1/auth/bootstrap", "", map[string]any{
-		"username":      "sam",
-		"display_name":  "Sam",
-		"nostr_pubkey":  npubAmber,
-		"archive_slug":  "family",
-		"archive_title": "Family Archive",
-	})
-	if code != 201 {
-		t.Fatalf("bootstrap failed (%d): %+v", code, bootRes)
+	bootSess, err := authSvc.BootstrapAdmin(context.Background(), "sam", "Sam", "", "", npubAmber)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
 	}
-	archID := bootRes["archive"].(map[string]any)["id"].(string)
-	samTokenBoot := bootRes["session"].(map[string]any)["token"].(string)
+	archID, err := srv.createArchiveRecord(context.Background(), "family", "Family Archive", "family", true, bootSess.User.ID, bootSess.User.Username)
+	if err != nil {
+		t.Fatalf("createArchiveRecord: %v", err)
+	}
+	samTokenBoot := bootSess.Token
 
 	// Sam signs in with Amber key via challenge; then adds Browser Extension key #2.
 	code, chRes := doJSON(t, client, "POST", ts.URL+"/api/v1/auth/nostr/challenge", "", map[string]any{"purpose": "sign_in"})
@@ -257,6 +256,15 @@ func TestPhase1ExitDrillsHTTP(t *testing.T) {
 			"body":            "Secret draft phrase xylophone.",
 			"entity_ids":      []string{archEntID, privEntID},
 			"shared_event_id": privEvID,
+			"media": []map[string]any{{
+				"id":           "019a0000-0000-7000-8000-000000000001",
+				"role":         "primary",
+				"origin":       "immich",
+				"external_ref": "immich:m1",
+				"mime":         "audio/mpeg",
+				"bytes":        1024,
+				"sha256":       strings.Repeat("b", 64),
+			}},
 		},
 	})
 	if code != 201 {
@@ -348,9 +356,11 @@ func TestPhase1ExitDrillsHTTP(t *testing.T) {
 	if code != 403 {
 		t.Fatalf("expected 403 when non-owner edits body, got %d", code)
 	}
+	sharedMedia := alexSharedDetail["entry"].(map[string]any)["media"].([]any)
+	sharedMediaID := sharedMedia[0].(map[string]any)["id"].(string)
 	code, _ = doJSON(t, client, "PATCH", ts.URL+"/api/v1/archives/family/entries/"+sharedID, alexSess, map[string]any{
 		"expected_revision":      1,
-		"transcript_corrections": map[string]any{"m1": "Corrected line."},
+		"transcript_corrections": map[string]any{sharedMediaID: "Corrected line."},
 	})
 	if code != 200 {
 		t.Fatalf("expected contributor transcript correction to succeed (200), got %d", code)
@@ -371,10 +381,14 @@ func TestPhase1ExitDrillsHTTP(t *testing.T) {
 		t.Fatalf("expected family-only export count=1, got %d (%+v)", code, expRes)
 	}
 	expDir := expRes["export_dir"].(string)
-	if _, err := os.Stat(filepath.Join(expDir, "private")); err == nil {
+	if filepath.IsAbs(expDir) {
+		t.Fatalf("expected relative export_dir, got %q", expDir)
+	}
+	absExpDir := filepath.Join(dataDir, filepath.FromSlash(expDir))
+	if _, err := os.Stat(filepath.Join(absExpDir, "private")); err == nil {
 		t.Fatalf("family-only export leaked private/ folder!")
 	}
-	if _, err := os.Stat(filepath.Join(expDir, "README.md")); err != nil {
+	if _, err := os.Stat(filepath.Join(absExpDir, "README.md")); err != nil {
 		t.Fatalf("export missing README.md: %v", err)
 	}
 
@@ -401,6 +415,7 @@ func TestPhase1ExitDrillsHTTP(t *testing.T) {
 	restoredAuth := auth.NewService(restoredDB)
 	restoredSrv := NewServer(config.Config{DataDir: restoreDir}, restoredDB, restoredAuth)
 	tsRestored := httptest.NewServer(restoredSrv)
+	restoredSrv.SetPublicURL(tsRestored.URL)
 	defer tsRestored.Close()
 
 	// Both Alex (password) and Sam (Ext Nostr key) sign in on the restored machine and see shared entry!

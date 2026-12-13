@@ -7,9 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -23,24 +24,55 @@ const maxJSONBodyBytes = 4 << 20 // 4 MiB
 
 // Server implements the TimeStamp /api/v1 HTTP surface.
 type Server struct {
-	cfg  config.Config
-	db   *sql.DB
-	auth *auth.Service
-	mux  *http.ServeMux
-	now  func() time.Time
+	cfg              config.Config
+	db               *sql.DB
+	auth             *auth.Service
+	mux              *http.ServeMux
+	locker           *archive.EntryLocker
+	limiter          *rateLimiter
+	rateLimitPerIP   int
+	rateLimitPerAcct int
+	now              func() time.Time
 }
 
 // NewServer constructs an HTTP handler wired to all Phase 1 routes.
 func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server {
 	s := &Server{
-		cfg:  cfg,
-		db:   sqlDB,
-		auth: authSvc,
-		mux:  http.NewServeMux(),
-		now:  func() time.Time { return time.Now().UTC() },
+		cfg:              cfg,
+		db:               sqlDB,
+		auth:             authSvc,
+		mux:              http.NewServeMux(),
+		locker:           archive.NewEntryLocker(),
+		limiter:          newRateLimiter(),
+		rateLimitPerIP:   120,
+		rateLimitPerAcct: 30,
+		now:              func() time.Time { return time.Now().UTC() },
+	}
+	if _, err := archive.ReconcileStartup(context.Background(), cfg.DataDir, sqlDB, s.locker); err != nil {
+		fmt.Fprintf(os.Stderr, "startup reconcile warning: %v\n", err)
 	}
 	s.registerRoutes()
 	return s
+}
+
+// SetRateLimits overrides the per-IP and per-account per-minute limits on auth routes.
+func (s *Server) SetRateLimits(perIP, perAccount int) {
+	s.rateLimitPerIP = perIP
+	s.rateLimitPerAcct = perAccount
+}
+
+func (s *Server) checkAuthRateLimit(r *http.Request, accountKey string) error {
+	now := s.now()
+	ip := clientIPFromRequest(r, s.cfg.TrustProxy)
+	if !s.limiter.Allow("ip:"+ip, now, s.rateLimitPerIP, time.Minute) {
+		return ErrRateLimited
+	}
+	if acct := strings.ToLower(strings.TrimSpace(accountKey)); acct != "" {
+		if !s.limiter.Allow("acct:"+acct, now, s.rateLimitPerAcct, time.Minute) {
+			return ErrRateLimited
+		}
+	}
+	return nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -48,28 +80,28 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) registerRoutes() {
-	// Health & Bootstrap
+	// Health
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
-	s.mux.HandleFunc("POST /api/v1/auth/bootstrap", s.handleBootstrap)
 
-	// Sign-in, keys, tokens, invitations, profile
+	// Sign-in, invitations, tokens, profile (account/token/admin routes require human session or NIP-98)
 	s.mux.HandleFunc("POST /api/v1/auth/nostr/challenge", s.handleChallenge)
 	s.mux.HandleFunc("POST /api/v1/auth/nostr/verify", s.handleNostrVerify)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handlePasswordLogin)
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.withHumanAuth(s.handleLogout))
 	s.mux.HandleFunc("POST /api/v1/invitations/accept", s.handleAcceptInvitation)
 
-	s.mux.HandleFunc("GET /api/v1/me/profile", s.withAuth(s.handleGetProfile))
-	s.mux.HandleFunc("PATCH /api/v1/me/profile", s.withAuth(s.handlePatchProfile))
-	s.mux.HandleFunc("GET /api/v1/me/nostr-keys", s.withAuth(s.handleListNostrKeys))
-	s.mux.HandleFunc("POST /api/v1/me/nostr-keys", s.withAuth(s.handleAddNostrKey))
-	s.mux.HandleFunc("DELETE /api/v1/me/nostr-keys/{pubkey}", s.withAuth(s.handleRemoveNostrKey))
+	s.mux.HandleFunc("GET /api/v1/me/profile", s.withHumanAuth(s.handleGetProfile))
+	s.mux.HandleFunc("PATCH /api/v1/me/profile", s.withHumanAuth(s.handlePatchProfile))
+	s.mux.HandleFunc("GET /api/v1/me/nostr-keys", s.withHumanAuth(s.handleListNostrKeys))
+	s.mux.HandleFunc("POST /api/v1/me/nostr-keys", s.withHumanAuth(s.handleAddNostrKey))
+	s.mux.HandleFunc("DELETE /api/v1/me/nostr-keys/{pubkey}", s.withHumanAuth(s.handleRemoveNostrKey))
 
-	s.mux.HandleFunc("GET /api/v1/auth/tokens", s.withAuth(s.handleListTokens))
-	s.mux.HandleFunc("POST /api/v1/auth/tokens", s.withAuth(s.handleCreateToken))
-	s.mux.HandleFunc("DELETE /api/v1/auth/tokens/{id}", s.withAuth(s.handleRevokeToken))
+	s.mux.HandleFunc("GET /api/v1/auth/tokens", s.withHumanAuth(s.handleListTokens))
+	s.mux.HandleFunc("POST /api/v1/auth/tokens", s.withHumanAuth(s.handleCreateToken))
+	s.mux.HandleFunc("DELETE /api/v1/auth/tokens/{id}", s.withHumanAuth(s.handleRevokeToken))
 
-	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/reset-password", s.withAuth(s.handleAdminResetPassword))
-	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/nostr-keys", s.withAuth(s.handleAdminAttachNostrKey))
+	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/reset-password", s.withHumanAuth(s.handleAdminResetPassword))
+	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/nostr-keys", s.withHumanAuth(s.handleAdminAttachNostrKey))
 
 	// Archives, members/invitations, preferences, exports
 	s.mux.HandleFunc("GET /api/v1/archives", s.withAuth(s.handleListArchives))
@@ -80,9 +112,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/archives/{slug}/display-defaults", s.withAuth(s.handlePutArchivePrefs))
 	s.mux.HandleFunc("POST /api/v1/archives/{slug}/export/folder", s.withAuth(s.handleExportFolder))
 
-	s.mux.HandleFunc("GET /api/v1/archives/{slug}/invitations", s.withAuth(s.handleListInvites))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/invitations", s.withAuth(s.handleCreateInvite))
-	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/invitations/{id}", s.withAuth(s.handleRevokeInvite))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/invitations", s.withHumanAuth(s.handleListInvites))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/invitations", s.withHumanAuth(s.handleCreateInvite))
+	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/invitations/{id}", s.withHumanAuth(s.handleRevokeInvite))
 
 	// Entities, entity links, shared events
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entities", s.withAuth(s.handleListEntities))
@@ -116,6 +148,39 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/entries/{id}/pins/{worldItemId}", s.withAuth(s.handleDeletePin))
 }
 
+// SetPublicURL updates the server's configured canonical PublicURL (useful for tests or CLI flags).
+func (s *Server) SetPublicURL(raw string) {
+	s.cfg.PublicURL = strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+// ExpectedRequestURL computes the canonical absolute URL used for NIP-98 u-tag
+// verification from cfg.PublicURL (trusting forwarded headers only if cfg.TrustProxy is set).
+func (s *Server) ExpectedRequestURL(r *http.Request) string {
+	base := strings.TrimRight(strings.TrimSpace(s.cfg.PublicURL), "/")
+	if base == "" {
+		addr := strings.TrimSpace(s.cfg.ListenAddr)
+		if addr == "" {
+			addr = "127.0.0.1:8765"
+		}
+		base = "http://" + addr
+	}
+	u, err := url.Parse(base)
+	if err != nil || !u.IsAbs() || u.Host == "" {
+		return base + r.URL.RequestURI()
+	}
+	scheme := u.Scheme
+	host := u.Host
+	if s.cfg.TrustProxy {
+		if fp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); fp != "" {
+			scheme = fp
+		}
+		if fh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fh != "" {
+			host = fh
+		}
+	}
+	return fmt.Sprintf("%s://%s%s%s", scheme, host, strings.TrimRight(u.Path, "/"), r.URL.RequestURI())
+}
+
 type authedHandler func(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte)
 
 func (s *Server) withAuth(next authedHandler) http.HandlerFunc {
@@ -125,13 +190,81 @@ func (s *Server) withAuth(next authedHandler) http.HandlerFunc {
 			s.writeError(w, err)
 			return
 		}
-		p, err := s.auth.AuthenticateRequest(r.Context(), r, body)
+		if s.isCookieAuthRequest(r) && isMutatingMethod(r.Method) {
+			if err := s.verifyCookieCSRF(r, body); err != nil {
+				s.writeError(w, err)
+				return
+			}
+		}
+		p, err := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), body)
 		if err != nil {
 			s.writeError(w, err)
 			return
 		}
 		next(w, r, p, body)
 	}
+}
+
+func (s *Server) isCookieAuthRequest(r *http.Request) bool {
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(authz, "Bearer ") || strings.HasPrefix(authz, "Nostr ") {
+		return false
+	}
+	c, err := r.Cookie(auth.SessionCookieName)
+	return err == nil && strings.TrimSpace(c.Value) != ""
+}
+
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
+}
+
+func (s *Server) isHTTPS(r *http.Request) bool {
+	if strings.HasPrefix(strings.ToLower(s.cfg.PublicURL), "https://") {
+		return true
+	}
+	if r.TLS != nil {
+		return true
+	}
+	return s.cfg.TrustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func (s *Server) verifyCookieCSRF(r *http.Request, body []byte) error {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return fmt.Errorf("%w: Origin header required for cookie writes", auth.ErrForbidden)
+	}
+	expU, err := url.Parse(s.ExpectedRequestURL(r))
+	if err != nil {
+		return auth.ErrForbidden
+	}
+	origU, err := url.Parse(origin)
+	if err != nil || !strings.EqualFold(origU.Scheme, expU.Scheme) || !strings.EqualFold(origU.Host, expU.Host) {
+		return fmt.Errorf("%w: Origin mismatch", auth.ErrForbidden)
+	}
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if len(body) > 0 || ct != "" {
+		mt, _, err := mime.ParseMediaType(ct)
+		if err != nil || mt != "application/json" {
+			return fmt.Errorf("%w: application/json Content-Type required for cookie writes", auth.ErrForbidden)
+		}
+	}
+	return nil
+}
+
+// withHumanAuth enforces that only interactive human sessions or per-request NIP-98
+// callers reach account, token-minting, invitation, and admin endpoints (Must-Fix #1).
+func (s *Server) withHumanAuth(next authedHandler) http.HandlerFunc {
+	return s.withAuth(func(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
+		if p.TokenKind != "session" && p.TokenKind != "nip98" {
+			s.writeError(w, auth.ErrForbidden)
+			return
+		}
+		next(w, r, p, body)
+	})
 }
 
 func readBodyBytes(r *http.Request) ([]byte, error) {
@@ -166,19 +299,33 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func (s *Server) writeError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
+	msg := "internal server error"
 	switch {
+	case errors.Is(err, ErrRateLimited):
+		status = http.StatusTooManyRequests
+		msg = err.Error()
 	case errors.Is(err, auth.ErrUnauthorized):
 		status = http.StatusUnauthorized
+		msg = err.Error()
 	case errors.Is(err, auth.ErrForbidden), errors.Is(err, auth.ErrInviteRequired), errors.Is(err, export.ErrForbidden):
 		status = http.StatusForbidden
+		msg = err.Error()
 	case errors.Is(err, auth.ErrNotFound), errors.Is(err, archive.ErrNotFound):
 		status = http.StatusNotFound
+		msg = err.Error()
 	case errors.Is(err, auth.ErrConflict), errors.Is(err, archive.ErrConflict):
 		status = http.StatusConflict
-	case errors.Is(err, auth.ErrValidation), errors.Is(err, archive.ErrInvalid):
+		msg = err.Error()
+	case errors.Is(err, auth.ErrValidation), errors.Is(err, archive.ErrInvalid), errors.Is(err, archive.ErrUnsupportedVersion):
 		status = http.StatusBadRequest
+		msg = err.Error()
+	case strings.Contains(err.Error(), "UNIQUE constraint failed"):
+		status = http.StatusConflict
+		msg = "conflict: resource already exists"
+	default:
+		fmt.Fprintf(os.Stderr, "internal server error: %v\n", err)
 	}
-	s.writeJSON(w, status, map[string]any{"error": err.Error()})
+	s.writeJSON(w, status, map[string]any{"error": msg})
 }
 
 type archiveAccess struct {
@@ -211,8 +358,12 @@ func (s *Server) requireArchiveAccess(ctx context.Context, p *auth.Principal, sl
 }
 
 // visibleEntryWhere returns a SQL condition (and arguments) restricting rows on
-// entries alias e to what p is allowed to see (SCHEMA.md Rule 10 + token scopes).
+// entries alias e to active entries visible to p (SCHEMA.md Rule 10 + token scopes).
 func visibleEntryWhere(alias string, p *auth.Principal, nowUTC string, scope string) (string, []any) {
+	return visibleEntryAccessWhere(alias, p, nowUTC, scope, "active")
+}
+
+func visibleEntryAccessWhere(alias string, p *auth.Principal, nowUTC string, scope string, deletedMode string) (string, []any) {
 	var args []any
 	visList := allowedVisibilitySet(p.AllowedVisibilities)
 	if len(visList) == 0 {
@@ -224,9 +375,16 @@ func visibleEntryWhere(alias string, p *auth.Principal, nowUTC string, scope str
 		args = append(args, v)
 	}
 
+	delCond := fmt.Sprintf("%s.deleted_utc IS NULL", alias)
+	if deletedMode == "deleted" {
+		delCond = fmt.Sprintf("%s.deleted_utc IS NOT NULL", alias)
+	} else if deletedMode == "any" {
+		delCond = "1=1"
+	}
+
 	cond := fmt.Sprintf(
-		"%s.deleted_utc IS NULL AND %s.visibility IN (%s) AND ((%s.visibility IN ('family','public') AND (%s.unlock_at_utc IS NULL OR %s.unlock_at_utc <= ?)) OR %s.owner_user_id = ?)",
-		alias, alias, placeholders, alias, alias, alias, alias,
+		"%s AND %s.visibility IN (%s) AND ((%s.visibility IN ('family','public') AND (%s.unlock_at_utc IS NULL OR %s.unlock_at_utc <= ?)) OR %s.owner_user_id = ?)",
+		delCond, alias, placeholders, alias, alias, alias, alias,
 	)
 	args = append(args, nowUTC, p.UserID)
 
@@ -249,72 +407,4 @@ func allowedVisibilitySet(in []string) []string {
 		}
 	}
 	return valid
-}
-
-func (s *Server) syncArchiveJSON(ctx context.Context, archiveID string) error {
-	var m archive.ArchiveManifest
-	var worldInt int
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, slug, title, kind, world_context_enabled, created_utc FROM archives WHERE id = ?`,
-		archiveID,
-	).Scan(&m.ID, &m.Slug, &m.Title, &m.Kind, &worldInt, &m.CreatedUTC)
-	if err != nil {
-		return err
-	}
-	m.WorldContextEnabled = worldInt == 1
-
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT u.username, am.role
-		   FROM archive_members am
-		   JOIN users u ON u.id = am.user_id
-		  WHERE am.archive_id = ?
-		  ORDER BY u.username ASC`,
-		archiveID,
-	)
-	if err != nil {
-		return err
-	}
-	m.Members = []archive.ArchiveMember{}
-	for rows.Next() {
-		var mem archive.ArchiveMember
-		if err := rows.Scan(&mem.Username, &mem.Role); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		m.Members = append(m.Members, mem)
-	}
-	_ = rows.Close()
-
-	wRows, err := s.db.QueryContext(ctx,
-		`SELECT adapter, enabled, config_json FROM world_adapters WHERE archive_id = ? ORDER BY adapter ASC`,
-		archiveID,
-	)
-	if err != nil {
-		return err
-	}
-	m.WorldAdapters = []archive.WorldAdapterManifest{}
-	for wRows.Next() {
-		var wa archive.WorldAdapterManifest
-		var enInt int
-		var cfgStr string
-		if err := wRows.Scan(&wa.Adapter, &enInt, &cfgStr); err != nil {
-			_ = wRows.Close()
-			return err
-		}
-		wa.Enabled = enInt == 1
-		wa.ConfigJSON = map[string]any{}
-		_ = json.Unmarshal([]byte(cfgStr), &wa.ConfigJSON)
-		m.WorldAdapters = append(m.WorldAdapters, wa)
-	}
-	_ = wRows.Close()
-
-	raw, err := archive.MarshalCanonical(m)
-	if err != nil {
-		return err
-	}
-	archJSONPath := filepath.Join(s.cfg.DataDir, "archives", m.Slug, "archive.json")
-	if _, err := os.Stat(filepath.Dir(archJSONPath)); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return archive.WriteFileAtomic(archJSONPath, raw, 0o644)
 }

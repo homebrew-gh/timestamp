@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -17,21 +16,35 @@ import (
 	"github.com/homebrew-gh/timestamp/internal/auth"
 )
 
+func draftEffectiveVisibility(contentJSON string, targetVis sql.NullString) string {
+	var parsed struct {
+		Visibility string `json:"visibility"`
+	}
+	if err := json.Unmarshal([]byte(contentJSON), &parsed); err == nil && parsed.Visibility != "" {
+		return parsed.Visibility
+	}
+	if targetVis.Valid && targetVis.String != "" {
+		return targetVis.String
+	}
+	return "private"
+}
+
 func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
 	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
-	query := `SELECT id, record_type, target_id, base_revision, content_json, content_encrypted, drafted_by, note, created_utc, updated_utc
-	            FROM drafts
-	           WHERE user_id = ? AND archive_id = ?`
+	query := `SELECT d.id, d.record_type, d.target_id, d.base_revision, d.content_json, d.content_encrypted, d.drafted_by, d.note, d.created_utc, d.updated_utc, e.visibility
+	            FROM drafts d
+	            LEFT JOIN entries e ON e.id = d.target_id
+	           WHERE d.user_id = ? AND d.archive_id = ?`
 	args := []any{p.UserID, acc.ArchiveID}
 	if dbFilter := strings.TrimSpace(r.URL.Query().Get("drafted_by")); dbFilter != "" {
-		query += ` AND drafted_by LIKE ?`
+		query += ` AND d.drafted_by LIKE ?`
 		args = append(args, dbFilter+":%")
 	}
-	query += ` ORDER BY updated_utc DESC`
+	query += ` ORDER BY d.updated_utc DESC`
 
 	rows, err := s.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
@@ -55,13 +68,19 @@ func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request, p *aut
 	out := []draftView{}
 	for rows.Next() {
 		var dv draftView
-		var targetID, draftedBy, note sql.NullString
+		var targetID, draftedBy, note, targetVis sql.NullString
 		var baseRev sql.NullInt64
 		var contentStr string
 		var encInt int
-		if err := rows.Scan(&dv.ID, &dv.RecordType, &targetID, &baseRev, &contentStr, &encInt, &draftedBy, &note, &dv.CreatedUTC, &dv.UpdatedUTC); err != nil {
+		if err := rows.Scan(&dv.ID, &dv.RecordType, &targetID, &baseRev, &contentStr, &encInt, &draftedBy, &note, &dv.CreatedUTC, &dv.UpdatedUTC, &targetVis); err != nil {
 			s.writeError(w, err)
 			return
+		}
+		if targetVis.Valid && !p.AllowsVisibility(targetVis.String) {
+			continue
+		}
+		if !p.AllowsVisibility(draftEffectiveVisibility(contentStr, targetVis)) {
+			continue
 		}
 		if targetID.Valid {
 			dv.TargetID = &targetID.String
@@ -112,21 +131,25 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request, p *au
 	if len(req.Content) == 0 {
 		req.Content = json.RawMessage("{}")
 	}
-	if req.RecordType == "entry" && req.TargetID != nil && req.BaseRevision == nil {
-		var cur int
-		err := s.db.QueryRowContext(r.Context(),
-			`SELECT current_revision FROM entries WHERE id = ? AND archive_id = ? AND owner_user_id = ? AND deleted_utc IS NULL`,
-			*req.TargetID, acc.ArchiveID, p.UserID,
-		).Scan(&cur)
-		if errors.Is(err, sql.ErrNoRows) {
-			s.writeError(w, auth.ErrNotFound)
-			return
-		}
+	var targetVis sql.NullString
+	if req.RecordType == "entry" && req.TargetID != nil {
+		meta, err := s.loadVisibleEntry(r.Context(), acc.ArchiveID, *req.TargetID, p, false)
 		if err != nil {
 			s.writeError(w, err)
 			return
 		}
-		req.BaseRevision = &cur
+		if meta.OwnerUID != p.UserID {
+			s.writeError(w, auth.ErrForbidden)
+			return
+		}
+		targetVis = sql.NullString{String: meta.Visibility, Valid: true}
+		if req.BaseRevision == nil {
+			req.BaseRevision = &meta.CurrentRev
+		}
+	}
+	if !p.AllowsVisibility(draftEffectiveVisibility(string(req.Content), targetVis)) {
+		s.writeError(w, auth.ErrForbidden)
+		return
 	}
 
 	id, err := uuid.NewV7()
@@ -148,7 +171,7 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request, p *au
 		`INSERT INTO drafts (id, user_id, archive_id, record_type, target_id, base_revision, content_json, content_encrypted, drafted_by, drafted_by_token_id, note, created_utc, updated_utc)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id.String(), p.UserID, acc.ArchiveID, req.RecordType, req.TargetID, req.BaseRevision,
-		string(req.Content), encInt, req.DraftedBy, tokID, req.Note, nowStr, nowStr,
+		string(req.Content), encInt, serverDraftedBy(p), tokID, req.Note, nowStr, nowStr,
 	); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			s.writeError(w, fmt.Errorf("%w: an open draft already exists for this record", auth.ErrConflict))
@@ -171,6 +194,10 @@ func (s *Server) handleUpdateDraft(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, err)
 		return
 	}
+	if (!p.HasScope("write") && !p.HasScope("draft")) || acc.Role == "reader" {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
 	var req struct {
 		Content json.RawMessage `json:"content"`
 		Note    *string         `json:"note"`
@@ -179,11 +206,38 @@ func (s *Server) handleUpdateDraft(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, err)
 		return
 	}
+	draftID := r.PathValue("id")
+	var oldContent string
+	var targetVis sql.NullString
+	err = s.db.QueryRowContext(r.Context(),
+		`SELECT d.content_json, e.visibility
+		   FROM drafts d
+		   LEFT JOIN entries e ON e.id = d.target_id
+		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ?`,
+		draftID, p.UserID, acc.ArchiveID,
+	).Scan(&oldContent, &targetVis)
+	if errors.Is(err, sql.ErrNoRows) {
+		s.writeError(w, auth.ErrNotFound)
+		return
+	}
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if (targetVis.Valid && !p.AllowsVisibility(targetVis.String)) || !p.AllowsVisibility(draftEffectiveVisibility(oldContent, targetVis)) {
+		s.writeError(w, auth.ErrNotFound)
+		return
+	}
+	if !p.AllowsVisibility(draftEffectiveVisibility(string(req.Content), targetVis)) {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
+
 	nowStr := s.now().Format(time.RFC3339)
 	res, err := s.db.ExecContext(r.Context(),
 		`UPDATE drafts SET content_json = ?, note = COALESCE(?, note), updated_utc = ?
 		  WHERE id = ? AND user_id = ? AND archive_id = ?`,
-		string(req.Content), req.Note, nowStr, r.PathValue("id"), p.UserID, acc.ArchiveID,
+		string(req.Content), req.Note, nowStr, draftID, p.UserID, acc.ArchiveID,
 	)
 	if err != nil {
 		s.writeError(w, err)
@@ -193,7 +247,7 @@ func (s *Server) handleUpdateDraft(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, auth.ErrNotFound)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"id": r.PathValue("id"), "updated_utc": nowStr})
+	s.writeJSON(w, http.StatusOK, map[string]any{"id": draftID, "updated_utc": nowStr})
 }
 
 func (s *Server) handleDeleteDraft(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
@@ -202,9 +256,35 @@ func (s *Server) handleDeleteDraft(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, err)
 		return
 	}
+	if (!p.HasScope("write") && !p.HasScope("draft")) || acc.Role == "reader" {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
+	draftID := r.PathValue("id")
+	var oldContent string
+	var targetVis sql.NullString
+	err = s.db.QueryRowContext(r.Context(),
+		`SELECT d.content_json, e.visibility
+		   FROM drafts d
+		   LEFT JOIN entries e ON e.id = d.target_id
+		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ?`,
+		draftID, p.UserID, acc.ArchiveID,
+	).Scan(&oldContent, &targetVis)
+	if errors.Is(err, sql.ErrNoRows) {
+		s.writeError(w, auth.ErrNotFound)
+		return
+	}
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if (targetVis.Valid && !p.AllowsVisibility(targetVis.String)) || !p.AllowsVisibility(draftEffectiveVisibility(oldContent, targetVis)) {
+		s.writeError(w, auth.ErrNotFound)
+		return
+	}
 	res, err := s.db.ExecContext(r.Context(),
 		`DELETE FROM drafts WHERE id = ? AND user_id = ? AND archive_id = ?`,
-		r.PathValue("id"), p.UserID, acc.ArchiveID,
+		draftID, p.UserID, acc.ArchiveID,
 	)
 	if err != nil {
 		s.writeError(w, err)
@@ -230,20 +310,26 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 
 	draftID := r.PathValue("id")
 	var recType, contentJSON string
-	var targetID, draftedBy sql.NullString
+	var targetID, draftedBy, targetVis sql.NullString
 	var baseRev sql.NullInt64
 	var contentEnc int
 	err = s.db.QueryRowContext(r.Context(),
-		`SELECT record_type, target_id, base_revision, content_json, content_encrypted, drafted_by
-		   FROM drafts WHERE id = ? AND user_id = ? AND archive_id = ?`,
+		`SELECT d.record_type, d.target_id, d.base_revision, d.content_json, d.content_encrypted, d.drafted_by, e.visibility
+		   FROM drafts d
+		   LEFT JOIN entries e ON e.id = d.target_id
+		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ?`,
 		draftID, p.UserID, acc.ArchiveID,
-	).Scan(&recType, &targetID, &baseRev, &contentJSON, &contentEnc, &draftedBy)
+	).Scan(&recType, &targetID, &baseRev, &contentJSON, &contentEnc, &draftedBy, &targetVis)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, auth.ErrNotFound)
 		return
 	}
 	if err != nil {
 		s.writeError(w, err)
+		return
+	}
+	if (targetVis.Valid && !p.AllowsVisibility(targetVis.String)) || !p.AllowsVisibility(draftEffectiveVisibility(contentJSON, targetVis)) {
+		s.writeError(w, auth.ErrNotFound)
 		return
 	}
 	if recType != "entry" || contentEnc == 1 {
@@ -254,6 +340,8 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 	var draftedPtr *string
 	if draftedBy.Valid {
 		draftedPtr = &draftedBy.String
+	} else {
+		draftedPtr = serverDraftedBy(p)
 	}
 
 	var resultEntry archive.EntryManifest
@@ -279,60 +367,9 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 			s.writeError(w, err)
 			return
 		}
-		var relpath, ownerUID string
-		err := s.db.QueryRowContext(r.Context(),
-			`SELECT manifest_relpath, owner_user_id FROM entries WHERE id = ? AND archive_id = ? AND deleted_utc IS NULL`,
-			targetID.String, acc.ArchiveID,
-		).Scan(&relpath, &ownerUID)
-		if errors.Is(err, sql.ErrNoRows) {
-			s.writeError(w, auth.ErrNotFound)
-			return
-		}
-		if ownerUID != p.UserID {
-			s.writeError(w, auth.ErrForbidden)
-			return
-		}
-		archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
-		entryDir := filepath.Dir(filepath.Join(archDir, filepath.FromSlash(relpath)))
-		rawCur, err := os.ReadFile(filepath.Join(entryDir, "entry.json"))
+		defer s.locker.Lock(targetID.String)()
+		next, err := s.reviseEntryCore(r.Context(), acc, p, targetID.String, int(baseRev.Int64), "", []byte(contentJSON), rawFields, draftedPtr)
 		if err != nil {
-			s.writeError(w, err)
-			return
-		}
-		var next archive.EntryManifest
-		_ = json.Unmarshal(rawCur, &next)
-		if err := s.applyEntryPatch(&next, []byte(contentJSON), rawFields); err != nil {
-			s.writeError(w, err)
-			return
-		}
-		nowStr := s.now().Format(time.RFC3339)
-		next.Revision.CreatedUTC = nowStr
-		next.Revision.CreatedByUsername = p.Username
-		next.Revision.DraftedBy = draftedPtr
-
-		// If conflict occurs, draft stays untouched and 409 is returned!
-		newSHA, err := archive.ReviseEntry(entryDir, next, int(baseRev.Int64))
-		if err != nil {
-			s.writeError(w, err)
-			return
-		}
-		rawNew, _ := os.ReadFile(filepath.Join(entryDir, "entry.json"))
-		_ = json.Unmarshal(rawNew, &next)
-		var st archive.EntryState
-		if rawSt, err := os.ReadFile(filepath.Join(entryDir, "entry.state.json")); err == nil {
-			_ = json.Unmarshal(rawSt, &st)
-		}
-		tx, err := s.db.BeginTx(r.Context(), nil)
-		if err != nil {
-			s.writeError(w, err)
-			return
-		}
-		defer func() { _ = tx.Rollback() }()
-		if err := s.indexEntryInTx(r.Context(), tx, acc.ArchiveID, archDir, entryDir, next, st, newSHA, ownerUID, p.UserID); err != nil {
-			s.writeError(w, err)
-			return
-		}
-		if err := tx.Commit(); err != nil {
 			s.writeError(w, err)
 			return
 		}
@@ -502,6 +539,7 @@ func (s *Server) handleAddPin(w http.ResponseWriter, r *http.Request, p *auth.Pr
 	}
 
 	entryID := r.PathValue("id")
+	defer s.locker.Lock(entryID)()
 	nowStr := s.now().Format(time.RFC3339)
 	visCond, visArgs := visibleEntryWhere("e", p, nowStr, "all")
 	var relpath, ownerUID, vis string
@@ -534,28 +572,20 @@ func (s *Server) handleAddPin(w http.ResponseWriter, r *http.Request, p *auth.Pr
 	}
 
 	entryDir := filepath.Dir(filepath.Join(s.cfg.DataDir, "archives", acc.Slug, filepath.FromSlash(relpath)))
-	statePath := filepath.Join(entryDir, "entry.state.json")
-	var st archive.EntryState
-	if rawSt, err := os.ReadFile(statePath); err == nil {
-		_ = json.Unmarshal(rawSt, &st)
-	}
-	found := false
-	for _, pin := range st.WorldPins {
-		if pin.WorldItemID == req.WorldItemID {
-			found = true
-			break
+	if err := archive.UpdateEntryStateAtomic(nil, entryDir, entryID, func(st *archive.EntryState) error {
+		for _, pin := range st.WorldPins {
+			if pin.WorldItemID == req.WorldItemID {
+				return nil
+			}
 		}
-	}
-	if !found {
 		st.WorldPins = append(st.WorldPins, archive.WorldPin{
 			WorldItemID:      req.WorldItemID,
 			UTCDate:          utcDate,
 			PinnedByUsername: p.Username,
 			PinnedUTC:        nowStr,
 		})
-	}
-	rawSt, _ := archive.MarshalCanonical(st)
-	if err := archive.WriteFileAtomic(statePath, rawSt, 0o644); err != nil {
+		return nil
+	}); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -581,6 +611,7 @@ func (s *Server) handleDeletePin(w http.ResponseWriter, r *http.Request, p *auth
 		return
 	}
 	entryID := r.PathValue("id")
+	defer s.locker.Lock(entryID)()
 	worldItemID := r.PathValue("worldItemId")
 	nowStr := s.now().Format(time.RFC3339)
 	visCond, visArgs := visibleEntryWhere("e", p, nowStr, "all")
@@ -601,20 +632,16 @@ func (s *Server) handleDeletePin(w http.ResponseWriter, r *http.Request, p *auth
 	}
 
 	entryDir := filepath.Dir(filepath.Join(s.cfg.DataDir, "archives", acc.Slug, filepath.FromSlash(relpath)))
-	statePath := filepath.Join(entryDir, "entry.state.json")
-	var st archive.EntryState
-	if rawSt, err := os.ReadFile(statePath); err == nil {
-		_ = json.Unmarshal(rawSt, &st)
-	}
-	kept := make([]archive.WorldPin, 0, len(st.WorldPins))
-	for _, pin := range st.WorldPins {
-		if pin.WorldItemID != worldItemID {
-			kept = append(kept, pin)
+	if err := archive.UpdateEntryStateAtomic(nil, entryDir, entryID, func(st *archive.EntryState) error {
+		kept := make([]archive.WorldPin, 0, len(st.WorldPins))
+		for _, pin := range st.WorldPins {
+			if pin.WorldItemID != worldItemID {
+				kept = append(kept, pin)
+			}
 		}
-	}
-	st.WorldPins = kept
-	rawSt, _ := archive.MarshalCanonical(st)
-	if err := archive.WriteFileAtomic(statePath, rawSt, 0o644); err != nil {
+		st.WorldPins = kept
+		return nil
+	}); err != nil {
 		s.writeError(w, err)
 		return
 	}

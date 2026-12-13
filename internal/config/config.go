@@ -16,6 +16,8 @@ const ServerKeySize = 32
 type Config struct {
 	DataDir            string
 	ListenAddr         string
+	PublicURL          string
+	TrustProxy         bool
 	DefaultArchiveSlug string
 }
 
@@ -24,6 +26,8 @@ func Default() Config {
 	return Config{
 		DataDir:            "./data",
 		ListenAddr:         "127.0.0.1:8765",
+		PublicURL:          "http://127.0.0.1:8765",
+		TrustProxy:         false,
 		DefaultArchiveSlug: "family",
 	}
 }

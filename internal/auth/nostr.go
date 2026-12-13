@@ -180,21 +180,18 @@ func urlsMatch(signedURL, expectedURL string) bool {
 	if signedURL == "" || expectedURL == "" {
 		return false
 	}
-	if signedURL == expectedURL {
-		return true
-	}
 	su, err1 := url.Parse(signedURL)
 	eu, err2 := url.Parse(expectedURL)
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	if su.Path != eu.Path || su.RawQuery != eu.RawQuery {
+	// Must-Fix #2: require absolute URL with explicit scheme + host; never accept
+	// relative u tags or hostless comparisons.
+	if !su.IsAbs() || su.Host == "" || !eu.IsAbs() || eu.Host == "" {
 		return false
 	}
-	// If both carry a host, require scheme + host equality; if expectedURL is a
-	// relative path (behind a proxy without forwarded host), path+query suffices.
-	if eu.Host != "" && su.Host != "" {
-		return strings.EqualFold(su.Scheme, eu.Scheme) && strings.EqualFold(su.Host, eu.Host)
-	}
-	return true
+	return strings.EqualFold(su.Scheme, eu.Scheme) &&
+		strings.EqualFold(su.Host, eu.Host) &&
+		su.Path == eu.Path &&
+		su.RawQuery == eu.RawQuery
 }

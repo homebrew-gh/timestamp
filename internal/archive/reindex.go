@@ -115,12 +115,18 @@ func cleanTempFiles(root string) (int, error) {
 	count := 0
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
-		}
-		if d.IsDir() {
 			return nil
 		}
-		if strings.Contains(d.Name(), ".tmp-") {
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".trash-") {
+				if rmErr := os.RemoveAll(path); rmErr == nil {
+					count++
+				}
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if isExactTempFile(d.Name()) {
 			if rmErr := os.Remove(path); rmErr == nil {
 				count++
 			}
@@ -128,6 +134,24 @@ func cleanTempFiles(root string) (int, error) {
 		return nil
 	})
 	return count, err
+}
+
+func isExactTempFile(name string) bool {
+	idx := strings.LastIndex(name, ".tmp-")
+	if idx < 0 {
+		return false
+	}
+	suffix := name[idx+5:]
+	if len(suffix) != 12 {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		c := suffix[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, error) {
@@ -147,8 +171,8 @@ func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, 
 	}
 
 	if rawEnts, err := os.ReadFile(filepath.Join(archDir, "entities.json")); err == nil {
-		if err := json.Unmarshal(rawEnts, &loaded.archiveEnts); err != nil {
-			return loadedArchive{}, fmt.Errorf("parse entities.json: %w", err)
+		if err := DecodeJSONUseNumber(rawEnts, &loaded.archiveEnts); err != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped corrupt entities.json in %s: %v", archDir, err))
 		}
 	}
 
@@ -161,8 +185,9 @@ func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, 
 			entPath := filepath.Join(privRoot, pu.Name(), "entities.json")
 			if rawPriv, err := os.ReadFile(entPath); err == nil {
 				var ef EntitiesFile
-				if err := json.Unmarshal(rawPriv, &ef); err != nil {
-					return loadedArchive{}, fmt.Errorf("parse %s: %w", entPath, err)
+				if err := DecodeJSONUseNumber(rawPriv, &ef); err != nil {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped corrupt %s: %v", entPath, err))
+					continue
 				}
 				loaded.privateEnts[pu.Name()] = ef
 			}
@@ -170,8 +195,8 @@ func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, 
 	}
 
 	if rawLeg, err := os.ReadFile(filepath.Join(archDir, "legacy.json")); err == nil {
-		if err := json.Unmarshal(rawLeg, &loaded.legacy); err != nil {
-			return loadedArchive{}, fmt.Errorf("parse legacy.json: %w", err)
+		if err := DecodeJSONUseNumber(rawLeg, &loaded.legacy); err != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped corrupt legacy.json in %s: %v", archDir, err))
 		}
 	}
 
@@ -183,11 +208,13 @@ func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, 
 		}
 		rawW, err := os.ReadFile(path)
 		if err != nil {
-			return err
+			report.Warnings = append(report.Warnings, fmt.Sprintf("unreadable world snapshot %s: %v", path, err))
+			return nil
 		}
 		var wd WorldDayFile
-		if err := json.Unmarshal(rawW, &wd); err != nil {
-			return fmt.Errorf("parse world snapshot %s: %w", path, err)
+		if err := DecodeJSONUseNumber(rawW, &wd); err != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped corrupt world snapshot %s: %v", path, err))
+			return nil
 		}
 		rel, _ := filepath.Rel(archDir, path)
 		loaded.worldDays = append(loaded.worldDays, loadedWorldDay{
@@ -232,7 +259,8 @@ func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, 
 	for _, entryDir := range candidateDirs {
 		le, reconciled, err := loadSingleEntry(archDir, entryDir, worldTextByDate)
 		if err != nil {
-			return loadedArchive{}, fmt.Errorf("load entry %s: %w", entryDir, err)
+			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped corrupt/invalid entry %s: %v", entryDir, err))
+			continue
 		}
 		if reconciled {
 			report.ReconciledMoves++
@@ -255,6 +283,9 @@ func loadSingleEntry(archDir, entryDir string, worldTextByDate map[string]string
 		return loadedEntry{}, false, err
 	}
 	normalizeEntryManifest(&m)
+	if err := ValidateEntryManifest(&m); err != nil {
+		return loadedEntry{}, false, err
+	}
 	mSHA := SHA256Bytes(rawM)
 
 	// Rule 4: manifest visibility wins over folder path.
@@ -360,7 +391,9 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 		return fmt.Errorf("defer foreign keys: %w", err)
 	}
 
-	// Clear [disk] tables and derived search/sync state; preserve [db] user/auth/draft state.
+	// Clear only [disk] child tables and derived search/sync index; NEVER delete
+	// archives rows that still exist on disk so [db] tables (drafts, preferences,
+	// invitations, credentials) survive intact (Must-Fix #9).
 	clearTables := []string{
 		"entries_fts",
 		"entry_removals",
@@ -382,7 +415,6 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 		"legacy_stewards",
 		"legacy_config",
 		"archive_members",
-		"archives",
 	}
 	for _, tbl := range clearTables {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
@@ -397,9 +429,44 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 	report.UnclaimedUsersCreated = createdCount
 
 	allEntryIDs := map[string]bool{}
+	validEntityIDs := map[string]bool{}
+	validEventIDs := map[string]bool{}
+	presentArchives := map[string]bool{}
 	for _, a := range archives {
+		presentArchives[a.manifest.ID] = true
 		for _, e := range a.entries {
 			allEntryIDs[e.manifest.ID] = true
+		}
+		for _, ef := range append([]EntitiesFile{a.archiveEnts}, mapValues(a.privateEnts)...) {
+			for _, ent := range ef.Entities {
+				if ValidateUUID(ent.ID) == nil {
+					validEntityIDs[ent.ID] = true
+				}
+			}
+			for _, ev := range ef.SharedEvents {
+				if ValidateUUID(ev.ID) == nil {
+					validEventIDs[ev.ID] = true
+				}
+			}
+		}
+	}
+
+	// Remove only archives whose folders no longer exist on disk.
+	archRows, err := tx.QueryContext(ctx, `SELECT id FROM archives`)
+	if err != nil {
+		return err
+	}
+	var staleArchIDs []string
+	for archRows.Next() {
+		var id string
+		if archRows.Scan(&id) == nil && !presentArchives[id] {
+			staleArchIDs = append(staleArchIDs, id)
+		}
+	}
+	_ = archRows.Close()
+	for _, staleID := range staleArchIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM archives WHERE id = ?`, staleID); err != nil {
+			return err
 		}
 	}
 
@@ -408,12 +475,18 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 		report.Archives++
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO archives (id, slug, title, kind, disk_dir, world_context_enabled, created_utc)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+				slug = excluded.slug,
+				title = excluded.title,
+				kind = excluded.kind,
+				disk_dir = excluded.disk_dir,
+				world_context_enabled = excluded.world_context_enabled`,
 			a.manifest.ID, a.manifest.Slug, a.manifest.Title, a.manifest.Kind,
 			filepath.ToSlash(filepath.Join("archives", a.manifest.Slug)),
 			boolToInt(a.manifest.WorldContextEnabled), a.manifest.CreatedUTC,
 		); err != nil {
-			return fmt.Errorf("insert archive %s: %w", a.manifest.Slug, err)
+			return fmt.Errorf("upsert archive %s: %w", a.manifest.Slug, err)
 		}
 
 		for _, mem := range a.manifest.Members {
@@ -474,12 +547,20 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 					return err
 				}
 				for _, ln := range ent.Links {
+					if ValidateSuiteRef(ln.Ref) != nil {
+						report.Warnings = append(report.Warnings, fmt.Sprintf("skipped invalid entity link ref %q on %s", ln.Ref, ent.ID))
+						continue
+					}
 					if err := insertRecordLink(ctx, tx, a.manifest.ID, nil, &ent.ID, nil, ln, ent.CreatedByUsername, ent.CreatedUTC, userIDs); err != nil {
 						return err
 					}
 				}
 			}
 			for _, el := range ef.file.EntityLinks {
+				if !validEntityIDs[el.FromEntityID] || !validEntityIDs[el.ToEntityID] {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped dangling entity_link %s", el.ID))
+					continue
+				}
 				if _, err := tx.ExecContext(ctx,
 					`INSERT INTO entity_links (id, archive_id, from_entity_id, to_entity_id, relation, start_date, end_date, notes)
 					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -489,6 +570,10 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 				}
 			}
 			for _, sa := range ef.file.SameAs {
+				if !validEntityIDs[sa.EntityID] || !validEntityIDs[sa.SameAsEntityID] {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped dangling entity_same_as (%s, %s)", sa.EntityID, sa.SameAsEntityID))
+					continue
+				}
 				e1, e2 := sa.EntityID, sa.SameAsEntityID
 				if e1 > e2 {
 					e1, e2 = e2, e1
@@ -655,6 +740,17 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 				locLon = m.Location.Lon
 			}
 
+			authorEntID := m.AuthorEntityID
+			if authorEntID != nil && !validEntityIDs[*authorEntID] {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("nulled dangling author_entity_id %s on %s", *authorEntID, m.ID))
+				authorEntID = nil
+			}
+			sharedEvID := m.SharedEventID
+			if sharedEvID != nil && !validEventIDs[*sharedEvID] {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("nulled dangling shared_event_id %s on %s", *sharedEvID, m.ID))
+				sharedEvID = nil
+			}
+
 			ownerUID := userIDs[m.OwnerUsername]
 			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO entries (
@@ -668,7 +764,7 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 					external_id, extensions_json, manifest_relpath, manifest_sha256,
 					current_revision, deleted_utc, change_seq
 				) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-				m.ID, a.manifest.ID, ownerUID, m.AuthorEntityID, m.SharedEventID,
+				m.ID, a.manifest.ID, ownerUID, authorEntID, sharedEvID,
 				m.Type, m.Provenance, m.Visibility, sharedFromID, sharedFromSHA,
 				m.Unlock.AtUTC, encMode, encPayload,
 				m.Times.RecordedUTC, m.Times.RecordedTimezone,
@@ -703,6 +799,10 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 			}
 
 			for _, eid := range m.EntityIDs {
+				if !validEntityIDs[eid] {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped dangling entry_entity %s on %s", eid, m.ID))
+					continue
+				}
 				if _, err := tx.ExecContext(ctx,
 					`INSERT OR IGNORE INTO entry_entities (entry_id, entity_id, role) VALUES (?, ?, 'mentioned')`,
 					m.ID, eid,
@@ -712,6 +812,10 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 			}
 
 			for _, ln := range m.Links {
+				if ValidateSuiteRef(ln.Ref) != nil {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped invalid link ref %q on %s", ln.Ref, m.ID))
+					continue
+				}
 				createdBy := m.Revision.CreatedByUsername
 				if err := insertRecordLink(ctx, tx, a.manifest.ID, &m.ID, nil, nil, ln, &createdBy, m.Revision.CreatedUTC, userIDs); err != nil {
 					return err

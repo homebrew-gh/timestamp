@@ -88,7 +88,7 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 
 **Done when (Met 13 Dec 2026):** Timelinize notes and Shoutrrr fork are recorded, and [`SCHEMA.md`](SCHEMA.md) (v0.1) + [`BRIEF.md`](BRIEF.md) + [`ROADMAP.md`](ROADMAP.md) are clean and consistent.
 
-### Phase 1: Core server & basic multi-user — Completed (13 Dec 2026)
+### Phase 1: Core server & basic multi-user — In review (13 Dec 2026)
 
 - Go binary: config, `/data/secrets/server.key` initialization on first startup, SQLite (`WAL` + `FTS5`) with `goose` migrations, plain-folder layout, stdlib `net/http` handlers.
 - Accounts and sign-in: **Sign in with Nostr** as the primary method, email and password for everyone else, several keys per account (rotation = add new, remove old, which ends that key's sessions), invitation-only joining by email link or npub, and admin password resets. The server only verifies one kind of thing, a NIP-98 signed event: the browser extension (NIP-07), Amber (NIP-55) and remote signers (NIP-46 `bunker://`) all run on the client and produce that same event, so the server opens no relay connections in this phase. Archive membership, and strict `private` vs. `family` visibility enforcement on every read (included early so real family dogfooding works cleanly).
@@ -100,7 +100,7 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 - `timestamp reindex`: rebuild every `[disk]` table from archive folders (creating locked `'unclaimed'` placeholder accounts on fresh DB recovery, checking foreign keys at commit so entries can point at each other in any order, and tolerating `shared_from` links to hard-deleted originals).
 - Plain-folder export with the per-person export rules, and nightly `VACUUM INTO` database backup.
 
-**Done when (Met 13 Dec 2026 — verified across `internal/config`, `internal/db`, `internal/archive`, `internal/auth`, `internal/export`, and `internal/api`):**
+**Done when:**
 1. Delete `timestamp.db`, run `timestamp reindex`, and every entry, entity, link, and visibility boundary comes back intact.
 2. Two family accounts keep `private` entries strictly isolated while selectively sharing entries onto the `family` timeline: after sharing an edited entry, the family can see only the shared version, never its drafts, and nothing about the other person's private days shows up in wall counts, world days, pins, or entity or shared-event lists.
 3. Plain-folder export produces valid self-describing manifests and Markdown/JSON files.

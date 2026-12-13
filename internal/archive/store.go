@@ -14,9 +14,10 @@ import (
 )
 
 var (
-	ErrConflict = errors.New("revision conflict")
-	ErrNotFound = errors.New("not found")
-	ErrInvalid  = errors.New("invalid manifest")
+	ErrConflict           = errors.New("revision conflict")
+	ErrNotFound           = errors.New("not found")
+	ErrInvalid            = errors.New("invalid manifest")
+	ErrUnsupportedVersion = errors.New("unsupported schema version")
 )
 
 const archiveReadmeText = `# TimeStamp Archive (Plain-Folder Format v0.1)
@@ -121,6 +122,9 @@ func WriteNewEntry(archiveDir string, m EntryManifest, st EntryState) (string, s
 	if err := validateEntryBasics(&m); err != nil {
 		return "", "", err
 	}
+	if err := ValidateEntryManifest(&m); err != nil {
+		return "", "", err
+	}
 	if m.ID == "" {
 		u, err := uuid.NewV7()
 		if err != nil {
@@ -143,7 +147,10 @@ func WriteNewEntry(archiveDir string, m EntryManifest, st EntryState) (string, s
 		return "", "", fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	year := entryYear(m.Times.DateAbout.DateSort)
-	entryDir := filepath.Join(bucket, year, EntryFolderName(m.Times.DateAbout.DateSort, m.ID))
+	entryDir, err := SafeJoinInside(bucket, filepath.Join(year, EntryFolderName(m.Times.DateAbout.DateSort, m.ID)))
+	if err != nil {
+		return "", "", err
+	}
 	if err := os.MkdirAll(filepath.Join(entryDir, "revisions"), 0o755); err != nil {
 		return "", "", fmt.Errorf("create entry dir: %w", err)
 	}
@@ -184,9 +191,17 @@ func ReviseEntry(entryDir string, next EntryManifest, expectedRevision int) (str
 		}
 		return "", fmt.Errorf("read current entry.json: %w", err)
 	}
+
+	var curRaw map[string]any
+	if err := DecodeJSONUseNumber(curBytes, &curRaw); err != nil {
+		return "", fmt.Errorf("parse current raw entry.json: %w", err)
+	}
 	var cur EntryManifest
-	if err := json.Unmarshal(curBytes, &cur); err != nil {
+	if err := DecodeJSONUseNumber(curBytes, &cur); err != nil {
 		return "", fmt.Errorf("parse current entry.json: %w", err)
+	}
+	if cur.SchemaVersion > MaxSupportedSchemaVersion || cur.SchemaVersion < 1 {
+		return "", fmt.Errorf("%w: cannot revise schema_version %d", ErrUnsupportedVersion, cur.SchemaVersion)
 	}
 	if cur.Revision.Version != expectedRevision {
 		return "", fmt.Errorf("%w: expected revision %d, current is %d", ErrConflict, expectedRevision, cur.Revision.Version)
@@ -195,9 +210,6 @@ func ReviseEntry(entryDir string, next EntryManifest, expectedRevision int) (str
 	curSHA := SHA256Bytes(curBytes)
 	normalizeEntryManifest(&next)
 	next.SchemaVersion = cur.SchemaVersion
-	if next.SchemaVersion == 0 {
-		next.SchemaVersion = 1
-	}
 	next.ID = cur.ID
 	next.ArchiveID = cur.ArchiveID
 	next.OwnerUsername = cur.OwnerUsername
@@ -209,8 +221,13 @@ func ReviseEntry(entryDir string, next EntryManifest, expectedRevision int) (str
 	if err := validateEntryBasics(&next); err != nil {
 		return "", err
 	}
+	if err := ValidateEntryManifest(&next); err != nil {
+		return "", err
+	}
 
-	nextBytes, err := MarshalCanonical(next)
+	// Rule 9: merge next over curRaw using UseNumber so unknown top-level/nested
+	// fields and exact 64-bit integer precision in extensions are preserved.
+	nextBytes, err := mergeEntryManifestPreservingUnknown(curRaw, next)
 	if err != nil {
 		return "", err
 	}
@@ -301,12 +318,21 @@ func MoveEntryForVisibility(archiveDir, entryDir, newVisibility, ownerUsername s
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return "", err
 	}
+	if err := ValidateDateYYYYMMDD(m.Times.DateAbout.DateSort); err != nil {
+		return "", err
+	}
+	if err := ValidateUUID(m.ID); err != nil {
+		return "", err
+	}
 	year := entryYear(m.Times.DateAbout.DateSort)
-	destParent := filepath.Join(bucket, year)
+	destDir, err := SafeJoinInside(bucket, filepath.Join(year, EntryFolderName(m.Times.DateAbout.DateSort, m.ID)))
+	if err != nil {
+		return "", err
+	}
+	destParent := filepath.Dir(destDir)
 	if err := os.MkdirAll(destParent, 0o755); err != nil {
 		return "", fmt.Errorf("mkdir destination bucket %s: %w", destParent, err)
 	}
-	destDir := filepath.Join(destParent, filepath.Base(entryDir))
 	if filepath.Clean(entryDir) == filepath.Clean(destDir) {
 		return destDir, nil
 	}
@@ -329,6 +355,36 @@ type ShareOptions struct {
 	CreatedUTC           string
 }
 
+func filterSharedMetadata(src EntryManifest, opts ShareOptions) (*string, []string, *string, []RecordLink) {
+	authorEnt := src.AuthorEntityID
+	if authorEnt != nil && !opts.AllowedEntityIDs[*authorEnt] {
+		authorEnt = nil
+	}
+	filteredEntities := make([]string, 0, len(src.EntityIDs))
+	for _, eid := range src.EntityIDs {
+		if opts.AllowedEntityIDs[eid] {
+			filteredEntities = append(filteredEntities, eid)
+		}
+	}
+	var sharedEv *string
+	if opts.KeepSharedEvent {
+		sharedEv = src.SharedEventID
+	}
+	filteredLinks := make([]RecordLink, 0, len(src.Links))
+	for _, ln := range src.Links {
+		if strings.HasPrefix(ln.Ref, "timestamp:") {
+			if opts.AllowedTimeStampRefs[ln.Ref] {
+				filteredLinks = append(filteredLinks, ln)
+			}
+			continue
+		}
+		if opts.AllowedExternalRefs[ln.Ref] {
+			filteredLinks = append(filteredLinks, ln)
+		}
+	}
+	return authorEnt, filteredEntities, sharedEv, filteredLinks
+}
+
 // ShareEntryCopy creates a sealed copy of srcDir inside the wider visibility
 // bucket, hard-linking media files, stripping private entities/events/links,
 // and leaving srcDir and its draft/revision history untouched.
@@ -344,7 +400,7 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 		return "", EntryManifest{}, "", err
 	}
 	var src EntryManifest
-	if err := json.Unmarshal(srcBytes, &src); err != nil {
+	if err := DecodeJSONUseNumber(srcBytes, &src); err != nil {
 		return "", EntryManifest{}, "", fmt.Errorf("parse source entry.json: %w", err)
 	}
 	srcSHA := SHA256Bytes(srcBytes)
@@ -377,35 +433,7 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 		EntryID: src.ID,
 		SHA256:  srcSHA,
 	}
-
-	if copied.AuthorEntityID != nil && !opts.AllowedEntityIDs[*copied.AuthorEntityID] {
-		copied.AuthorEntityID = nil
-	}
-	filteredEntities := make([]string, 0, len(src.EntityIDs))
-	for _, eid := range src.EntityIDs {
-		if opts.AllowedEntityIDs[eid] {
-			filteredEntities = append(filteredEntities, eid)
-		}
-	}
-	copied.EntityIDs = filteredEntities
-
-	if !opts.KeepSharedEvent {
-		copied.SharedEventID = nil
-	}
-
-	filteredLinks := make([]RecordLink, 0, len(src.Links))
-	for _, ln := range src.Links {
-		if strings.HasPrefix(ln.Ref, "timestamp:") {
-			if opts.AllowedTimeStampRefs[ln.Ref] {
-				filteredLinks = append(filteredLinks, ln)
-			}
-			continue
-		}
-		if opts.AllowedExternalRefs[ln.Ref] {
-			filteredLinks = append(filteredLinks, ln)
-		}
-	}
-	copied.Links = filteredLinks
+	copied.AuthorEntityID, copied.EntityIDs, copied.SharedEventID, copied.Links = filterSharedMetadata(src, opts)
 
 	// Assign fresh media IDs so SQLite media_assets.id primary keys never collide.
 	bucket, err := VisibilityBucketDir(archiveDir, copied.Visibility, copied.OwnerUsername)
@@ -444,10 +472,16 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 		nm := m
 		nm.ID = newMID
 		if m.Origin == "local" && m.OriginalRelpath != nil {
-			srcOrig := filepath.Join(srcDir, filepath.FromSlash(*m.OriginalRelpath))
+			srcOrig, err := SafeJoinInside(srcDir, *m.OriginalRelpath)
+			if err != nil {
+				return "", EntryManifest{}, "", err
+			}
 			baseName := filepath.Base(srcOrig)
 			rel := filepath.ToSlash(filepath.Join("media", newMID, baseName))
-			destOrig := filepath.Join(destDir, filepath.FromSlash(rel))
+			destOrig, err := SafeJoinInside(destDir, rel)
+			if err != nil {
+				return "", EntryManifest{}, "", err
+			}
 			if err := LinkOrCopy(srcOrig, destOrig); err != nil {
 				return "", EntryManifest{}, "", fmt.Errorf("copy/link media %s: %w", m.ID, err)
 			}
@@ -469,6 +503,9 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 	}
 
 	normalizeEntryManifest(&copied)
+	if err := ValidateEntryManifest(&copied); err != nil {
+		return "", EntryManifest{}, "", err
+	}
 	rawCopied, err := MarshalCanonical(copied)
 	if err != nil {
 		return "", EntryManifest{}, "", err
@@ -488,6 +525,66 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 	}
 
 	return destDir, copied, copiedSHA, nil
+}
+
+// ReviseSharedCopy updates an existing shared entry directory on disk with the latest
+// sanitized snapshot from srcDir via ReviseEntry, avoiding duplicate family entries.
+func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts ShareOptions) (EntryManifest, string, error) {
+	srcBytes, err := os.ReadFile(filepath.Join(srcDir, "entry.json"))
+	if err != nil {
+		return EntryManifest{}, "", err
+	}
+	var src EntryManifest
+	if err := DecodeJSONUseNumber(srcBytes, &src); err != nil {
+		return EntryManifest{}, "", fmt.Errorf("parse source entry.json: %w", err)
+	}
+	srcSHA := SHA256Bytes(srcBytes)
+
+	dstBytes, err := os.ReadFile(filepath.Join(sharedDir, "entry.json"))
+	if err != nil {
+		return EntryManifest{}, "", err
+	}
+	var next EntryManifest
+	if err := DecodeJSONUseNumber(dstBytes, &next); err != nil {
+		return EntryManifest{}, "", fmt.Errorf("parse existing shared entry.json: %w", err)
+	}
+
+	createdUTC := opts.CreatedUTC
+	if createdUTC == "" {
+		createdUTC = time.Now().UTC().Format(time.RFC3339)
+	}
+	createdBy := opts.CreatedByUsername
+	if createdBy == "" {
+		createdBy = src.OwnerUsername
+	}
+
+	next.Type = src.Type
+	next.Provenance = src.Provenance
+	next.Times = src.Times
+	next.Unlock = src.Unlock
+	next.Title = src.Title
+	next.Body = src.Body
+	next.Caption = src.Caption
+	next.Location = src.Location
+	next.Tags = src.Tags
+	next.Sources = src.Sources
+	next.Extensions = src.Extensions
+	next.SharedFrom = &SharedFrom{EntryID: src.ID, SHA256: srcSHA}
+	next.AuthorEntityID, next.EntityIDs, next.SharedEventID, next.Links = filterSharedMetadata(src, opts)
+	next.Revision.CreatedUTC = createdUTC
+	next.Revision.CreatedByUsername = createdBy
+	next.Revision.DraftedBy = nil
+
+	newSHA, err := ReviseEntry(sharedDir, next, expectedSharedRev)
+	if err != nil {
+		return EntryManifest{}, "", err
+	}
+	rawOut, err := os.ReadFile(filepath.Join(sharedDir, "entry.json"))
+	if err != nil {
+		return EntryManifest{}, "", err
+	}
+	_ = DecodeJSONUseNumber(rawOut, &next)
+	return next, newSHA, nil
 }
 
 func normalizeEntryManifest(m *EntryManifest) {
@@ -557,6 +654,109 @@ func formatRevisionTimestamp(rfc3339 string) string {
 		return t.UTC().Format("2006-01-02T150405Z")
 	}
 	return time.Now().UTC().Format("2006-01-02T150405Z")
+}
+
+// mergeEntryManifestPreservingUnknown encodes next on top of curRaw while
+// retaining unknown top-level fields, unknown nested map keys (location, unlock,
+// revision, times), and exact json.Number integers in extensions.
+func mergeEntryManifestPreservingUnknown(curRaw map[string]any, next EntryManifest) ([]byte, error) {
+	nextRawBytes, err := MarshalCanonical(next)
+	if err != nil {
+		return nil, err
+	}
+	var nextMap map[string]any
+	if err := DecodeJSONUseNumber(nextRawBytes, &nextMap); err != nil {
+		return nil, err
+	}
+
+	merged := make(map[string]any, len(curRaw)+len(nextMap))
+	for k, v := range curRaw {
+		merged[k] = v
+	}
+	nestedMergeKeys := map[string]bool{"location": true, "unlock": true, "times": true, "revision": true}
+	for k, newVal := range nextMap {
+		if nestedMergeKeys[k] {
+			oldSub, okOld := curRaw[k].(map[string]any)
+			newSub, okNew := newVal.(map[string]any)
+			if okOld && okNew {
+				merged[k] = mergeMapPreservingUnknown(oldSub, newSub)
+				continue
+			}
+		}
+		if k == "extensions" {
+			oldExt, okOld := curRaw["extensions"].(map[string]any)
+			newExt, okNew := newVal.(map[string]any)
+			if okOld && okNew {
+				merged[k] = preserveExactNumbers(oldExt, newExt)
+				continue
+			}
+		}
+		merged[k] = newVal
+	}
+	return MarshalCanonical(merged)
+}
+
+func mergeMapPreservingUnknown(oldM, newM map[string]any) map[string]any {
+	out := make(map[string]any, len(oldM)+len(newM))
+	for k, v := range oldM {
+		out[k] = v
+	}
+	for k, newV := range newM {
+		oldSub, okOld := oldM[k].(map[string]any)
+		newSub, okNew := newV.(map[string]any)
+		if okOld && okNew {
+			out[k] = mergeMapPreservingUnknown(oldSub, newSub)
+		} else {
+			out[k] = newV
+		}
+	}
+	return out
+}
+
+func preserveExactNumbers(oldM, newM map[string]any) map[string]any {
+	out := make(map[string]any, len(newM))
+	for k, newV := range newM {
+		oldNum, okOld := oldM[k].(json.Number)
+		newNum, okNew := newV.(json.Number)
+		if okOld && okNew {
+			if fOld, err1 := oldNum.Float64(); err1 == nil {
+				if fNew, err2 := newNum.Float64(); err2 == nil && fOld == fNew {
+					out[k] = oldNum
+					continue
+				}
+			}
+		}
+		oldSub, okOS := oldM[k].(map[string]any)
+		newSub, okNS := newV.(map[string]any)
+		if okOS && okNS {
+			out[k] = preserveExactNumbers(oldSub, newSub)
+		} else {
+			out[k] = newV
+		}
+	}
+	return out
+}
+
+// UpdateEntryStateAtomic serializes read-modify-write updates on entry.state.json
+// using locker so concurrent pin or soft-delete writes cannot clobber each other.
+func UpdateEntryStateAtomic(locker *EntryLocker, entryDir, entryID string, mutate func(*EntryState) error) error {
+	if locker != nil {
+		defer locker.Lock(entryID)()
+	}
+	statePath := filepath.Join(entryDir, "entry.state.json")
+	var st EntryState
+	if raw, err := os.ReadFile(statePath); err == nil {
+		_ = DecodeJSONUseNumber(raw, &st)
+	}
+	if err := mutate(&st); err != nil {
+		return err
+	}
+	normalizeEntryState(&st, entryID, st.ForRevision, st.OTS.StampedSHA256)
+	rawOut, err := MarshalCanonical(st)
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(statePath, rawOut, 0o644)
 }
 
 // Unused import guard for crypto/sha256 in case future helpers move here.

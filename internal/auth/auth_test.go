@@ -115,7 +115,7 @@ func TestPasswordNostrAuthInvitesAndKeyRotation(t *testing.T) {
 	}
 	reqDead := httptest.NewRequest(http.MethodGet, "http://localhost:8765/api/v1/archives", nil)
 	reqDead.Header.Set("Authorization", "Bearer "+key1SessToken)
-	if _, err := svc.AuthenticateRequest(ctx, reqDead, nil); !errors.Is(err, ErrUnauthorized) {
+	if _, err := svc.AuthenticateRequest(ctx, reqDead, "http://localhost:8765/api/v1/archives", nil); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("expected key1 session revoked after removing key1, got %v", err)
 	}
 
@@ -126,11 +126,11 @@ func TestPasswordNostrAuthInvitesAndKeyRotation(t *testing.T) {
 	b64 := base64.StdEncoding.EncodeToString(evJSON)
 	reqN98 := httptest.NewRequest(http.MethodPost, "http://localhost:8765/api/v1/archives/family/entries", strings.NewReader(string(body)))
 	reqN98.Header.Set("Authorization", "Nostr "+b64)
-	p, err := svc.AuthenticateRequest(ctx, reqN98, body)
+	p, err := svc.AuthenticateRequest(ctx, reqN98, "http://localhost:8765/api/v1/archives/family/entries", body)
 	if err != nil || p.Username != "sam" {
 		t.Fatalf("per-request NIP-98 auth failed: %v", err)
 	}
-	if _, err := svc.AuthenticateRequest(ctx, reqN98, body); !errors.Is(err, ErrUnauthorized) {
+	if _, err := svc.AuthenticateRequest(ctx, reqN98, "http://localhost:8765/api/v1/archives/family/entries", body); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("expected per-request NIP-98 replay to fail, got %v", err)
 	}
 

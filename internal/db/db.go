@@ -7,9 +7,12 @@ import (
 	"embed"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/pressly/goose/v3"
@@ -26,6 +29,13 @@ func Open(dbPath string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, fmt.Errorf("create db parent dir: %w", err)
 	}
+	// Create or tighten permissions to 0600 before opening SQLite (Must-Fix #17).
+	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("ensure db file %s: %w", dbPath, err)
+	}
+	_ = f.Close()
+	_ = os.Chmod(dbPath, 0o600)
 
 	dsn := fmt.Sprintf(
 		"file:%s?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)",
@@ -52,6 +62,12 @@ func Open(dbPath string) (*sql.DB, error) {
 	if err := seedServerMeta(context.Background(), sqlDB); err != nil {
 		_ = sqlDB.Close()
 		return nil, err
+	}
+
+	for _, suf := range []string{"", "-wal", "-shm"} {
+		if _, stErr := os.Stat(dbPath + suf); stErr == nil {
+			_ = os.Chmod(dbPath+suf, 0o600)
+		}
 	}
 
 	return sqlDB, nil
@@ -121,7 +137,7 @@ func NextChangeSeq(ctx context.Context, tx *sql.Tx) (int64, error) {
 }
 
 // Backup writes a consistent snapshot of sqlDB using VACUUM INTO into backupsDir,
-// naming it timestamp-YYYY-MM-DD.db via an atomic temp rename.
+// sets mode 0600, fsyncs the temp file before renaming, and fsyncs the directory.
 func Backup(ctx context.Context, sqlDB *sql.DB, backupsDir string, now time.Time) (string, error) {
 	if err := os.MkdirAll(backupsDir, 0o755); err != nil {
 		return "", fmt.Errorf("ensure backups dir: %w", err)
@@ -130,7 +146,7 @@ func Backup(ctx context.Context, sqlDB *sql.DB, backupsDir string, now time.Time
 	if _, err := rand.Read(suffix[:]); err != nil {
 		return "", fmt.Errorf("generate backup suffix: %w", err)
 	}
-	finalName := fmt.Sprintf("timestamp-%s.db", now.UTC().Format("2006-01-02"))
+	finalName := fmt.Sprintf("timestamp-%s.db", now.UTC().Format("2006-01-02T150405Z"))
 	finalPath := filepath.Join(backupsDir, finalName)
 	tmpPath := filepath.Join(backupsDir, finalName+".tmp-"+hex.EncodeToString(suffix[:]))
 
@@ -144,14 +160,164 @@ func Backup(ctx context.Context, sqlDB *sql.DB, backupsDir string, now time.Time
 	if _, err := sqlDB.ExecContext(ctx, `VACUUM INTO ?`, tmpPath); err != nil {
 		return "", fmt.Errorf("vacuum into %s: %w", tmpPath, err)
 	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return "", fmt.Errorf("chmod backup %s: %w", tmpPath, err)
+	}
+	if bf, err := os.OpenFile(tmpPath, os.O_RDONLY, 0o600); err == nil {
+		_ = bf.Sync()
+		_ = bf.Close()
+	}
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		return "", fmt.Errorf("rename backup %s: %w", finalPath, err)
 	}
 	cleanup = false
+	_ = os.Chmod(finalPath, 0o600)
+	_ = os.Chtimes(finalPath, now.UTC(), now.UTC())
 
 	if d, err := os.Open(backupsDir); err == nil {
 		_ = d.Sync()
 		_ = d.Close()
 	}
 	return finalPath, nil
+}
+
+// BackupIfStale checks backupsDir for recent timestamp-*.db snapshots and takes a
+// new backup if none exist or the newest snapshot is older than maxAge. When keepCount > 0,
+// older timestamp-*.db snapshots beyond the newest keepCount are pruned.
+func BackupIfStale(ctx context.Context, sqlDB *sql.DB, backupsDir string, now time.Time, maxAge time.Duration, keepCount int) (string, bool, error) {
+	if err := os.MkdirAll(backupsDir, 0o755); err != nil {
+		return "", false, fmt.Errorf("ensure backups dir: %w", err)
+	}
+	existing, err := listBackups(backupsDir)
+	if err != nil {
+		return "", false, err
+	}
+	needBackup := len(existing) == 0
+	if !needBackup {
+		newest := existing[len(existing)-1]
+		ts, ok := parseBackupTime(newest)
+		if !ok {
+			if fi, err := os.Stat(newest); err == nil {
+				ts = fi.ModTime().UTC()
+				ok = true
+			}
+		}
+		if !ok || now.UTC().Sub(ts) >= maxAge {
+			needBackup = true
+		}
+	}
+
+	var outPath string
+	if needBackup {
+		outPath, err = Backup(ctx, sqlDB, backupsDir, now)
+		if err != nil {
+			return "", false, err
+		}
+		existing, err = listBackups(backupsDir)
+		if err != nil {
+			return outPath, true, err
+		}
+	}
+	if keepCount > 0 && len(existing) > keepCount {
+		for _, old := range existing[:len(existing)-keepCount] {
+			_ = os.Remove(old)
+		}
+	}
+	return outPath, needBackup, nil
+}
+
+func listBackups(backupsDir string) ([]string, error) {
+	entries, err := os.ReadDir(backupsDir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if strings.HasPrefix(name, "timestamp-") && strings.HasSuffix(name, ".db") && !strings.Contains(name, ".tmp-") {
+			out = append(out, filepath.Join(backupsDir, name))
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func parseBackupTime(path string) (time.Time, bool) {
+	base := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "timestamp-"), ".db")
+	for _, layout := range []string{"2006-01-02T150405Z", "2006-01-02"} {
+		if t, err := time.Parse(layout, base); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// Restore validates backupPath as an intact SQLite database, writes it atomically
+// to targetDBPath with mode 0600, and clears any stale -wal / -shm sidecars.
+func Restore(backupPath, targetDBPath string) error {
+	// Verify backup opens cleanly and passes integrity check.
+	dsn := fmt.Sprintf("file:%s?mode=ro", filepath.ToSlash(backupPath))
+	checkDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return fmt.Errorf("open backup %s: %w", backupPath, err)
+	}
+	var integrity string
+	if err := checkDB.QueryRow(`PRAGMA quick_check`).Scan(&integrity); err != nil {
+		_ = checkDB.Close()
+		return fmt.Errorf("verify backup %s: %w", backupPath, err)
+	}
+	_ = checkDB.Close()
+	if integrity != "ok" {
+		return fmt.Errorf("backup %s failed integrity check: %s", backupPath, integrity)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(targetDBPath), 0o755); err != nil {
+		return fmt.Errorf("mkdir db dir: %w", err)
+	}
+	src, err := os.Open(backupPath)
+	if err != nil {
+		return fmt.Errorf("open backup %s: %w", backupPath, err)
+	}
+	defer src.Close()
+
+	var suffix [6]byte
+	_, _ = rand.Read(suffix[:])
+	tmpPath := targetDBPath + ".restore-tmp-" + hex.EncodeToString(suffix[:])
+	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("create restore temp %s: %w", tmpPath, err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = dst.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := io.Copy(dst, src); err != nil {
+		return fmt.Errorf("copy backup: %w", err)
+	}
+	if err := dst.Sync(); err != nil {
+		return fmt.Errorf("fsync restored db: %w", err)
+	}
+	if err := dst.Close(); err != nil {
+		return fmt.Errorf("close restored db: %w", err)
+	}
+
+	for _, suf := range []string{"-wal", "-shm"} {
+		_ = os.Remove(targetDBPath + suf)
+	}
+	if err := os.Rename(tmpPath, targetDBPath); err != nil {
+		return fmt.Errorf("rename restored db: %w", err)
+	}
+	cleanup = false
+	_ = os.Chmod(targetDBPath, 0o600)
+	if d, err := os.Open(filepath.Dir(targetDBPath)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
