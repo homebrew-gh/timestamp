@@ -53,7 +53,7 @@ How to read the "How" column:
 | Passwords | `golang.org/x/crypto` (argon2id) | Library | Password and token hashing |
 | TV / device sign-in | OAuth 2.0 Device Authorization Grant (RFC 8628) | Pattern | Standard "enter this code on your phone" flow |
 | AI-agent tools | MCP official Go SDK (`modelcontextprotocol/go-sdk`) | Library | `stdio` first, scoped Streamable HTTP later |
-| Notification router | Shoutrrr (`containrrr/shoutrrr` or a maintained fork) | Library | One URL setting reaches Telegram, Discord, Matrix, Pushover, ntfy and more. Confirm which fork is maintained in Phase 0 |
+| Notification router | Shoutrrr (`github.com/nicholas-fedor/shoutrrr`) | Library | Actively maintained community fork replacing unmaintained `containrrr/shoutrrr`. One URL reaches Telegram, Discord, Matrix, Pushover, ntfy and more |
 | Nostr sign-in & DMs | `go-nostr` (NIP-98 verification; NIP-17 / NIP-44 DMs) | Library | Phase 1: verify NIP-98 signed events (Schnorr signatures) for sign-in, with no relay connections. Phase 5: encrypted DMs to a user's `npub` from the server's own sender key, plus optional guided client-side dedicated `npub` onboarding |
 | Email | `wneessen/go-mail` | Library | SMTP sending, configured once by the admin (durable baseline for legacy alerts) |
 | News feeds | `mmcdole/gofeed` | Library | Reads RSS, Atom, and JSON Feed (Citadel Wire, user feeds) |
@@ -63,7 +63,7 @@ How to read the "How" column:
 | Old newspapers | Chronicling America (Library of Congress) API | Interop | Front pages 1756–1963 |
 | Web capture | SingleFile CLI, ArchiveBox | Sidecar / interop | Optional archival links or single-file web snapshots |
 | Photo library | Immich API | Interop | Curated attach/import without duplicating originals until export |
-| Existing digital history | Timelinize | Interop / pattern | Study its data model in Phase 0; likely stay independent and support import |
+| Existing digital history | Timelinize | Interop / pattern | Decided in Phase 0: stay independent; build an optional read-only importer later using `external_id = "timelinize:<id>"` |
 | Genealogy | GEDCOM 5.5.1 / 7.0, Gramps | Interop | Export GEDCOM; verify imports using Gramps |
 | Revisions | Perkeep permanodes and claims | Pattern | Permanent anchor plus append-only revisions; matches `entry.json` + `revisions/` |
 | Playback in browser | Hyperaudio Lite, native `<video>` + WebVTT | Library (frontend) | Word-by-word karaoke highlighting |
@@ -76,15 +76,17 @@ What is genuinely ours to build: the plain-folder format and rules (`entry.json`
 
 Each phase ends with a check that must pass before moving on. No fixed dates: this moves at whatever pace life allows.
 
-### Phase 0: Quick study & v0.1 schema lock (1–2 days)
+### Phase 0: Quick study & v0.1 schema lock — Completed (13 Dec 2026)
 
-- Read Timelinize's data model (decide: independent thin server with importer vs. building on top—lean independent unless Timelinize unexpectedly fits multi-user family visibility and append-only manifests).
-- Lock [`SCHEMA.md`](SCHEMA.md) as **v0.1**:
-  - Keep `entry.json` + `entry.state.json`, fuzzy dates, entities/links, shared events, world context, legacy tables, `tus` uploads, and RFC 8628 device auth.
-  - Keep `external_id` and `extensions: {}` on `entry.json` as the clean escape hatch for importers and bolt-ons.
-  - **Explicitly defer v0.2+ ideas** (revision cryptographic signatures, access audit logs, certainty levels, recording span annotations, normalized source tables, AT-Proto-style lexicon registry) until real daily usage demands them.
+- **Timelinize study (`github.com/timelinize/timelinize`) → Stay independent + build optional read-only importer later:**
+  - *What works well (patterns & interop):* Go + SQLite local-first design, entity-attribute cross-source matching, multi-dimensional temporal fields, and source-path provenance—all cleanly accommodated by TimeStamp's fuzzy dates, `media_assets.origin`/`external_ref`, `entity_same_as`, and `extensions_json`.
+  - *Why not build on top:* (1) SQLite is Timelinize's canonical store (users are warned against touching internal folders, and evolving schemas can force re-imports), conflicting with TimeStamp's 50-year plain-folder `entry.json` + `.ots` invariant; (2) Timelinize is a single-user local firehose archive without multi-user auth, `private`/`family`/`after_death` visibility boundaries, sealed-copy sharing, drafts/agent approvals, or legacy release; (3) Timelinize is licensed **AGPL-3.0**, which would force copyleft onto TimeStamp if linked directly.
+  - *Interop path:* A read-only Timelinize SQLite importer can later propose curated memories and entities as drafts (`external_id = "timelinize:<id>"`) with zero code or license coupling.
+- **Maintained Shoutrrr fork confirmed:** `github.com/nicholas-fedor/shoutrrr` (actively maintained community successor to `containrrr/shoutrrr`).
+- **Locked [`SCHEMA.md`](SCHEMA.md) as v0.1:** Preserved `entry.json` + `entry.state.json`, fuzzy dates, entities/links, shared events, drafts/sync/interop hooks, Nostr NIP-98 + email/password sign-in, legacy tables, `tus` uploads, RFC 8628 device auth, and `external_id` + `extensions: {}`. Speculative v0.2+ ideas (revision cryptographic signatures, access audit logs, certainty levels, recording span annotations, normalized source tables, AT-Proto-style lexicon registry) remain deferred.
+- **Environment note before Phase 1:** `go` (1.23+ recommended) and `ffmpeg`/`ffprobe` (needed in Phase 2) are not yet installed in the local workspace `PATH`.
 
-**Done when:** Timelinize notes are recorded and [`SCHEMA.md`](SCHEMA.md) + [`BRIEF.md`](BRIEF.md) + [`ROADMAP.md`](ROADMAP.md) are clean and consistent.
+**Done when (Met 13 Dec 2026):** Timelinize notes and Shoutrrr fork are recorded, and [`SCHEMA.md`](SCHEMA.md) (v0.1) + [`BRIEF.md`](BRIEF.md) + [`ROADMAP.md`](ROADMAP.md) are clean and consistent.
 
 ### Phase 1: Core server & basic multi-user
 
@@ -183,6 +185,5 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 | Decision | Options | Leaning |
 |---|---|---|
 | Repository license | Single license across the whole repo (`MIT`, `Apache-2.0`, or `AGPL-3.0`) | `Apache-2.0` (cleanest for a hackable FOSS project unless you want `AGPL-3.0` to require hosted SaaS forks to share changes) |
-| Relationship with Timelinize | Independent + importer vs. building on top | Independent thin Go server + importer (confirm in Phase 0) |
 | Where the repository lives | `homebrew-gh`, `RogerUp-Labs`, a new organization | Owner's call |
 | Project name | Keep "TimeStamp", or check for name clashes first | Check before public `v0.1.0` release |

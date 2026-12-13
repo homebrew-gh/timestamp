@@ -4,6 +4,8 @@ Target stack: **Go** single binary + **SQLite (`WAL` + `FTS5`, via pure-Go `mode
 
 See [`BRIEF.md`](BRIEF.md) for project scope, [`PLANNING.md`](PLANNING.md) for product rationale, and [`ROADMAP.md`](ROADMAP.md) for build phases.
 
+Status: **v0.1 (Locked 13 Dec 2026 for Phase 1 implementation).** Speculative v0.2+ additions (revision cryptographic signatures, access audit logs, certainty levels, recording span annotations, normalized source tables, lexicon registries) are explicitly deferred until daily use justifies them.
+
 Design rule: **Zero UI or presentation state lives in canonical archival files or core SQLite tables.** Any frontend (Recordist 3D, Heirloom Book, mobile PWA, desktop Wails app, Apple TV, Roku, or AI agents) consumes pure archival primitives and stores theme and display settings separately in `user_preferences` / `archive_preferences`.
 
 ---
