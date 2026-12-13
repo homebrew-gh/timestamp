@@ -54,7 +54,7 @@ How to read the "How" column:
 | TV / device sign-in | OAuth 2.0 Device Authorization Grant (RFC 8628) | Pattern | Standard "enter this code on your phone" flow |
 | AI-agent tools | MCP official Go SDK (`modelcontextprotocol/go-sdk`) | Library | `stdio` first, scoped Streamable HTTP later |
 | Notification router | Shoutrrr (`containrrr/shoutrrr` or a maintained fork) | Library | One URL setting reaches Telegram, Discord, Matrix, Pushover, ntfy and more. Confirm which fork is maintained in Phase 0 |
-| Nostr DMs & identity | `go-nostr` (NIP-17 / NIP-44) | Library | Encrypted DM to a user's `npub` (first-class channel in Phase 5, plus optional guided client-side dedicated `npub` onboarding; server holds only its own sender key) |
+| Nostr sign-in & DMs | `go-nostr` (NIP-98 verification; NIP-17 / NIP-44 DMs) | Library | Phase 1: verify NIP-98 signed events (Schnorr signatures) for sign-in, with no relay connections. Phase 5: encrypted DMs to a user's `npub` from the server's own sender key, plus optional guided client-side dedicated `npub` onboarding |
 | Email | `wneessen/go-mail` | Library | SMTP sending, configured once by the admin (durable baseline for legacy alerts) |
 | News feeds | `mmcdole/gofeed` | Library | Reads RSS, Atom, and JSON Feed (Citadel Wire, user feeds) |
 | Nostr provenance | Plain metadata fields (`nostr_event_id`, `pubkey`, `sig`) | Pattern | Stored as provenance JSON on Citadel Wire snapshots; optional signature verification can reuse `go-nostr` once added in Phase 5 |
@@ -89,24 +89,22 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 ### Phase 1: Core server & basic multi-user
 
 - Go binary: config, `/data/secrets/server.key` initialization on first startup, SQLite (`WAL` + `FTS5`) with `goose` migrations, plain-folder layout, stdlib `net/http` handlers.
-- Accounts and sign-in: **Sign in with Nostr** as the primary method (a NIP-98 signed challenge from a NIP-07 extension, Amber via NIP-55, or a NIP-46 remote signer), email and password for everyone else, several keys per account (rotation = add new, remove old, which ends that key's sessions), invitation-only joining by email link or npub, and admin password resets. Archive membership, and strict `private` vs. `family` visibility enforcement on every read (included early so real family dogfooding works cleanly).
-- Create, read, and revise text entries through autosaving drafts (sealed only on Done), with the approval list for drafts proposed by importers; entities, entity links, and shared events; FTS5 search.
+- Accounts and sign-in: **Sign in with Nostr** as the primary method, email and password for everyone else, several keys per account (rotation = add new, remove old, which ends that key's sessions), invitation-only joining by email link or npub, and admin password resets. The server only verifies one kind of thing, a NIP-98 signed event: the browser extension (NIP-07), Amber (NIP-55) and remote signers (NIP-46 `bunker://`) all run on the client and produce that same event, so the server opens no relay connections in this phase. Archive membership, and strict `private` vs. `family` visibility enforcement on every read (included early so real family dogfooding works cleanly).
+- Create, read, and revise text entries through autosaving drafts (sealed only on Done); entities, entity links, and shared events; FTS5 search.
 - The edit rule: only the owner changes an entry's content, visibility or existence; contributors can correct transcripts and pin headlines.
 - Crash-safe writes (temporary file, `fsync`, rename) and the one-filesystem startup check; edit conflicts rejected with `409` via `expected_revision`.
 - Sharing as a sealed copy (`shared_from`, stripping private entity and shared-event IDs unless promoted first), private entities and shared events, and visibility filtering on everything derived from entries (wall counts, world days, pins, entity and event lists).
-- The `/changes` sync feed (`change_seq`, `entry_removals`, a new `sync_epoch` after reindex).
-- Interop primitives from the suite contract: `timestamp:<type>:<id>` refs, cards (`/cards`), links on entries, entities and shared events, backlink notices, and provenance (`drafted_by`) on everything written.
+- **Reserve the interop fields now, build the endpoints later:** `entry.json` and `entities.json` already carry `links: []` and `revision.drafted_by` (written and read back unchanged), so no stamped file needs a new format when Phase 4 adds the endpoints that use them.
 - `timestamp reindex`: rebuild every `[disk]` table from archive folders (creating locked `'unclaimed'` placeholder accounts on fresh DB recovery, checking foreign keys at commit so entries can point at each other in any order, and tolerating `shared_from` links to hard-deleted originals).
 - Plain-folder export with the per-person export rules, and nightly `VACUUM INTO` database backup.
 
 **Done when:**
 1. Delete `timestamp.db`, run `timestamp reindex`, and every entry, entity, link, and visibility boundary comes back intact.
-2. Two family accounts keep `private` entries strictly isolated while selectively sharing entries onto the `family` timeline: after sharing an edited entry, the family can see only the shared version, never its drafts, and nothing about the other person's private days shows up in wall counts, world days, pins, entity or shared-event lists, or the sync feed. Narrowing a shared entry back to private removes it from the other person's synced copy.
+2. Two family accounts keep `private` entries strictly isolated while selectively sharing entries onto the `family` timeline: after sharing an edited entry, the family can see only the shared version, never its drafts, and nothing about the other person's private days shows up in wall counts, world days, pins, or entity or shared-event lists.
 3. Plain-folder export produces valid self-describing manifests and Markdown/JSON files.
 4. **Restore drill:** copy the archive folders, the nightly backup and `secrets/` onto a fresh machine, start the server, and everything works, accounts included.
 5. **Crash drill:** kill the server mid-edit many times in a loop; every entry still has a readable `entry.json` afterwards.
 6. **Sign-in drill:** one person signs in with Amber and with a browser extension, another with only email and password; removing a key ends its sessions, and neither person can remove their last way in.
-7. A card requested for a record the caller can't see looks exactly like a record that doesn't exist.
 
 ### Phase 2: Media, transcripts, sealing & core world context
 
@@ -132,13 +130,20 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 ### Phase 4: Agents (MCP), external media & bolt-ons
 
 - `timestamp mcp` over `stdio` with scoped per-archive, per-visibility tokens, offering the suite's common tools (`search`, `get`, `get_card`, `list_links`, `recent_changes`, `create_draft`) plus TimeStamp's own. Agents only draft; every change waits in the approval list.
-- Peer cards: show linked records from other suite apps (`/peer-cards`, using tokens each person grants in those apps).
+- The approval list: drafts proposed by agents and importers wait for a person, labelled with who drafted them and why.
+- The `/changes` sync feed (`change_seq`, `entry_removals`, `sync_epoch`), for phone and TV clients and for other apps following TimeStamp. Adding `change_seq` to an existing database numbers every entry the same way `reindex` does.
+- Interop endpoints from the suite contract: `timestamp:<type>:<id>` refs, cards (`/cards`), the `record_links` index and link endpoints, backlink notices (`record_backlinks`, `POST /backlinks`), and peer cards (`/peer-cards`, using tokens each person grants in other apps).
 - Curated media attach from Immich API and read-only NAS/home-video folders (plus Google Drive / `rclone` copy-on-attach).
 - Historical world adapters (FRED, Chronicling America) + optional external CLI/webhook adapter hook if an out-of-process adapter is genuinely needed.
 - **Agent test:** give an AI agent the MCP tools and mixed material (documents, emails, photos) and ask it to assemble a timeline; log every point of friction.
 - **Suite test** (the homebrew-suite plan's first thin slice): a rebuilt CypherLog links a home project to a TimeStamp shared event and a FiatLife budget card; an agent answers "how's the kitchen remodel going?" across the three apps and drafts a TimeStamp entry that a person approves.
 
-**Done when:** The agent builds a sensible timeline with zero core schema changes and without writing anything unapproved, Immich/NAS attachments resolve into self-contained exports, and the suite test runs solely through the public API, cards, links and `extensions`.
+**Done when:**
+1. The agent builds a sensible timeline with zero core schema changes and without writing anything unapproved.
+2. Immich/NAS attachments resolve into self-contained exports.
+3. The suite test runs solely through the public API, cards, links and `extensions`.
+4. A card requested for a record the caller can't see looks exactly like a record that doesn't exist, and a backlink notice reveals nothing either way.
+5. Narrowing a shared entry back to private removes it from the other person's synced copy, and the sync feed pages through a mixed stream of changes and removals without skipping or repeating anything.
 
 ### Phase 5: Legacy, opt-in encryption & genealogy
 

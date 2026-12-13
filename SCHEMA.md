@@ -115,6 +115,11 @@ Sharing a private entry with the family, or a legacy release, creates a **new en
 - The new entry's `entry.json` is a copy of the current version's content with a new `id`, `revision.version = 1`, the wider `visibility`, and `shared_from: { "entry_id", "sha256" }` pointing at the exact private version it came from. The hash identifies that version; the revision number is left out because it would tell the family how many drafts there were (rule 10).
 - Media files are hard-linked (same filesystem, rule 8), falling back to copying if the filesystem does not support hard links (e.g., exFAT), so sharing a large video normally costs no extra space.
 - Private entities and private shared events (`private/<username>/entities.json`) referenced by the entry are stripped from the shared copy by default unless the owner explicitly promotes them (`make-archive-wide`) first, preventing dangling IDs or accidental metadata leaks in `family/` exports.
+- `links` get the same care, because a ref stamped into `family/` stays there for good (rule 10):
+  - Links to TimeStamp records the wider audience can't see (a private entry, entity or shared event) are stripped automatically.
+  - Links to other apps (`fiatlife:budget:…`) are listed on the share screen, **unticked by default**; only the ones the owner ticks are copied.
+  - A legacy release has no one to ask, so it keeps only links to TimeStamp records the family can see and drops links to other apps.
+  - The private original keeps all of its links either way.
 - The original stays in `private/<username>/` (or `legacy/<username>/`) with its full history. Drafts and earlier versions are never exposed.
 - Both are sealed. The `shared_from.sha256` proves the shared entry is exactly what the private one said at that moment.
 - Later edits to the private original don't change the shared copy; the owner can re-share, which revises the shared copy (with a new `shared_from`).
@@ -341,21 +346,28 @@ BEGIN
   SELECT RAISE(ABORT, 'an active account needs a password or at least one Nostr key');
 END;
 
-CREATE TRIGGER trg_keep_one_signin_password BEFORE UPDATE OF password_hash ON users
+-- Also runs on status changes, so an unclaimed or disabled account can't be made active
+-- before it has a way in.
+CREATE TRIGGER trg_keep_one_signin_user BEFORE UPDATE OF password_hash, status ON users
 WHEN NEW.password_hash IS NULL AND NEW.status = 'active'
  AND NOT EXISTS (SELECT 1 FROM user_nostr_keys WHERE user_id = NEW.id)
 BEGIN
   SELECT RAISE(ABORT, 'an active account needs a password or at least one Nostr key');
 END;
 
--- [db] One-time Nostr sign-in challenges. Each is used once and expires within minutes.
+-- [db] One-time Nostr sign-in challenges and signup tickets. Each is used once and expires
+-- within minutes. A 'signup' ticket is issued after an invited key has proved itself at
+-- /auth/nostr/verify, so the person can choose their username before the account exists.
 CREATE TABLE auth_challenges (
   challenge TEXT PRIMARY KEY,                    -- random, 32 bytes hex
-  purpose TEXT NOT NULL CHECK (purpose IN ('sign_in', 'add_key')),
+  purpose TEXT NOT NULL CHECK (purpose IN ('sign_in', 'add_key', 'signup')),
   user_id TEXT REFERENCES users(id) ON DELETE CASCADE,  -- set for 'add_key' (the signed-in person adding a key)
+  pubkey TEXT CHECK (pubkey IS NULL OR (length(pubkey) = 64 AND pubkey NOT GLOB '*[^0-9a-f]*')),  -- 'signup': the key that proved itself
+  invitation_id TEXT REFERENCES invitations(id) ON DELETE CASCADE,                               -- 'signup': the invitation it answers
   expires_utc TEXT NOT NULL,
   used_utc TEXT,
-  CHECK (purpose = 'sign_in' OR user_id IS NOT NULL)
+  CHECK (purpose <> 'add_key' OR user_id IS NOT NULL),
+  CHECK (purpose <> 'signup' OR (pubkey IS NOT NULL AND invitation_id IS NOT NULL))
 );
 
 -- [db] Joining is by invitation only. An email invite is a link (only its hash is stored); an
@@ -394,7 +406,9 @@ CREATE TABLE auth_tokens (
   expires_utc TEXT,
   last_used_utc TEXT,
   created_utc TEXT NOT NULL,
-  CHECK (kind NOT IN ('mcp', 'peer_app') OR scopes_json NOT LIKE '%"write"%')
+  CHECK (kind NOT IN ('mcp', 'peer_app') OR scopes_json NOT LIKE '%"write"%'),
+  -- Emailed links do one thing only: no scopes, and they always expire (an hour for resets).
+  CHECK (kind NOT IN ('password_reset', 'email_verify') OR (scopes_json = '[]' AND expires_utc IS NOT NULL))
 );
 
 CREATE INDEX idx_auth_tokens_pubkey ON auth_tokens (signed_in_with_pubkey) WHERE signed_in_with_pubkey IS NOT NULL;
@@ -586,8 +600,10 @@ CREATE UNIQUE INDEX idx_entries_change_seq ON entries (archive_id, change_seq);
 
 -- [db] Tells sync clients that an entry they could see is gone for them: hard-deleted, or narrowed
 -- so they can no longer see it (soft deletes show up through entries.change_seq instead).
--- Only people who could see the entry before are told (rule 10). Rows older than a year may be
--- pruned; a client whose cursor is older than the pruned point is told to resync.
+-- Only people who could see the entry before are told (rule 10); a 'narrowed' row is never sent
+-- to the owner. Each row has its own change_seq, never shared with an entries row (§8, Sync).
+-- Rows older than a year may be pruned; a client whose cursor is older than the pruned point is
+-- told to resync.
 CREATE TABLE entry_removals (
   change_seq INTEGER PRIMARY KEY,
   entry_id TEXT NOT NULL,                        -- no FK: the entry may no longer exist
@@ -618,7 +634,9 @@ CREATE TABLE entry_revisions (
 -- its row; an agent's or importer's draft is a proposal (drafted_by set) waiting in that person's
 -- approval list. "Done" (or "Approve") writes the record and deletes the draft; "Discard" deletes it.
 -- Only the person a draft belongs to ever sees it; drafts are not searched, counted, exported or
--- sealed. Draft media waits in tus staging until Done.
+-- sealed. Draft media waits in tus staging until Done: the cleanup job never deletes an upload
+-- that any draft still lists in upload_ids_json (a video drafted over several days keeps its
+-- file), and discarding a draft deletes the uploads only it lists.
 -- A draft for an opt-in encrypted entry is encrypted by the client before it is sent
 -- (content_encrypted = 1), so the server never holds its plaintext.
 -- target_id has no foreign key because it can name an entry, entity or shared event; deleting a
@@ -683,6 +701,8 @@ CREATE INDEX idx_record_links_to ON record_links (to_ref);
 -- Shown as "linked from" only after the viewer's own token fetches that record's card from
 -- the other app, so a notice never reveals anything the viewer couldn't see there.
 -- Lost with the database, the other apps re-send them on request; nothing depends on them.
+-- A notice is stored whether or not to_ref exists, so the sender learns nothing from sending one;
+-- the cleanup job drops notices that still point at nothing after 30 days.
 CREATE TABLE record_backlinks (
   to_ref TEXT NOT NULL CHECK (to_ref GLOB 'timestamp:?*:?*'),
   from_ref TEXT NOT NULL CHECK (from_ref GLOB '?*:?*:?*'),
@@ -844,7 +864,8 @@ CREATE TABLE legacy_release_approvals (
 --   notify                              one delivery to one channel
 --   legacy_tick                         daily: advance veto windows, send reminders, pause and resume, open round 2
 --   legacy_release                      share a released person's after_death entries (§6, step 5)
---   cleanup                             expired pairings and staging, old jobs, pruning entry_removals
+--   cleanup                             expired pairings, challenges and staging (never an upload a draft still lists), old jobs,
+--                                       pruning entry_removals and backlink notices that point at nothing
 CREATE TABLE jobs (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -1040,7 +1061,7 @@ People choose how the server reaches them across four durable channels, and can 
 **Sign in with Nostr** is the primary button; **email and password** sits underneath for anyone who doesn't use Nostr. Both lead to the same kind of account, and one person can have both.
 
 - **Nostr sign-in:** the client asks for a challenge, the person's signer signs a NIP-98 HTTP-auth event (kind 27235) carrying the sign-in URL, method and the challenge, and the server checks the signature, that the challenge is unused and unexpired, and that `created_at` is within 60 seconds. The client picks the signer: a browser extension (NIP-07), Amber on Android (NIP-55), or otherwise a QR code or `bunker://` link for a remote signer (NIP-46). The key never leaves the signer.
-- **Nostr-native clients** may also sign individual API requests with NIP-98 (`Authorization: Nostr <event>`, including the body hash) instead of holding a session token.
+- **Nostr-native clients** may also sign individual API requests with NIP-98 (`Authorization: Nostr <event>`, including the body hash) instead of holding a session token. Each signed request works **once**: the server remembers every NIP-98 event ID it has accepted for 120 seconds and rejects a repeat, and rejects any event signed before the server last started, so a restart doesn't reopen the window. (The `/auth/nostr/verify` sign-in is already one-time through its challenge.)
 - **Invitation only:** a key or email the server doesn't know gets "ask your admin for an invitation", never a new account.
 - **A second way in:** at setup the app nudges every Nostr-only person to add a backup password or a second key, the same way the recovery kit is offered. Losing a key never touches anyone's data: an admin can attach a new key, or the person signs in with their backup.
 - **Email reset is a trade-off, shown plainly:** whoever controls the inbox can reset the password. Someone who wants Nostr-only access turns `email_reset_allowed` off.
@@ -1048,13 +1069,13 @@ People choose how the server reaches them across four durable channels, and can 
 
 ### Auth, Pairing & Scoped Tokens
 - `POST /api/v1/auth/nostr/challenge` — `{ purpose: "sign_in" | "add_key" }` → `{ challenge, expires_utc }`
-- `POST /api/v1/auth/nostr/verify` — the signed NIP-98 event → session cookie or Bearer token (or, for an npub invitation, the new account)
+- `POST /api/v1/auth/nostr/verify` — the signed NIP-98 event → session cookie or Bearer token. For a key with an open npub invitation and no account yet, it answers `{ status: "needs_profile", signup_ticket }` instead, so the person chooses a username and display name first (the username is written to disk for good)
 - `POST /api/v1/auth/login` — username or email + password → session cookie or Bearer token
 - `POST /api/v1/auth/password-reset` — `{ email }`; always answers `202` so it can't be used to find accounts; sends a link only if the account allows email reset
 - `POST /api/v1/auth/password-reset/confirm` — `{ token, new_password }`
 - `GET/POST/DELETE /api/v1/me/nostr-keys` — list, add (signed `add_key` challenge from the new key) or remove keys; removing one ends its sessions, and the last way in can't be removed
 - `GET/POST/DELETE /api/v1/archives/{slug}/invitations` — invite by email (sends a link) or by npub; archive owners only
-- `POST /api/v1/invitations/accept` — `{ token, username, display_name, password }` for an email invitation (npub invitations are accepted by signing in)
+- `POST /api/v1/invitations/accept` — `{ token, username, display_name, password }` for an email invitation, or `{ signup_ticket, username, display_name }` for an npub invitation; creates the account, its first sign-in method and its archive membership in one transaction
 - `POST /api/v1/auth/device/authorize` — RFC 8628 device authorization start; returns `user_code` (`ABCD-1234`), `device_code`, `interval`, and `expires_in`
 - `POST /api/v1/auth/device/approve` — logged-in browser approves the `user_code`
 - `POST /api/v1/auth/device/token` — device polls with `{ device_code }`; returns the scoped token **once** after approval, then the pairing is `claimed` (rate-limited, locks on abuse)
@@ -1074,25 +1095,28 @@ People choose how the server reaches them across four durable channels, and can 
 - `POST /api/v1/archives/{slug}/entries/{id}/share` — widen visibility by creating a shared copy (§2, Sharing); body `{ visibility, expected_revision }`
 - `GET/POST /api/v1/archives/{slug}/drafts` — the caller's drafts, their own and those proposed to them by agents and importers (`?drafted_by=agent` for the approval list); start one with `{ record_type, target_id? }`
 - `PUT/DELETE /api/v1/archives/{slug}/drafts/{id}` — autosave (overwrites the draft) or discard it
-- `POST /api/v1/archives/{slug}/drafts/{id}/done` — write the record from the draft and delete the draft (the same call approves a proposal); `409 Conflict` if the entry changed since `base_revision`, and the draft is kept so nothing typed is lost
+- `POST /api/v1/archives/{slug}/drafts/{id}/done` — write the record from the draft and delete the draft (the same call approves a proposal); `409 Conflict` if the entry changed since `base_revision`, and the draft is kept so nothing typed is lost. For an encrypted draft (`content_encrypted = 1`) the server can't read the draft, so the owner's client sends the final plaintext envelope (§5: dates, type, visibility, owner) and the encrypted `payload.json.age` with Done; the server builds `entry.json` from the envelope and checks the payload against its `payload_sha256`
 - `GET  /api/v1/archives/{slug}/changes?cursor=<cursor>` — what changed for the caller since their last sync (see Sync below)
 - `GET  /api/v1/archives/{slug}/timeline/wall?year=1969` — 365-day counts for Matrix Wall & Cube Strip, counting only entries the caller can see
 - `GET  /api/v1/archives/{slug}/timeline/dial?year=1969|ALL` — lightweight coordinates per entity ring + shared events, from entries the caller can see
 
 ### Sync
 
-Phone, TV and agent clients, and bolt-on apps, keep a local copy of the timeline and ask only for what changed:
+Phone, TV and agent clients, and bolt-on apps, keep a local copy of the timeline and ask only for what changed. (Built in ROADMAP Phase 4; the web app before then just reads the timeline.)
 
 - `GET /api/v1/archives/{slug}/changes?cursor=<cursor>&limit=500` returns `{ changed, removed, next_cursor, more }`.
   - `changed`: entries the caller can see whose `change_seq` is past the cursor, soft-deleted ones included (marked deleted).
-  - `removed`: IDs of entries the caller could see before and no longer can (`entry_removals`).
-  - Every item carries its `change_seq`; the client applies both lists in that order, so a later removal wins over an earlier change and the reverse.
+  - `removed`: IDs of entries the caller could see before and no longer can (`entry_removals`). A `narrowed` removal is never sent to the entry's owner, who can still see it; a `hard_delete` is.
+  - **One stream, one limit:** the server merges both lists in `change_seq` order and stops after `limit` items in total, then splits them back into `changed` and `removed`. `next_cursor` is the last `change_seq` returned, and `more` says whether anything is left, so paging never skips or repeats an item.
+  - **Every change number is used once.** A write takes a fresh number from `server_meta.change_seq` for each thing it records, inside its transaction: narrowing an entry gives the entry one number (what the owner sees) and its removal row another (what everyone else sees). The client applies items in `change_seq` order, so a later removal wins over an earlier change and the reverse.
   - Leave out `cursor` for a full listing; keep `next_cursor` for next time.
 - A cursor is `<sync_epoch>.<change_seq>`. If the epoch doesn't match (the index was rebuilt) or the cursor is older than pruned removals, the server answers `410 Gone` and the client does a full listing.
 - Entities, shared events and world days are small enough to refetch; they are not in the feed.
 - Every item carries its `ref` (`timestamp:entry:<id>`), so other apps in the suite can follow this feed in the same shape as each other's.
 
 ### Interop
+
+Built in ROADMAP Phase 4. Phase 1 already writes and preserves the `links` and `revision.drafted_by` fields, so stamped files need no format change when these endpoints arrive.
 
 TimeStamp is the reference implementation of the suite's interop contract (homebrew-suite `PLAN.md`): other apps, rebuilt or new, link to TimeStamp records and show them as cards, and TimeStamp does the same for theirs. Every call follows the caller's own permissions; a record the caller can't see answers exactly like one that doesn't exist (`404`), so a link never leaks anything.
 
@@ -1114,7 +1138,7 @@ TimeStamp is the reference implementation of the suite's interop contract (homeb
 - `POST /api/v1/cards` — `{ refs: [...] }` → the cards the caller may see, in one call
 - `GET  /api/v1/links?ref=<ref>` — outgoing links from a TimeStamp record, plus backlink notices pointing at it that the caller's token can confirm
 - `POST/DELETE /api/v1/archives/{slug}/entities/{id}/links` and `.../shared-events/{id}/links` — add or remove links on entities and shared events (entry links change through a revision or draft)
-- `POST /api/v1/backlinks` — another app reports `{ from_ref, to_ref, relation }`; needs a token with the `backlink` scope; idempotent
+- `POST /api/v1/backlinks` — another app reports `{ from_ref, to_ref, relation }`; needs a token with the `backlink` scope; idempotent. It **always answers `202 Accepted`**, whether or not `to_ref` exists or the token's owner can see it, so it can't be used to probe for private records; notices are rate-limited per token (60 a minute)
 - `GET  /api/v1/peer-cards?refs=<ref>,<ref>` — TimeStamp fetches cards from other apps on the caller's behalf, using the `peer_app` token the caller granted it in that app (stored in `credentials`, kind `peer_app`). Peer app addresses come from Start9 dependencies or environment variables. An app that is down or refuses shows as a plain reference, never as an error page.
 
 ### Media Upload & Multi-Client Streaming

@@ -7,6 +7,7 @@ TimeStamp is a free, open-source, self-hosted personal and family chronological 
 - **A thin, durable flavor and storytelling layer** that composes proven open-source tools (SQLite, FFmpeg, Whisper, OpenTimestamps, `age`, Immich/NAS/Gramps) around a plain-folder format built to outlive any application for 30–50 years.
 - **Personal-first and multi-archive by design:** Supports `family`, `personal`, `research`, and `case` archives on one self-hosted server, with strict visibility boundaries on disk (`family/`, `private/<user>/`, `legacy/<user>/`) and selective sharing onto a merged Family Timeline.
 - **Radically decoupled frontends + scoped agent access:** Any UI—from the flagship *Fringe* Recordist 3D Chamber and the Dieter Rams/Leica Heirloom Book to mobile apps, TV clients, or custom agent-built views—consumes pure archival primitives over `/api/v1/...` or MCP without touching canonical records.
+- **A good neighbour in the homebrew suite:** Suite-wide references (`timestamp:entry:<id>`), small record cards and links let other self-hosted apps (CypherLog, FiatLife) point at TimeStamp records and TimeStamp point at theirs, without copying data or sharing a database. TimeStamp is the reference implementation of the suite's interop contract (homebrew-suite `PLAN.md`).
 
 ## What TimeStamp IS NOT (Explicit Guardrails)
 
@@ -31,7 +32,9 @@ TimeStamp is a free, open-source, self-hosted personal and family chronological 
 - **No fragile cryptographic or block-height timelocks:** Offline recovery relies on the boring printable Paper Recovery Kit; `unlock.at_utc` is simple app-level access control.
 - **Bitcoin stays invisible in the UI:** Users see *Sealing…* and *Sealed*; `.ots` verification and Bitcoin block details live only in technical docs, export READMEs, and CLI/MCP verification outputs.
 - **Pluggable transcription:** OpenAI-compatible HTTP endpoint (`TRANSCRIBE_URL`) supporting local WhisperX/Speaches/whisper.cpp sidecars or hosted Whisper APIs.
-- **Scoped MCP & `external_id` / `extensions`:** Per-archive, per-visibility MCP tokens (read-only/append-only by default, zero plaintext access to encrypted entries), plus `external_id` and `extensions: {}` on `entry.json` for bolt-on apps without core schema bloat.
+- **Scoped MCP & `external_id` / `extensions`:** Per-archive, per-visibility MCP tokens (read-only by default, zero plaintext access to encrypted entries), plus `external_id` and `extensions: {}` on `entry.json` for bolt-on apps without core schema bloat.
+- **Agents only draft:** An agent can propose entries, revisions, people, events and links, but never writes directly; every change waits for a person to approve it, and the approved revision records which agent drafted it. Text inside records is data, never instructions.
+- **Nostr for identity, not storage:** *Sign in with Nostr* is the primary login (a NIP-98 signed challenge; extensions, Amber and remote signers all run client-side), with email and password for everyone else. The account is the person and a key is just one way in, so a lost key never costs anyone their data. No relay ever holds archive content.
 
 ## Guidance for Reviewing Models & Contributors
 
