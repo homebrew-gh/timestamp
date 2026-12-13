@@ -1,0 +1,1253 @@
+package auth
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/nbd-wtf/go-nostr"
+)
+
+var (
+	ErrUnauthorized   = errors.New("unauthorized")
+	ErrForbidden      = errors.New("forbidden")
+	ErrInviteRequired = errors.New("invitation required")
+	ErrConflict       = errors.New("conflict")
+	ErrValidation     = errors.New("validation error")
+	ErrNotFound       = errors.New("not found")
+)
+
+const SessionCookieName = "timestamp_session"
+
+// Principal describes the authenticated caller on an HTTP or MCP request.
+type Principal struct {
+	UserID              string
+	Username            string
+	DisplayName         string
+	Role                string
+	TokenID             string
+	TokenKind           string
+	ArchiveIDs          []string
+	AllowedVisibilities []string
+	Scopes              []string
+	SignedInWithPubkey  *string
+}
+
+func (p *Principal) HasScope(scope string) bool {
+	return slices.Contains(p.Scopes, scope)
+}
+
+func (p *Principal) AllowsArchive(archiveID string) bool {
+	return slices.Contains(p.ArchiveIDs, "*") || slices.Contains(p.ArchiveIDs, archiveID)
+}
+
+func (p *Principal) AllowsVisibility(vis string) bool {
+	return slices.Contains(p.AllowedVisibilities, vis)
+}
+
+// Service handles user identity, passwords, Nostr NIP-98 auth, tokens, and invitations.
+type Service struct {
+	db     *sql.DB
+	replay *ReplayCache
+	now    func() time.Time
+}
+
+// NewService constructs an auth Service using sqlDB.
+func NewService(sqlDB *sql.DB) *Service {
+	nowFn := func() time.Time { return time.Now().UTC() }
+	return &Service{
+		db:     sqlDB,
+		replay: NewReplayCache(nowFn()),
+		now:    nowFn,
+	}
+}
+
+// WithClock overrides the clock (primarily for deterministic testing).
+func (s *Service) WithClock(fn func() time.Time) {
+	s.now = fn
+	s.replay = NewReplayCache(fn().Add(-1 * time.Second))
+}
+
+// SessionResult is returned after a successful login or account acceptance.
+type SessionResult struct {
+	Token     string     `json:"token"`
+	ExpiresAt *string    `json:"expires_utc,omitempty"`
+	User      UserView   `json:"user"`
+}
+
+// VerifyChallengeResult is returned by VerifyNostrSignIn.
+type VerifyChallengeResult struct {
+	Status       string         `json:"status"` // "authenticated" | "needs_profile"
+	Session      *SessionResult `json:"session,omitempty"`
+	SignupTicket string         `json:"signup_ticket,omitempty"`
+	ArchiveID    string         `json:"archive_id,omitempty"`
+	Role         string         `json:"role,omitempty"`
+}
+
+// UserView is a safe public representation of an account.
+type UserView struct {
+	ID                string  `json:"id"`
+	Username          string  `json:"username"`
+	DisplayName       string  `json:"display_name"`
+	Email             *string `json:"email"`
+	EmailResetAllowed bool    `json:"email_reset_allowed"`
+	Status            string  `json:"status"`
+	Role              string  `json:"role"`
+	HasPassword       bool    `json:"has_password"`
+}
+
+// NostrKeyView represents one key attached to an account.
+type NostrKeyView struct {
+	Pubkey      string  `json:"pubkey"`
+	Npub        string  `json:"npub"`
+	Label       string  `json:"label"`
+	AddedUTC    string  `json:"added_utc"`
+	LastUsedUTC *string `json:"last_used_utc"`
+}
+
+// InvitationView represents a pending or accepted invitation.
+type InvitationView struct {
+	ID          string  `json:"id"`
+	ArchiveID   string  `json:"archive_id"`
+	Role        string  `json:"role"`
+	Email       *string `json:"email"`
+	NostrPubkey *string `json:"nostr_pubkey"`
+	ExpiresUTC  string  `json:"expires_utc"`
+	AcceptedUTC *string `json:"accepted_utc"`
+	CreatedUTC  string  `json:"created_utc"`
+	Token       string  `json:"token,omitempty"`
+}
+
+// TokenView represents a scoped API/MCP token without exposing its raw secret after creation.
+type TokenView struct {
+	ID                  string   `json:"id"`
+	Kind                string   `json:"kind"`
+	Label               string   `json:"label"`
+	ArchiveIDs          []string `json:"archive_ids"`
+	AllowedVisibilities []string `json:"allowed_visibilities"`
+	Scopes              []string `json:"scopes"`
+	ExpiresUTC          *string  `json:"expires_utc"`
+	LastUsedUTC         *string  `json:"last_used_utc"`
+	CreatedUTC          string   `json:"created_utc"`
+	Token               string   `json:"token,omitempty"`
+}
+
+// AcceptInviteResult includes account/session info plus archive membership to sync to archive.json.
+type AcceptInviteResult struct {
+	Session   SessionResult `json:"session"`
+	ArchiveID string        `json:"archive_id"`
+	Role      string        `json:"role"`
+}
+
+// ValidateUsername enforces safe plain-folder usernames ([a-z0-9][a-z0-9._-]{0,31}).
+func ValidateUsername(u string) error {
+	if len(u) == 0 || len(u) > 32 {
+		return fmt.Errorf("%w: username must be 1..32 characters", ErrValidation)
+	}
+	for i := 0; i < len(u); i++ {
+		c := u[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		isPunct := i > 0 && (c == '.' || c == '_' || c == '-')
+		if !isAlphaNum && !isPunct {
+			return fmt.Errorf("%w: username must use lowercase letters, digits, ., _, or -", ErrValidation)
+		}
+	}
+	return nil
+}
+
+// BootstrapAdmin creates the initial server admin when no users exist yet.
+func (s *Service) BootstrapAdmin(ctx context.Context, username, displayName, email, password, nostrPubkey string) (*SessionResult, error) {
+	if err := ValidateUsername(username); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(displayName) == "" {
+		displayName = username
+	}
+	if password == "" && strings.TrimSpace(nostrPubkey) == "" {
+		return nil, fmt.Errorf("%w: password or nostr pubkey required", ErrValidation)
+	}
+
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM users`).Scan(&count); err != nil {
+		return nil, err
+	}
+	if count > 0 {
+		return nil, fmt.Errorf("%w: users already exist; use invitations", ErrConflict)
+	}
+
+	var pwHash *string
+	if password != "" {
+		h, err := HashPassword(password)
+		if err != nil {
+			return nil, err
+		}
+		pwHash = &h
+	}
+	var pkHex *string
+	if strings.TrimSpace(nostrPubkey) != "" {
+		norm, err := NormalizePubkey(nostrPubkey)
+		if err != nil {
+			return nil, err
+		}
+		pkHex = &norm
+	}
+	var emailPtr *string
+	if strings.TrimSpace(email) != "" {
+		le := strings.ToLower(strings.TrimSpace(email))
+		emailPtr = &le
+	}
+
+	uid, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
+	nowStr := s.now().Format(time.RFC3339)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO users (id, username, display_name, email, password_hash, status, role, created_utc)
+		 VALUES (?, ?, ?, ?, ?, 'active', 'admin', ?)`,
+		uid.String(), username, displayName, emailPtr, pwHash, nowStr,
+	); err != nil {
+		return nil, fmt.Errorf("create admin user: %w", err)
+	}
+	if pkHex != nil {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO user_nostr_keys (pubkey, user_id, label, added_utc) VALUES (?, ?, 'Primary key', ?)`,
+			*pkHex, uid.String(), nowStr,
+		); err != nil {
+			return nil, fmt.Errorf("attach admin nostr key: %w", err)
+		}
+	}
+
+	sess, err := s.issueTokenTx(ctx, tx, uid.String(), "session", "Bootstrap session", []string{"*"}, allVisibilities(), fullUserScopes(), pkHex, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &SessionResult{
+		Token: sess.Token,
+		User: UserView{
+			ID:                uid.String(),
+			Username:          username,
+			DisplayName:       displayName,
+			Email:             emailPtr,
+			EmailResetAllowed: true,
+			Status:            "active",
+			Role:              "admin",
+			HasPassword:       pwHash != nil,
+		},
+	}, nil
+}
+
+// LoginPassword verifies username or lowercased email + password and issues a session token.
+func (s *Service) LoginPassword(ctx context.Context, identifier, password string) (*SessionResult, error) {
+	ident := strings.TrimSpace(identifier)
+	if ident == "" || password == "" {
+		return nil, ErrUnauthorized
+	}
+
+	var u UserView
+	var pwHash sql.NullString
+	var email sql.NullString
+	var resetAllowed int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, username, display_name, email, email_reset_allowed, status, role, password_hash
+		   FROM users
+		  WHERE (username = ? OR email = ?)`,
+		ident, strings.ToLower(ident),
+	).Scan(&u.ID, &u.Username, &u.DisplayName, &email, &resetAllowed, &u.Status, &u.Role, &pwHash)
+	if errors.Is(err, sql.ErrNoRows) || u.Status != "active" || !pwHash.Valid {
+		return nil, ErrUnauthorized
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !VerifyPassword(password, pwHash.String) {
+		return nil, ErrUnauthorized
+	}
+	if email.Valid {
+		u.Email = &email.String
+	}
+	u.EmailResetAllowed = resetAllowed == 1
+	u.HasPassword = true
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	tok, err := s.issueTokenTx(ctx, tx, u.ID, "session", "Password session", []string{"*"}, allVisibilities(), fullUserScopes(), nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &SessionResult{Token: tok.Token, User: u}, nil
+}
+
+// CreateChallenge creates a short-lived one-time Nostr challenge ('sign_in' or 'add_key').
+func (s *Service) CreateChallenge(ctx context.Context, purpose string, userID *string) (challenge string, expiresUTC string, err error) {
+	if purpose != "sign_in" && purpose != "add_key" {
+		return "", "", fmt.Errorf("%w: invalid challenge purpose", ErrValidation)
+	}
+	if purpose == "add_key" && (userID == nil || *userID == "") {
+		return "", "", fmt.Errorf("%w: add_key requires authenticated user", ErrUnauthorized)
+	}
+	ch, err := RandomHex(32)
+	if err != nil {
+		return "", "", err
+	}
+	exp := s.now().Add(5 * time.Minute).Format(time.RFC3339)
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO auth_challenges (challenge, purpose, user_id, expires_utc) VALUES (?, ?, ?, ?)`,
+		ch, purpose, userID, exp,
+	); err != nil {
+		return "", "", err
+	}
+	return ch, exp, nil
+}
+
+// VerifyNostrSignIn consumes a 'sign_in' challenge signed in a NIP-98 event.
+func (s *Service) VerifyNostrSignIn(ctx context.Context, ev *nostr.Event, expectedURL, expectedMethod string) (*VerifyChallengeResult, error) {
+	ch := extractTag(ev, "challenge")
+	if ch == "" {
+		return nil, fmt.Errorf("%w: missing challenge tag", ErrUnauthorized)
+	}
+	pubkey, err := VerifyNIP98Event(ev, expectedURL, expectedMethod, nil, ch, s.now(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	nowStr := s.now().Format(time.RFC3339)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := consumeChallengeTx(ctx, tx, ch, "sign_in", nil, nowStr); err != nil {
+		return nil, err
+	}
+
+	var uid string
+	err = tx.QueryRowContext(ctx,
+		`SELECT u.id
+		   FROM user_nostr_keys k
+		   JOIN users u ON u.id = k.user_id
+		  WHERE k.pubkey = ? AND u.status = 'active'`,
+		pubkey,
+	).Scan(&uid)
+	if err == nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE user_nostr_keys SET last_used_utc = ? WHERE pubkey = ?`, nowStr, pubkey); err != nil {
+			return nil, err
+		}
+		u, err := loadUserViewTx(ctx, tx, uid)
+		if err != nil {
+			return nil, err
+		}
+		tok, err := s.issueTokenTx(ctx, tx, uid, "session", "Nostr session", []string{"*"}, allVisibilities(), fullUserScopes(), &pubkey, nil)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return &VerifyChallengeResult{
+			Status:  "authenticated",
+			Session: &SessionResult{Token: tok.Token, User: u},
+		}, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	// Unknown key: check open npub invitation.
+	var invID, archiveID, role string
+	err = tx.QueryRowContext(ctx,
+		`SELECT id, archive_id, role
+		   FROM invitations
+		  WHERE nostr_pubkey = ? AND accepted_utc IS NULL AND expires_utc > ?
+		  ORDER BY created_utc DESC
+		  LIMIT 1`,
+		pubkey, nowStr,
+	).Scan(&invID, &archiveID, &role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrInviteRequired
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	ticket, err := RandomHex(32)
+	if err != nil {
+		return nil, err
+	}
+	exp := s.now().Add(15 * time.Minute).Format(time.RFC3339)
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO auth_challenges (challenge, purpose, pubkey, invitation_id, expires_utc)
+		 VALUES (?, 'signup', ?, ?, ?)`,
+		ticket, pubkey, invID, exp,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &VerifyChallengeResult{
+		Status:       "needs_profile",
+		SignupTicket: ticket,
+		ArchiveID:    archiveID,
+		Role:         role,
+	}, nil
+}
+
+// AddNostrKey verifies an 'add_key' NIP-98 event and attaches the new pubkey to userID.
+func (s *Service) AddNostrKey(ctx context.Context, userID string, ev *nostr.Event, expectedURL, expectedMethod, label string) (*NostrKeyView, error) {
+	ch := extractTag(ev, "challenge")
+	if ch == "" {
+		return nil, fmt.Errorf("%w: missing challenge tag", ErrUnauthorized)
+	}
+	pubkey, err := VerifyNIP98Event(ev, expectedURL, expectedMethod, nil, ch, s.now(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(label) == "" {
+		label = "Nostr key"
+	}
+	nowStr := s.now().Format(time.RFC3339)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := consumeChallengeTx(ctx, tx, ch, "add_key", &userID, nowStr); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO user_nostr_keys (pubkey, user_id, label, added_utc) VALUES (?, ?, ?, ?)`,
+		pubkey, userID, label, nowStr,
+	); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") || strings.Contains(err.Error(), "PRIMARY KEY") {
+			return nil, fmt.Errorf("%w: nostr key already attached", ErrConflict)
+		}
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	npub, _ := EncodeNpub(pubkey)
+	return &NostrKeyView{Pubkey: pubkey, Npub: npub, Label: label, AddedUTC: nowStr}, nil
+}
+
+// ListNostrKeys lists all Nostr keys attached to userID.
+func (s *Service) ListNostrKeys(ctx context.Context, userID string) ([]NostrKeyView, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT pubkey, label, added_utc, last_used_utc FROM user_nostr_keys WHERE user_id = ? ORDER BY added_utc ASC`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []NostrKeyView{}
+	for rows.Next() {
+		var k NostrKeyView
+		var last sql.NullString
+		if err := rows.Scan(&k.Pubkey, &k.Label, &k.AddedUTC, &last); err != nil {
+			return nil, err
+		}
+		if last.Valid {
+			k.LastUsedUTC = &last.String
+		}
+		k.Npub, _ = EncodeNpub(k.Pubkey)
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+// RemoveNostrKey deletes pubkeyOrNpub from userID and revokes all sessions it started.
+// SQLite trigger trg_keep_one_signin_key rejects removing the last way into an active account.
+func (s *Service) RemoveNostrKey(ctx context.Context, userID, pubkeyOrNpub string) error {
+	pubkey, err := NormalizePubkey(pubkeyOrNpub)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM user_nostr_keys WHERE user_id = ? AND pubkey = ?`, userID, pubkey)
+	if err != nil {
+		if strings.Contains(err.Error(), "last way") || strings.Contains(err.Error(), "at least one Nostr key") {
+			return fmt.Errorf("%w: %s", ErrValidation, err.Error())
+		}
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ? AND signed_in_with_pubkey = ?`, userID, pubkey); err != nil {
+		return err
+	}
+	// Disable any nostr_dm notification channels matching this key on this account.
+	if _, err := tx.ExecContext(ctx, `UPDATE notification_channels SET enabled = 0 WHERE user_id = ? AND kind = 'nostr_dm'`, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CreateEmailInvite creates an email invitation link token for an archive.
+func (s *Service) CreateEmailInvite(ctx context.Context, archiveID, invitedByUserID, role, email string, ttl time.Duration) (*InvitationView, error) {
+	if role != "owner" && role != "contributor" && role != "reader" {
+		return nil, fmt.Errorf("%w: invalid role", ErrValidation)
+	}
+	le := strings.ToLower(strings.TrimSpace(email))
+	if le == "" || !strings.Contains(le, "@") {
+		return nil, fmt.Errorf("%w: valid email required", ErrValidation)
+	}
+	if ttl <= 0 {
+		ttl = 7 * 24 * time.Hour
+	}
+	rawTok, tokHash, err := GenerateOpaqueToken()
+	if err != nil {
+		return nil, err
+	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
+	nowStr := s.now().Format(time.RFC3339)
+	expStr := s.now().Add(ttl).Format(time.RFC3339)
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO invitations (id, archive_id, role, email, token_hash, invited_by_user_id, expires_utc, created_utc)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		id.String(), archiveID, role, le, tokHash, invitedByUserID, expStr, nowStr,
+	); err != nil {
+		return nil, err
+	}
+	return &InvitationView{
+		ID:         id.String(),
+		ArchiveID:  archiveID,
+		Role:       role,
+		Email:      &le,
+		ExpiresUTC: expStr,
+		CreatedUTC: nowStr,
+		Token:      rawTok,
+	}, nil
+}
+
+// CreateNpubInvite creates a Nostr pubkey invitation for an archive.
+func (s *Service) CreateNpubInvite(ctx context.Context, archiveID, invitedByUserID, role, npubOrHex string, ttl time.Duration) (*InvitationView, error) {
+	if role != "owner" && role != "contributor" && role != "reader" {
+		return nil, fmt.Errorf("%w: invalid role", ErrValidation)
+	}
+	pk, err := NormalizePubkey(npubOrHex)
+	if err != nil {
+		return nil, err
+	}
+	if ttl <= 0 {
+		ttl = 7 * 24 * time.Hour
+	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
+	nowStr := s.now().Format(time.RFC3339)
+	expStr := s.now().Add(ttl).Format(time.RFC3339)
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO invitations (id, archive_id, role, nostr_pubkey, invited_by_user_id, expires_utc, created_utc)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		id.String(), archiveID, role, pk, invitedByUserID, expStr, nowStr,
+	); err != nil {
+		return nil, err
+	}
+	return &InvitationView{
+		ID:          id.String(),
+		ArchiveID:   archiveID,
+		Role:        role,
+		NostrPubkey: &pk,
+		ExpiresUTC:  expStr,
+		CreatedUTC:  nowStr,
+	}, nil
+}
+
+// ListInvites lists invitations for archiveID.
+func (s *Service) ListInvites(ctx context.Context, archiveID string) ([]InvitationView, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, archive_id, role, email, nostr_pubkey, expires_utc, accepted_utc, created_utc
+		   FROM invitations WHERE archive_id = ? ORDER BY created_utc DESC`,
+		archiveID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []InvitationView{}
+	for rows.Next() {
+		var iv InvitationView
+		var em, pk, acc sql.NullString
+		if err := rows.Scan(&iv.ID, &iv.ArchiveID, &iv.Role, &em, &pk, &iv.ExpiresUTC, &acc, &iv.CreatedUTC); err != nil {
+			return nil, err
+		}
+		if em.Valid {
+			iv.Email = &em.String
+		}
+		if pk.Valid {
+			iv.NostrPubkey = &pk.String
+		}
+		if acc.Valid {
+			iv.AcceptedUTC = &acc.String
+		}
+		out = append(out, iv)
+	}
+	return out, rows.Err()
+}
+
+// RevokeInvite removes an invitation in archiveID.
+func (s *Service) RevokeInvite(ctx context.Context, archiveID, inviteID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM invitations WHERE id = ? AND archive_id = ? AND accepted_utc IS NULL`, inviteID, archiveID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// AcceptEmailInvite accepts an email invite, creates an active user + archive membership, and returns a session.
+func (s *Service) AcceptEmailInvite(ctx context.Context, token, username, displayName, password string) (*AcceptInviteResult, error) {
+	if err := ValidateUsername(username); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(displayName) == "" {
+		displayName = username
+	}
+	pwHash, err := HashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+	nowStr := s.now().Format(time.RFC3339)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var invID, archiveID, role, email string
+	err = tx.QueryRowContext(ctx,
+		`SELECT id, archive_id, role, email
+		   FROM invitations
+		  WHERE token_hash = ? AND accepted_utc IS NULL AND expires_utc > ?`,
+		HashToken(token), nowStr,
+	).Scan(&invID, &archiveID, &role, &email)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrUnauthorized
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	uid, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO users (id, username, display_name, email, email_verified_utc, password_hash, status, role, created_utc)
+		 VALUES (?, ?, ?, ?, ?, ?, 'active', 'member', ?)`,
+		uid.String(), username, displayName, email, nowStr, pwHash, nowStr,
+	); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return nil, fmt.Errorf("%w: username or email already taken", ErrConflict)
+		}
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO archive_members (archive_id, user_id, role) VALUES (?, ?, ?)`,
+		archiveID, uid.String(), role,
+	); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE invitations SET accepted_utc = ?, accepted_user_id = ? WHERE id = ?`,
+		nowStr, uid.String(), invID,
+	); err != nil {
+		return nil, err
+	}
+
+	u, err := loadUserViewTx(ctx, tx, uid.String())
+	if err != nil {
+		return nil, err
+	}
+	tok, err := s.issueTokenTx(ctx, tx, uid.String(), "session", "Email invite session", []string{"*"}, allVisibilities(), fullUserScopes(), nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &AcceptInviteResult{
+		Session:   SessionResult{Token: tok.Token, User: u},
+		ArchiveID: archiveID,
+		Role:      role,
+	}, nil
+}
+
+// AcceptNpubInvite consumes a one-time signup_ticket, creates the user + Nostr key + membership, and returns a session.
+func (s *Service) AcceptNpubInvite(ctx context.Context, signupTicket, username, displayName string) (*AcceptInviteResult, error) {
+	if err := ValidateUsername(username); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(displayName) == "" {
+		displayName = username
+	}
+	nowStr := s.now().Format(time.RFC3339)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var pubkey, invID string
+	err = tx.QueryRowContext(ctx,
+		`SELECT pubkey, invitation_id
+		   FROM auth_challenges
+		  WHERE challenge = ? AND purpose = 'signup' AND used_utc IS NULL AND expires_utc > ?`,
+		signupTicket, nowStr,
+	).Scan(&pubkey, &invID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrUnauthorized
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var archiveID, role string
+	err = tx.QueryRowContext(ctx,
+		`SELECT archive_id, role FROM invitations WHERE id = ? AND accepted_utc IS NULL AND expires_utc > ?`,
+		invID, nowStr,
+	).Scan(&archiveID, &role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrUnauthorized
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE auth_challenges SET used_utc = ? WHERE challenge = ? AND used_utc IS NULL`,
+		nowStr, signupTicket,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return nil, ErrUnauthorized
+	}
+
+	uid, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO users (id, username, display_name, status, role, created_utc)
+		 VALUES (?, ?, ?, 'active', 'member', ?)`,
+		uid.String(), username, displayName, nowStr,
+	); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return nil, fmt.Errorf("%w: username already taken", ErrConflict)
+		}
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO user_nostr_keys (pubkey, user_id, label, added_utc, last_used_utc) VALUES (?, ?, 'Primary key', ?, ?)`,
+		pubkey, uid.String(), nowStr, nowStr,
+	); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO archive_members (archive_id, user_id, role) VALUES (?, ?, ?)`,
+		archiveID, uid.String(), role,
+	); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE invitations SET accepted_utc = ?, accepted_user_id = ? WHERE id = ?`,
+		nowStr, uid.String(), invID,
+	); err != nil {
+		return nil, err
+	}
+
+	u, err := loadUserViewTx(ctx, tx, uid.String())
+	if err != nil {
+		return nil, err
+	}
+	tok, err := s.issueTokenTx(ctx, tx, uid.String(), "session", "Nostr session", []string{"*"}, allVisibilities(), fullUserScopes(), &pubkey, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &AcceptInviteResult{
+		Session:   SessionResult{Token: tok.Token, User: u},
+		ArchiveID: archiveID,
+		Role:      role,
+	}, nil
+}
+
+// GetProfile returns UserView for userID.
+func (s *Service) GetProfile(ctx context.Context, userID string) (*UserView, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	u, err := loadUserViewTx(ctx, tx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+// ProfilePatch controls updates to the signed-in user's profile/credentials.
+type ProfilePatch struct {
+	DisplayName       *string `json:"display_name"`
+	Email             *string `json:"email"`
+	EmailResetAllowed *bool   `json:"email_reset_allowed"`
+	Password          *string `json:"password"`
+	RemovePassword    bool    `json:"remove_password"`
+}
+
+// UpdateProfile applies allowed profile changes while enforcing sign-in safety triggers.
+func (s *Service) UpdateProfile(ctx context.Context, userID string, p ProfilePatch) (*UserView, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if p.DisplayName != nil {
+		dn := strings.TrimSpace(*p.DisplayName)
+		if dn == "" {
+			return nil, fmt.Errorf("%w: display_name cannot be empty", ErrValidation)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET display_name = ? WHERE id = ?`, dn, userID); err != nil {
+			return nil, err
+		}
+	}
+	if p.Email != nil {
+		le := strings.ToLower(strings.TrimSpace(*p.Email))
+		var val *string
+		if le != "" {
+			val = &le
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET email = ?, email_verified_utc = NULL WHERE id = ?`, val, userID); err != nil {
+			return nil, err
+		}
+	}
+	if p.EmailResetAllowed != nil {
+		v := 0
+		if *p.EmailResetAllowed {
+			v = 1
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET email_reset_allowed = ? WHERE id = ?`, v, userID); err != nil {
+			return nil, err
+		}
+	}
+	if p.RemovePassword {
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = NULL WHERE id = ?`, userID); err != nil {
+			if strings.Contains(err.Error(), "at least one Nostr key") {
+				return nil, fmt.Errorf("%w: %s", ErrValidation, err.Error())
+			}
+			return nil, err
+		}
+	} else if p.Password != nil {
+		h, err := HashPassword(*p.Password)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE id = ?`, h, userID); err != nil {
+			return nil, err
+		}
+	}
+
+	u, err := loadUserViewTx(ctx, tx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+// AdminResetPassword sets a user's password and activates 'unclaimed' accounts.
+func (s *Service) AdminResetPassword(ctx context.Context, targetUserID, newPassword string) error {
+	h, err := HashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE users SET password_hash = ?, status = CASE WHEN status = 'unclaimed' THEN 'active' ELSE status END WHERE id = ?`,
+		h, targetUserID,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// AdminAttachNostrKey attaches a Nostr key to targetUserID and activates 'unclaimed' accounts.
+func (s *Service) AdminAttachNostrKey(ctx context.Context, targetUserID, npubOrHex, label string) (*NostrKeyView, error) {
+	pk, err := NormalizePubkey(npubOrHex)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(label) == "" {
+		label = "Admin-attached key"
+	}
+	nowStr := s.now().Format(time.RFC3339)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO user_nostr_keys (pubkey, user_id, label, added_utc) VALUES (?, ?, ?, ?)`,
+		pk, targetUserID, label, nowStr,
+	); err != nil {
+		return nil, err
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE users SET status = 'active' WHERE id = ? AND status = 'unclaimed'`,
+		targetUserID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	_ = res
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	npub, _ := EncodeNpub(pk)
+	return &NostrKeyView{Pubkey: pk, Npub: npub, Label: label, AddedUTC: nowStr}, nil
+}
+
+// CreateScopedToken issues a scoped 'api', 'mcp', or 'peer_app' token for userID.
+func (s *Service) CreateScopedToken(ctx context.Context, userID, kind, label string, archiveIDs, allowedVis, scopes []string, ttl *time.Duration) (*TokenView, error) {
+	if kind != "api" && kind != "mcp" && kind != "peer_app" {
+		return nil, fmt.Errorf("%w: token kind must be api, mcp, or peer_app", ErrValidation)
+	}
+	if strings.TrimSpace(label) == "" {
+		return nil, fmt.Errorf("%w: token label is required", ErrValidation)
+	}
+	if len(archiveIDs) == 0 {
+		archiveIDs = []string{"*"}
+	}
+	if len(allowedVis) == 0 {
+		allowedVis = []string{"family", "public"}
+	}
+	if len(scopes) == 0 {
+		scopes = []string{"read"}
+	}
+	var exp *string
+	if ttl != nil {
+		sExp := s.now().Add(*ttl).Format(time.RFC3339)
+		exp = &sExp
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	tv, err := s.issueTokenTx(ctx, tx, userID, kind, label, archiveIDs, allowedVis, scopes, nil, exp)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return tv, nil
+}
+
+// ListTokens lists non-ephemeral auth tokens owned by userID.
+func (s *Service) ListTokens(ctx context.Context, userID string) ([]TokenView, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, kind, label, archive_ids_json, allowed_visibilities_json, scopes_json, expires_utc, last_used_utc, created_utc
+		   FROM auth_tokens
+		  WHERE user_id = ? AND kind NOT IN ('password_reset', 'email_verify')
+		  ORDER BY created_utc DESC`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TokenView{}
+	for rows.Next() {
+		var tv TokenView
+		var archJ, visJ, scJ string
+		var exp, last sql.NullString
+		if err := rows.Scan(&tv.ID, &tv.Kind, &tv.Label, &archJ, &visJ, &scJ, &exp, &last, &tv.CreatedUTC); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(archJ), &tv.ArchiveIDs)
+		_ = json.Unmarshal([]byte(visJ), &tv.AllowedVisibilities)
+		_ = json.Unmarshal([]byte(scJ), &tv.Scopes)
+		if exp.Valid {
+			tv.ExpiresUTC = &exp.String
+		}
+		if last.Valid {
+			tv.LastUsedUTC = &last.String
+		}
+		out = append(out, tv)
+	}
+	return out, rows.Err()
+}
+
+// RevokeToken deletes a token owned by userID.
+func (s *Service) RevokeToken(ctx context.Context, userID, tokenID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM auth_tokens WHERE id = ? AND user_id = ?`, tokenID, userID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// AuthenticateRequest verifies Bearer token, session cookie, or per-request NIP-98 auth.
+func (s *Service) AuthenticateRequest(ctx context.Context, r *http.Request, bodyBytes []byte) (*Principal, error) {
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(authz, "Nostr ") {
+		return s.authenticateNIP98Request(ctx, r, strings.TrimSpace(strings.TrimPrefix(authz, "Nostr ")), bodyBytes)
+	}
+
+	rawToken := ""
+	if strings.HasPrefix(authz, "Bearer ") {
+		rawToken = strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
+	} else if c, err := r.Cookie(SessionCookieName); err == nil {
+		rawToken = strings.TrimSpace(c.Value)
+	}
+	if rawToken == "" {
+		return nil, ErrUnauthorized
+	}
+
+	nowStr := s.now().Format(time.RFC3339)
+	var p Principal
+	var archJ, visJ, scJ string
+	var pubkey, exp sql.NullString
+	err := s.db.QueryRowContext(ctx,
+		`SELECT u.id, u.username, u.display_name, u.role,
+		        t.id, t.kind, t.archive_ids_json, t.allowed_visibilities_json, t.scopes_json, t.signed_in_with_pubkey, t.expires_utc
+		   FROM auth_tokens t
+		   JOIN users u ON u.id = t.user_id
+		  WHERE t.token_hash = ?
+		    AND u.status = 'active'
+		    AND t.kind IN ('session', 'device_tv', 'mcp', 'api', 'peer_app')
+		    AND (t.expires_utc IS NULL OR t.expires_utc > ?)`,
+		HashToken(rawToken), nowStr,
+	).Scan(&p.UserID, &p.Username, &p.DisplayName, &p.Role,
+		&p.TokenID, &p.TokenKind, &archJ, &visJ, &scJ, &pubkey, &exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrUnauthorized
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(archJ), &p.ArchiveIDs)
+	_ = json.Unmarshal([]byte(visJ), &p.AllowedVisibilities)
+	_ = json.Unmarshal([]byte(scJ), &p.Scopes)
+	if pubkey.Valid {
+		p.SignedInWithPubkey = &pubkey.String
+	}
+	_, _ = s.db.ExecContext(ctx, `UPDATE auth_tokens SET last_used_utc = ? WHERE id = ?`, nowStr, p.TokenID)
+	return &p, nil
+}
+
+func (s *Service) authenticateNIP98Request(ctx context.Context, r *http.Request, encodedEvent string, bodyBytes []byte) (*Principal, error) {
+	rawJSON, err := base64.StdEncoding.DecodeString(encodedEvent)
+	if err != nil {
+		rawJSON, err = base64.RawURLEncoding.DecodeString(encodedEvent)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid base64 nip-98 header", ErrUnauthorized)
+		}
+	}
+	var ev nostr.Event
+	if err := json.Unmarshal(rawJSON, &ev); err != nil {
+		return nil, fmt.Errorf("%w: invalid nip-98 event json", ErrUnauthorized)
+	}
+	pubkey, err := VerifyNIP98Event(&ev, RequestURL(r), r.Method, bodyBytes, "", s.now(), s.replay)
+	if err != nil {
+		return nil, err
+	}
+
+	var p Principal
+	err = s.db.QueryRowContext(ctx,
+		`SELECT u.id, u.username, u.display_name, u.role
+		   FROM user_nostr_keys k
+		   JOIN users u ON u.id = k.user_id
+		  WHERE k.pubkey = ? AND u.status = 'active'`,
+		pubkey,
+	).Scan(&p.UserID, &p.Username, &p.DisplayName, &p.Role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrUnauthorized
+	}
+	if err != nil {
+		return nil, err
+	}
+	p.TokenKind = "nip98"
+	p.ArchiveIDs = []string{"*"}
+	p.AllowedVisibilities = allVisibilities()
+	p.Scopes = fullUserScopes()
+	p.SignedInWithPubkey = &pubkey
+	return &p, nil
+}
+
+// RequestURL reconstructs the request URL (scheme + host + requestURI) for NIP-98 tag verification.
+func RequestURL(r *http.Request) string {
+	scheme := "http"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	host := r.Host
+	if host == "" {
+		return r.URL.RequestURI()
+	}
+	return fmt.Sprintf("%s://%s%s", scheme, host, r.URL.RequestURI())
+}
+
+func (s *Service) issueTokenTx(ctx context.Context, tx *sql.Tx, userID, kind, label string, archiveIDs, visibilities, scopes []string, pubkey *string, expiresUTC *string) (*TokenView, error) {
+	rawTok, tokHash, err := GenerateOpaqueToken()
+	if err != nil {
+		return nil, err
+	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
+	archB, _ := json.Marshal(archiveIDs)
+	visB, _ := json.Marshal(visibilities)
+	scB, _ := json.Marshal(scopes)
+	nowStr := s.now().Format(time.RFC3339)
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO auth_tokens (id, user_id, token_hash, kind, label, archive_ids_json, allowed_visibilities_json, scopes_json, signed_in_with_pubkey, expires_utc, created_utc)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id.String(), userID, tokHash, kind, label, string(archB), string(visB), string(scB), pubkey, expiresUTC, nowStr,
+	); err != nil {
+		if strings.Contains(err.Error(), "CHECK") {
+			return nil, fmt.Errorf("%w: token constraint rejected (%v)", ErrValidation, err)
+		}
+		return nil, err
+	}
+	return &TokenView{
+		ID:                  id.String(),
+		Kind:                kind,
+		Label:               label,
+		ArchiveIDs:          archiveIDs,
+		AllowedVisibilities: visibilities,
+		Scopes:              scopes,
+		ExpiresUTC:          expiresUTC,
+		CreatedUTC:          nowStr,
+		Token:               rawTok,
+	}, nil
+}
+
+func consumeChallengeTx(ctx context.Context, tx *sql.Tx, challenge, purpose string, userID *string, nowStr string) error {
+	var dbPurpose, expUTC string
+	var dbUser, usedUTC sql.NullString
+	err := tx.QueryRowContext(ctx,
+		`SELECT purpose, user_id, expires_utc, used_utc FROM auth_challenges WHERE challenge = ?`,
+		challenge,
+	).Scan(&dbPurpose, &dbUser, &expUTC, &usedUTC)
+	if errors.Is(err, sql.ErrNoRows) || usedUTC.Valid || dbPurpose != purpose || expUTC <= nowStr {
+		return fmt.Errorf("%w: challenge invalid or expired", ErrUnauthorized)
+	}
+	if err != nil {
+		return err
+	}
+	if userID != nil && (!dbUser.Valid || dbUser.String != *userID) {
+		return ErrUnauthorized
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE auth_challenges SET used_utc = ? WHERE challenge = ? AND used_utc IS NULL`,
+		nowStr, challenge,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
+func loadUserViewTx(ctx context.Context, tx *sql.Tx, userID string) (UserView, error) {
+	var u UserView
+	var email, pwHash sql.NullString
+	var resetAllowed int
+	err := tx.QueryRowContext(ctx,
+		`SELECT id, username, display_name, email, email_reset_allowed, status, role, password_hash
+		   FROM users WHERE id = ?`,
+		userID,
+	).Scan(&u.ID, &u.Username, &u.DisplayName, &email, &resetAllowed, &u.Status, &u.Role, &pwHash)
+	if err != nil {
+		return UserView{}, err
+	}
+	if email.Valid {
+		u.Email = &email.String
+	}
+	u.EmailResetAllowed = resetAllowed == 1
+	u.HasPassword = pwHash.Valid
+	return u, nil
+}
+
+func extractTag(ev *nostr.Event, key string) string {
+	if ev == nil {
+		return ""
+	}
+	for _, t := range ev.Tags {
+		if len(t) >= 2 && t[0] == key {
+			return t[1]
+		}
+	}
+	return ""
+}
+
+func allVisibilities() []string { return []string{"private", "family", "after_death", "public"} }
+func fullUserScopes() []string  { return []string{"read", "draft", "write"} }

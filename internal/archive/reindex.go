@@ -523,6 +523,7 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 		}
 
 		// World days & items.
+		worldItemIDs := map[string]bool{}
 		for _, wd := range a.worldDays {
 			report.WorldDays++
 			if _, err := tx.ExecContext(ctx,
@@ -532,6 +533,7 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 				return fmt.Errorf("insert world_day %s: %w", wd.file.UTCDate, err)
 			}
 			for _, item := range wd.file.Items {
+				worldItemIDs[item.ID] = true
 				report.WorldItems++
 				var provJSON *string
 				if item.Provenance != nil {
@@ -754,6 +756,10 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 			}
 
 			for _, pin := range le.state.WorldPins {
+				if !worldItemIDs[pin.WorldItemID] {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped orphan world pin %s on %s", pin.WorldItemID, m.ID))
+					continue
+				}
 				report.WorldPins++
 				var pinBy *string
 				if id, ok := userIDs[pin.PinnedByUsername]; ok {

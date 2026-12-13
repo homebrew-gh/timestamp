@@ -1,0 +1,419 @@
+package api
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/homebrew-gh/timestamp/internal/archive"
+	"github.com/homebrew-gh/timestamp/internal/auth"
+	"github.com/nbd-wtf/go-nostr"
+)
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	s.writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": "0.1.0-dev"})
+}
+
+func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+	body, err := readBodyBytes(r)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	var req struct {
+		Username     string `json:"username"`
+		DisplayName  string `json:"display_name"`
+		Email        string `json:"email"`
+		Password     string `json:"password"`
+		NostrPubkey  string `json:"nostr_pubkey"`
+		ArchiveSlug  string `json:"archive_slug"`
+		ArchiveTitle string `json:"archive_title"`
+	}
+	if err := decodeJSON(body, &req); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	sess, err := s.auth.BootstrapAdmin(r.Context(), req.Username, req.DisplayName, req.Email, req.Password, req.NostrPubkey)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+
+	var createdArch *archive.ArchiveManifest
+	if strings.TrimSpace(req.ArchiveSlug) != "" {
+		if req.ArchiveTitle == "" {
+			req.ArchiveTitle = "Family Archive"
+		}
+		archID, err := s.createArchiveRecord(r.Context(), req.ArchiveSlug, req.ArchiveTitle, "family", true, sess.User.ID, sess.User.Username)
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+		createdArch = &archive.ArchiveManifest{
+			ID:                  archID,
+			Slug:                req.ArchiveSlug,
+			Title:               req.ArchiveTitle,
+			Kind:                "family",
+			WorldContextEnabled: true,
+			Members:             []archive.ArchiveMember{{Username: sess.User.Username, Role: "owner"}},
+		}
+	}
+
+	s.setSessionCookie(w, sess.Token)
+	s.writeJSON(w, http.StatusCreated, map[string]any{
+		"session": sess,
+		"archive": createdArch,
+	})
+}
+
+func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
+	body, err := readBodyBytes(r)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	var req struct {
+		Purpose string `json:"purpose"`
+	}
+	if err := decodeJSON(body, &req); err != nil {
+		s.writeError(w, err)
+		return
+	}
+
+	var userID *string
+	if req.Purpose == "add_key" {
+		p, err := s.auth.AuthenticateRequest(r.Context(), r, body)
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+		userID = &p.UserID
+	}
+
+	ch, exp, err := s.auth.CreateChallenge(r.Context(), req.Purpose, userID)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"challenge":   ch,
+		"expires_utc": exp,
+	})
+}
+
+func (s *Server) handleNostrVerify(w http.ResponseWriter, r *http.Request) {
+	body, err := readBodyBytes(r)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	var ev nostr.Event
+	if err := decodeJSON(body, &ev); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	res, err := s.auth.VerifyNostrSignIn(r.Context(), &ev, auth.RequestURL(r), r.Method)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if res.Session != nil {
+		s.setSessionCookie(w, res.Session.Token)
+	}
+	s.writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
+	body, err := readBodyBytes(r)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	var req struct {
+		Identifier string `json:"identifier"`
+		Username   string `json:"username"`
+		Email      string `json:"email"`
+		Password   string `json:"password"`
+	}
+	if err := decodeJSON(body, &req); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	ident := req.Identifier
+	if ident == "" {
+		ident = req.Username
+	}
+	if ident == "" {
+		ident = req.Email
+	}
+	sess, err := s.auth.LoginPassword(r.Context(), ident, req.Password)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.setSessionCookie(w, sess.Token)
+	s.writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleAcceptInvitation(w http.ResponseWriter, r *http.Request) {
+	body, err := readBodyBytes(r)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	var req struct {
+		Token        string `json:"token"`
+		SignupTicket string `json:"signup_ticket"`
+		Username     string `json:"username"`
+		DisplayName  string `json:"display_name"`
+		Password     string `json:"password"`
+	}
+	if err := decodeJSON(body, &req); err != nil {
+		s.writeError(w, err)
+		return
+	}
+
+	var res *auth.AcceptInviteResult
+	if req.SignupTicket != "" {
+		res, err = s.auth.AcceptNpubInvite(r.Context(), req.SignupTicket, req.Username, req.DisplayName)
+	} else {
+		res, err = s.auth.AcceptEmailInvite(r.Context(), req.Token, req.Username, req.DisplayName, req.Password)
+	}
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if err := s.syncArchiveJSON(r.Context(), res.ArchiveID); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.setSessionCookie(w, res.Session.Token)
+	s.writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleGetProfile(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
+	u, err := s.auth.GetProfile(r.Context(), p.UserID)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, u)
+}
+
+func (s *Server) handlePatchProfile(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
+	var patch auth.ProfilePatch
+	if err := decodeJSON(body, &patch); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	u, err := s.auth.UpdateProfile(r.Context(), p.UserID, patch)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, u)
+}
+
+func (s *Server) handleListNostrKeys(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
+	keys, err := s.auth.ListNostrKeys(r.Context(), p.UserID)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
+}
+
+func (s *Server) handleAddNostrKey(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
+	var req struct {
+		Label string      `json:"label"`
+		Event nostr.Event `json:"event"`
+	}
+	if err := decodeJSON(body, &req); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	k, err := s.auth.AddNostrKey(r.Context(), p.UserID, &req.Event, auth.RequestURL(r), r.Method, req.Label)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusCreated, k)
+}
+
+func (s *Server) handleRemoveNostrKey(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
+	pk := r.PathValue("pubkey")
+	if err := s.auth.RemoveNostrKey(r.Context(), p.UserID, pk); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
+	toks, err := s.auth.ListTokens(r.Context(), p.UserID)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"tokens": toks})
+}
+
+func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
+	var req struct {
+		Kind                string   `json:"kind"`
+		Label               string   `json:"label"`
+		ArchiveIDs          []string `json:"archive_ids"`
+		AllowedVisibilities []string `json:"allowed_visibilities"`
+		Scopes              []string `json:"scopes"`
+		TTLSeconds          *int64   `json:"ttl_seconds"`
+	}
+	if err := decodeJSON(body, &req); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	var ttl *time.Duration
+	if req.TTLSeconds != nil && *req.TTLSeconds > 0 {
+		d := time.Duration(*req.TTLSeconds) * time.Second
+		ttl = &d
+	}
+	tv, err := s.auth.CreateScopedToken(r.Context(), p.UserID, req.Kind, req.Label, req.ArchiveIDs, req.AllowedVisibilities, req.Scopes, ttl)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusCreated, tv)
+}
+
+func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
+	if err := s.auth.RevokeToken(r.Context(), p.UserID, r.PathValue("id")); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleListInvites(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
+	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if acc.Role != "owner" {
+		s.writeError(w, fmt.Errorf("%w: only archive owners may view invitations", auth.ErrForbidden))
+		return
+	}
+	invites, err := s.auth.ListInvites(r.Context(), acc.ArchiveID)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"invitations": invites})
+}
+
+func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
+	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if acc.Role != "owner" {
+		s.writeError(w, fmt.Errorf("%w: only archive owners may invite members", auth.ErrForbidden))
+		return
+	}
+	var req struct {
+		Role        string `json:"role"`
+		Email       string `json:"email"`
+		NostrPubkey string `json:"nostr_pubkey"`
+		Npub        string `json:"npub"`
+	}
+	if err := decodeJSON(body, &req); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if req.Role == "" {
+		req.Role = "contributor"
+	}
+	npub := req.NostrPubkey
+	if npub == "" {
+		npub = req.Npub
+	}
+	var inv *auth.InvitationView
+	if npub != "" {
+		inv, err = s.auth.CreateNpubInvite(r.Context(), acc.ArchiveID, p.UserID, req.Role, npub, 7*24*time.Hour)
+	} else {
+		inv, err = s.auth.CreateEmailInvite(r.Context(), acc.ArchiveID, p.UserID, req.Role, req.Email, 7*24*time.Hour)
+	}
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusCreated, inv)
+}
+
+func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
+	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if acc.Role != "owner" {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
+	if err := s.auth.RevokeInvite(r.Context(), acc.ArchiveID, r.PathValue("id")); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAdminResetPassword(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
+	if p.Role != "admin" {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(body, &req); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if err := s.auth.AdminResetPassword(r.Context(), r.PathValue("id"), req.Password); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+}
+
+func (s *Server) handleAdminAttachNostrKey(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
+	if p.Role != "admin" {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
+	var req struct {
+		Npub  string `json:"npub"`
+		Label string `json:"label"`
+	}
+	if err := decodeJSON(body, &req); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	k, err := s.auth.AdminAttachNostrKey(r.Context(), r.PathValue("id"), req.Npub, req.Label)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusCreated, k)
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, rawToken string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     auth.SessionCookieName,
+		Value:    rawToken,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
