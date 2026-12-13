@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en" data-theme="chamber">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TimeStamp · Recordist Archive Chamber</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/styles.css" />
+  <script src="js/data.js" defer></script>
+  <script src="js/audio.js" defer></script>
+  <script src="js/chamber.js" defer></script>
+  <script src="js/ring3d.js" defer></script>
+  <script src="js/dial.js" defer></script>
+  <script src="js/inspector.js" defer></script>
+  <script src="js/app.js" defer></script>
+</head>
+<body>
+  <canvas id="chamber-canvas" aria-hidden="true"></canvas>
+
+  <div class="chamber-shell">
+    <!-- Top Holographic Command Console -->
+    <header class="command-console glass-panel">
+      <div class="brand-cluster">
+        <svg class="brand-cube" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
+          <rect x="4" y="4" width="22" height="22" rx="4" fill="none" stroke="currentColor" stroke-width="1.8" />
+          <rect x="10.5" y="10.5" width="9" height="9" rx="1.8" fill="currentColor" />
+        </svg>
+        <div class="brand-text">
+          <span class="brand-name">TimeStamp</span>
+          <span class="mono brand-sub">RECORDIST ARCHIVE · LOCAL NODE</span>
+        </div>
+      </div>
+
+      <div class="search-cluster">
+        <div class="search-field-wrap" id="search-wrap">
+          <span class="mono search-prefix">QUERY //</span>
+          <input id="search-input" type="search" placeholder="Search memories, names, tags, headlines… [/]" autocomplete="off" />
+          <button type="button" id="search-clear" class="mono search-clear" title="Clear search" hidden>✕</button>
+        </div>
+        <button type="button" id="search-mode-btn" class="mono hud-pill" title="Toggle search visual behavior">MODE: CONTEXT</button>
+        <span id="search-telemetry" class="mono search-telemetry">16 / 16 ONLINE</span>
+      </div>
+
+      <div class="console-controls">
+        <div class="segmented-group" id="view-mode-group" role="group" aria-label="Archive View">
+          <button type="button" class="mono seg-btn is-active" data-view="ring" title="3D Holographic Ring [1]">RING</button>
+          <button type="button" class="mono seg-btn" data-view="tunnel" title="3D Time Tunnel [2]">TUNNEL</button>
+          <button type="button" class="mono seg-btn" data-view="wall" title="365-Day Storage Wall [3]">WALL</button>
+        </div>
+        <button type="button" id="theme-toggle" class="mono hud-pill" title="Switch Chamber White / Vault Low-Light">CHAMBER</button>
+        <button type="button" id="audio-toggle" class="mono hud-pill" title="Toggle crystalline UI soundscape">AUDIO OFF</button>
+        <button type="button" id="record-open-btn" class="mono hud-cta">+ RECORD</button>
+      </div>
+    </header>
+
+    <!-- Sub-bar: Media Types, Family Rings, and Illuminated Cube Strip -->
+    <section class="cube-console glass-panel" aria-label="Filters and Archive Cube Strip">
+      <div class="filter-cluster">
+        <div class="chip-row" id="type-filters" role="group" aria-label="Media type filter">
+          <button type="button" class="mono filter-chip is-active" data-type="ALL">ALL</button>
+          <button type="button" class="mono filter-chip" data-type="voice">VOICE</button>
+          <button type="button" class="mono filter-chip" data-type="video">VIDEO</button>
+          <button type="button" class="mono filter-chip" data-type="photo">PHOTO</button>
+          <button type="button" class="mono filter-chip" data-type="letter">LETTER</button>
+        </div>
+        <span class="cluster-divider" aria-hidden="true"></span>
+        <div class="chip-row" id="person-filters" role="group" aria-label="Family member filter">
+          <button type="button" class="mono filter-chip is-active" data-person="ALL">FAMILY</button>
+          <button type="button" class="mono filter-chip" data-person="arthur"><i class="dot" style="background:#0891b2"></i>GP</button>
+          <button type="button" class="mono filter-chip" data-person="clara"><i class="dot" style="background:#0e7490"></i>GM</button>
+          <button type="button" class="mono filter-chip" data-person="elena"><i class="dot" style="background:#0284c7"></i>EL</button>
+          <button type="button" class="mono filter-chip" data-person="sam"><i class="dot" style="background:#d97706"></i>SM</button>
+        </div>
+      </div>
+
+      <div class="cube-strip-wrap">
+        <div class="cube-strip-years" id="cube-strip-years"></div>
+        <div class="cube-strip-cells" id="cube-strip-cells" aria-label="Chronological archive cubes"></div>
+      </div>
+    </section>
+
+    <!-- Main Interactive 3D Holographic Stage -->
+    <main class="stage-container">
+      <div id="stage-viewport" class="stage-viewport" aria-label="3D Holographic Archive Ring">
+        <div id="tunnel-hud-hint" class="tunnel-hud-hint mono" hidden>TIME TUNNEL · SCROLL OR CLICK AHEAD TO FLY THROUGH ERAS</div>
+        <div id="ring-pivot" class="ring-pivot"></div>
+
+        <!-- Subtle Pedestal Ring Glow Overlay -->
+        <div class="pedestal-floor-glow" aria-hidden="true"></div>
+
+        <!-- Empty Query Fallback -->
+        <div id="empty-state" class="empty-state glass-panel" hidden>
+          <span class="mono empty-kicker">ARCHIVE QUERY · 0 MATCHES</span>
+          <p>No memory plates matched your current query or filter combination.</p>
+          <button type="button" id="empty-reset-btn" class="mono hud-cta">RESET FILTERS</button>
+        </div>
+      </div>
+
+      <!-- Full 365-Day Storage Wall View -->
+      <section id="wall-view" class="wall-view" hidden aria-label="Archive Storage Wall"></section>
+
+      <!-- Floating Bottom-Left Concentric Family Orbital Dial -->
+      <aside id="orbital-dock" class="orbital-dock glass-panel" aria-label="Concentric Family Time Dial">
+        <div class="orbital-head">
+          <span class="mono orbital-title">ORBITAL DIAL</span>
+          <button type="button" id="dial-expand-btn" class="mono dial-expand-btn">EXPAND</button>
+        </div>
+        <div class="orbital-body">
+          <div class="orbital-svg-wrap">
+            <svg id="orbital-dial-svg" viewBox="0 0 260 260" role="img" aria-label="Concentric family timeline dial"></svg>
+            <div class="dial-center-readout">
+              <strong id="dial-center-label">20 Jul</strong>
+              <span id="dial-center-sub" class="mono">1969</span>
+            </div>
+          </div>
+          <div class="orbital-legend">
+            <div class="legend-row"><i style="background:#0891b2"></i><span>Arthur (GP)</span></div>
+            <div class="legend-row"><i style="background:#0e7490"></i><span>Clara (GM)</span></div>
+            <div class="legend-row"><i style="background:#0284c7"></i><span>Elena (EL)</span></div>
+            <div class="legend-row"><i style="background:#d97706"></i><span>Sam (SM)</span></div>
+            <div class="legend-hint mono">DRAG DIAL TO SCRUB</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Bottom-Right Active Memory Telemetry & Spin Controls -->
+      <aside id="stage-active-hud" class="stage-active-hud glass-panel" aria-label="Centered Memory Controls">
+        <div class="hud-nav-btns">
+          <button type="button" id="ring-prev-btn" class="mono step-btn" title="Previous record [←]">◀ PREV</button>
+          <span id="hud-index-badge" class="mono hud-index-badge">01 / 20</span>
+          <button type="button" id="ring-next-btn" class="mono step-btn" title="Next record [→]">NEXT ▶</button>
+        </div>
+        <div class="hud-active-meta">
+          <span id="hud-active-date" class="mono hud-active-date">Sun 20 Jul 1969</span>
+          <strong id="hud-active-title" class="hud-active-title">The night of the landing</strong>
+        </div>
+        <button type="button" id="dock-inspect-btn" class="mono hud-cta">INSPECT [ENTER]</button>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Focus Inspection Deck Modal -->
+  <div id="inspector-overlay" class="modal-backdrop" aria-hidden="true" role="dialog" aria-modal="true" aria-label="Memory Inspector">
+    <div id="inspector-body" class="inspector-deck glass-panel"></div>
+  </div>
+
+  <!-- Recordist Recording Booth Modal -->
+  <div id="record-modal" class="modal-backdrop" aria-hidden="true" role="dialog" aria-modal="true" aria-label="Record New Memory">
+    <div class="record-deck glass-panel">
+      <div class="record-head">
+        <div>
+          <span class="mono insp-kicker">RECORDING BOOTH · LOCAL INGEST</span>
+          <h2 class="record-title">Archive a New Memory</h2>
+        </div>
+        <button type="button" id="rec-close-btn" class="mono insp-close-btn">✕ CLOSE [ESC]</button>
+      </div>
+
+      <form id="record-form" class="record-form">
+        <div class="form-grid-2">
+          <label class="field-label">
+            <span class="mono">ENTRY TYPE</span>
+            <select name="type" id="rec-type">
+              <option value="voice">Voice Memory (Karaoke Transcript)</option>
+              <option value="photo">Photograph Plate</option>
+              <option value="video">Video Reel</option>
+              <option value="letter">Letter / Written Diary</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span class="mono">AUTHOR / FAMILY RING</span>
+            <select name="personId">
+              <option value="sam">Sam (SM)</option>
+              <option value="elena">Mom Elena (EL)</option>
+              <option value="arthur">Grandpa Arthur (GP)</option>
+              <option value="clara">Grandma Clara (GM)</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="field-label">
+          <span class="mono">TITLE</span>
+          <input type="text" name="title" required placeholder="e.g., Late snowfall on the porch steps" />
+        </label>
+
+        <div class="form-grid-3">
+          <label class="field-label">
+            <span class="mono">DATE IT IS ABOUT</span>
+            <input type="date" name="dateAbout" value="2026-12-12" required />
+          </label>
+          <label class="field-label">
+            <span class="mono">FUZZY LABEL (OPTIONAL)</span>
+            <input type="text" name="fuzzyLabel" placeholder="e.g., Summer 1987" />
+          </label>
+          <label class="field-label">
+            <span class="mono">VISIBILITY</span>
+            <select name="visibility">
+              <option value="Family">Family</option>
+              <option value="Private">Private</option>
+              <option value="After Death">Released After Death</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="field-label">
+          <span class="mono">LINK TO SHARED EVENT (OPTIONAL)</span>
+          <select name="sharedEventId">
+            <option value="">Standalone Memory</option>
+            <option value="evt-apollo11">Apollo 11 Moon Landing (Jul 1969)</option>
+            <option value="evt-coast84">Maine Coast Road Trip (Jul 1984)</option>
+            <option value="evt-berlin89">Fall of the Berlin Wall (Nov 1989)</option>
+            <option value="evt-y2k">Millennium Rollover (Dec 1999)</option>
+            <option value="evt-archive26">TimeStamp Archive Launch (Dec 2026)</option>
+          </select>
+        </label>
+
+        <div id="rec-audio-row" class="media-capture-box">
+          <div class="media-capture-head">
+            <button type="button" id="rec-mic-btn" class="mono hud-pill">● CAPTURE VOICE CLIP</button>
+            <span id="rec-audio-status" class="capture-note">Optional: record live microphone audio or enter transcript text directly.</span>
+          </div>
+        </div>
+
+        <div id="rec-photo-row" class="media-capture-box" style="display:none">
+          <label class="field-label">
+            <span class="mono">LOCAL IMAGE FILE (KEPT IN BROWSER STORAGE)</span>
+            <input type="file" id="rec-photo-file" accept="image/*" />
+          </label>
+          <div id="rec-photo-preview" class="rec-photo-preview"></div>
+        </div>
+
+        <label class="field-label">
+          <span class="mono">MEMORY / TRANSCRIPT</span>
+          <textarea name="transcript" rows="4" required placeholder="Speak or write the memory exactly as you want future generations to hear or read it..."></textarea>
+        </label>
+
+        <div class="record-footer">
+          <button type="button" id="rec-reset-demo" class="mono reset-demo-btn" style="display:none">RESET USER ENTRIES</button>
+          <div class="record-submit-group">
+            <span class="mono export-hint">DRAG RING OR PRESS [ENTER] AFTER SAVING</span>
+            <button type="submit" class="mono hud-cta">ARCHIVE TO RING</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Ephemeral Confirmation Toast -->
+  <div id="toast-banner" class="toast-banner mono" role="status" aria-live="polite"></div>
+</body>
+</html>

@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TimeStamp archive mockup</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;family=Space+Grotesk:wght@400;500;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#eef2f3}
+a{color:#0e7490}a:hover{color:#155e75}
+.mono{font-family:'JetBrains Mono',monospace;letter-spacing:.06em;text-transform:uppercase}
+.glass{background:rgba(255,255,255,.78);border:1px solid #cfe2e7;border-radius:14px;box-shadow:0 0 0 1px rgba(255,255,255,.6) inset,0 10px 30px rgba(14,116,144,.08)}
+</style>
+</head>
+<body>
+<!-- Standalone copy of Main.dc.html (the design-canvas source). Static mockup: controls do nothing. -->
+<div style="min-height: 100vh; box-sizing: border-box; font-family: Inter, system-ui, sans-serif; color: #1f2a30; background: radial-gradient(ellipse at 50% 0%, #ffffff 0%, #eef2f3 60%); padding: 28px clamp(16px, 3vw, 40px) 48px">
+<div style="max-width: 1360px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px">
+
+<header style="display: flex; flex-wrap: wrap; align-items: center; gap: 16px 28px; justify-content: space-between">
+<div style="display: flex; align-items: center; gap: 12px">
+<svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><rect x="5" y="5" width="20" height="20" rx="3" fill="none" stroke="#22d3ee" stroke-width="2"></rect><rect x="11" y="11" width="8" height="8" rx="1.5" fill="#22d3ee"></rect></svg>
+<span style="font-family: 'Space Grotesk', sans-serif; font-size: 22px; font-weight: 600; letter-spacing: -.01em">TimeStamp</span>
+</div>
+<nav aria-label="Main" style="display: flex; flex-wrap: wrap; gap: 4px">
+<a href="#" style="text-decoration: none; padding: 10px 14px; border-radius: 8px; font-size: 14px; font-weight: 500; color: #0e7490; background: #e0f4f8">Archive</a>
+<a href="#" style="text-decoration: none; padding: 10px 14px; border-radius: 8px; font-size: 14px; color: #3d4b52">Family tree</a>
+<a href="#" style="text-decoration: none; padding: 10px 14px; border-radius: 8px; font-size: 14px; color: #3d4b52">Topics</a>
+<a href="#" style="text-decoration: none; padding: 10px 14px; border-radius: 8px; font-size: 14px; color: #3d4b52">Record</a>
+</nav>
+<div style="display: flex; align-items: center; gap: 10px">
+<label for="q" class="mono" style="font-size: 11px; color: #5b6b73">Search</label>
+<input id="q" type="search" placeholder="A word, a name, a headline" style="width: 240px; height: 40px; box-sizing: border-box; border: 1px solid #cfe2e7; border-radius: 8px; padding: 0 12px; font: inherit; font-size: 14px; background: #fff">
+</div>
+</header>
+
+<section class="glass" aria-label="The wall: 1969" style="padding: 20px 22px; display: flex; flex-direction: column; gap: 12px">
+<div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px 24px">
+<div style="display: flex; align-items: baseline; gap: 14px">
+<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 20px; font-weight: 500">The wall</h2>
+<span class="mono" style="font-size: 11px; color: #5b6b73">1969 · merged archive · 3 people</span>
+</div>
+<div style="display: flex; gap: 6px">
+<button type="button" style="height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid #cfe2e7; background: #fff; font: inherit; font-size: 13px; color: #3d4b52">← 1968</button>
+<button type="button" style="height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid #cfe2e7; background: #fff; font: inherit; font-size: 13px; color: #3d4b52">1970 →</button>
+</div>
+</div>
+<div style="overflow-x: auto; padding: 4px 2px">
+<div style="display: grid; grid-template-rows: repeat(7, 12px); grid-auto-flow: column; grid-auto-columns: 12px; gap: 4px; width: max-content">
+<template id="tiles-slot"></template>
+</div>
+<div class="mono" style="display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); width: 844px; margin-top: 8px; font-size: 10px; color: #5b6b73">
+<span>Jan</span><span>Feb</span><span>Mar</span><span>Apr</span><span>May</span><span>Jun</span><span>Jul</span><span>Aug</span><span>Sep</span><span>Oct</span><span>Nov</span><span>Dec</span>
+</div>
+</div>
+</section>
+
+<div style="display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start">
+
+<section class="glass" aria-label="Rings" style="flex: 1 1 380px; min-width: 0; padding: 22px; display: flex; flex-direction: column; align-items: center; gap: 18px">
+<svg viewBox="0 0 360 360" style="width: 100%; max-width: 360px" role="img" aria-label="Time rings centered on 20 July 1969, with entries placed around the year">
+<circle cx="180" cy="180" r="168" fill="none" stroke="#22d3ee" stroke-opacity=".25" stroke-width="1"></circle>
+<circle cx="180" cy="180" r="160" fill="none" stroke="#22d3ee" stroke-opacity=".5" stroke-width="6" stroke-dasharray="1.2 7"></circle>
+<circle cx="180" cy="180" r="128" fill="none" stroke="#22d3ee" stroke-opacity=".35" stroke-width="1"></circle>
+<circle cx="180" cy="180" r="120" fill="none" stroke="#22d3ee" stroke-opacity=".55" stroke-width="10" stroke-dasharray="2 29.4"></circle>
+<circle cx="180" cy="180" r="86" fill="none" stroke="#22d3ee" stroke-opacity=".3" stroke-width="1" stroke-dasharray="4 4"></circle>
+<circle cx="180" cy="180" r="62" fill="#ffffff" stroke="#22d3ee" stroke-width="1.5"></circle>
+<circle cx="180" cy="180" r="70" fill="none" stroke="#22d3ee" stroke-opacity=".15" stroke-width="10"></circle>
+<path d="M180 180 L67 270" stroke="#22d3ee" stroke-width="1.5" stroke-opacity=".7"></path>
+<circle cx="67" cy="270" r="7" fill="#22d3ee"></circle>
+<circle cx="67" cy="270" r="13" fill="none" stroke="#22d3ee" stroke-opacity=".4"></circle>
+<circle cx="292" cy="120" r="4" fill="#0e7490"></circle>
+<circle cx="250" cy="300" r="4" fill="#0e7490"></circle>
+<circle cx="110" cy="70" r="4" fill="#0e7490"></circle>
+<circle cx="300" cy="200" r="4" fill="#0e7490"></circle>
+<text x="180" y="170" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" fill="#5b6b73" letter-spacing="1.5">SUN</text>
+<text x="180" y="195" text-anchor="middle" font-family="Space Grotesk, sans-serif" font-size="26" font-weight="600" fill="#1f2a30">20 Jul</text>
+<text x="180" y="215" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12" fill="#0e7490" letter-spacing="1.5">1969</text>
+</svg>
+<div style="width: 100%; display: flex; flex-direction: column; gap: 10px">
+<div class="mono" style="font-size: 11px; color: #5b6b73">On this day · across the family</div>
+<div style="display: flex; gap: 12px; align-items: center; padding: 12px 14px; border-radius: 10px; background: #e6f6f9; border: 1px solid #a5dbe6">
+<span style="width: 34px; height: 34px; border-radius: 50%; background: #0e7490; color: #fff; display: grid; place-items: center; font-size: 13px; font-weight: 600">GP</span>
+<div style="display: flex; flex-direction: column; gap: 2px; min-width: 0"><span style="font-weight: 600; font-size: 14px">Grandpa · voice memory</span><span style="font-size: 12px; color: #3d4b52">Recorded 3 Mar 2026 · about this day</span></div>
+</div>
+<div style="display: flex; gap: 12px; align-items: center; padding: 12px 14px; border-radius: 10px; background: #fff; border: 1px solid #cfe2e7">
+<span style="width: 34px; height: 34px; border-radius: 50%; background: #e0f4f8; color: #0e7490; display: grid; place-items: center; font-size: 13px; font-weight: 600">GM</span>
+<div style="display: flex; flex-direction: column; gap: 2px; min-width: 0"><span style="font-weight: 600; font-size: 14px">Grandma · letter, transcribed</span><span style="font-size: 12px; color: #3d4b52">Written 21 Jul 1969 · same event</span></div>
+</div>
+<div style="display: flex; gap: 12px; align-items: center; padding: 12px 14px; border-radius: 10px; border: 1px dashed #cfe2e7">
+<span style="width: 34px; height: 34px; border-radius: 50%; border: 1px dashed #9fb3bb; color: #5b6b73; display: grid; place-items: center; font-size: 13px">+</span>
+<div style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 14px; color: #3d4b52">Add a memory of this day</span><span style="font-size: 12px; color: #5b6b73">Anyone in the family can</span></div>
+</div>
+</div>
+</section>
+
+<section class="glass" aria-label="Entry" style="flex: 999 1 560px; min-width: 0; padding: 26px; display: flex; flex-direction: column; gap: 22px">
+<div style="display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px 20px; align-items: flex-start">
+<div style="display: flex; flex-direction: column; gap: 6px">
+<span class="mono" style="font-size: 11px; color: #0e7490">Shared event · 2 accounts</span>
+<h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 34px; font-weight: 500; letter-spacing: -.02em; line-height: 1.15">The night of the landing</h1>
+<span style="font-size: 14px; color: #3d4b52">Grandpa · recorded 3 Mar 2026 · about Sunday 20 July 1969</span>
+</div>
+<span class="mono" style="font-size: 11px; padding: 7px 10px; border-radius: 6px; border: 1px solid #a5dbe6; color: #0e7490; background: #f0fafc">Family · visible</span>
+</div>
+
+<div style="display: flex; align-items: center; gap: 16px; padding: 14px 16px; border-radius: 12px; background: #f6fbfc; border: 1px solid #d8ecf0">
+<button type="button" aria-label="Pause" style="width: 46px; height: 46px; flex: none; border-radius: 50%; border: none; background: #0e7490; display: grid; place-items: center; box-shadow: 0 0 0 6px rgba(34,211,238,.18)"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="2" width="3.5" height="12" rx="1" fill="#fff"></rect><rect x="9.5" y="2" width="3.5" height="12" rx="1" fill="#fff"></rect></svg></button>
+<div style="flex: 1; min-width: 0; display: flex; align-items: center; gap: 2px; height: 40px; overflow: hidden">
+<template id="bars-slot"></template>
+</div>
+<span class="mono" style="font-size: 12px; color: #3d4b52; flex: none">0:21 / 0:38</span>
+</div>
+
+<p style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 24px; line-height: 1.6; font-weight: 400">
+<template id="words-slot"></template>
+</p>
+
+<div style="border-top: 1px solid #d8ecf0; padding-top: 20px; display: flex; flex-direction: column; gap: 14px">
+<div style="display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; align-items: baseline">
+<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 20px; font-weight: 500">The world that day</h2>
+<span class="mono" style="font-size: 11px; color: #5b6b73">Daily cache · 20 Jul 1969 UTC</span>
+</div>
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px">
+<article style="padding: 14px 16px; border-radius: 10px; background: #fff; border: 1px solid #cfe2e7; display: flex; flex-direction: column; gap: 8px">
+<span class="mono" style="font-size: 10px; color: #0e7490">Space · 20:17 UTC</span>
+<span style="font-size: 15px; font-weight: 600; line-height: 1.35">Apollo 11's lunar module Eagle lands in the Sea of Tranquility</span>
+<span style="font-size: 12px; color: #5b6b73">Wikipedia Current Events · pinned by Grandpa</span>
+</article>
+<article style="padding: 14px 16px; border-radius: 10px; background: #fff; border: 1px solid #cfe2e7; display: flex; flex-direction: column; gap: 8px">
+<span class="mono" style="font-size: 10px; color: #0e7490">Space · that evening, US time</span>
+<span style="font-size: 15px; font-weight: 600; line-height: 1.35">Armstrong and Aldrin walk on the Moon, broadcast live on TV</span>
+<span style="font-size: 12px; color: #5b6b73">Wikipedia Current Events</span>
+</article>
+<article style="padding: 14px 16px; border-radius: 10px; background: #fff; border: 1px solid #cfe2e7; display: flex; flex-direction: column; gap: 8px">
+<span class="mono" style="font-size: 10px; color: #0e7490">Weather · [Hometown]</span>
+<span style="font-size: 15px; font-weight: 600; line-height: 1.35">[High / low · conditions]</span>
+<span style="font-size: 12px; color: #5b6b73">Open-Meteo historical archive</span>
+</article>
+<article style="padding: 14px 16px; border-radius: 10px; background: #fff; border: 1px solid #cfe2e7; display: flex; flex-direction: column; gap: 8px">
+<span class="mono" style="font-size: 10px; color: #0e7490">Music · No. 1 that week</span>
+<span style="font-size: 15px; font-weight: 600; line-height: 1.35">“In the Year 2525,” Zager and Evans</span>
+<span style="font-size: 12px; color: #5b6b73">Wikipedia number-one singles list</span>
+</article>
+</div>
+</div>
+</section>
+</div>
+
+<footer class="mono" style="display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font-size: 10px; color: #5b6b73">
+<span>Entry hash anchored to bitcoin · OpenTimestamps · 3 Mar 2026</span>
+<span>Self-hosted archive · exports to plain files</span>
+</footer>
+</div>
+</div>
+
+<script>
+(function () {
+  var accent = '#22d3ee';
+  function fill(slotId, items, make) {
+    var slot = document.getElementById(slotId);
+    var frag = document.createDocumentFragment();
+    items.forEach(function (it) { frag.appendChild(make(it)); });
+    slot.replaceWith(frag);
+  }
+  // The wall: 1969, one tile per day (1 Jan 1969 was a Wednesday, so 3 empty lead cells).
+  var start = Date.UTC(1969, 0, 1), lead = 3, sel = 200, tiles = [];
+  for (var i = 0; i < 371; i++) {
+    var d = i - lead;
+    if (d < 0 || d > 364) { tiles.push({ label: '', style: 'width:12px;height:12px' }); continue; }
+    var label = new Date(start + d * 86400000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+    var v = Math.abs((Math.sin(d * 12.9898) * 43758.5453) % 1);
+    var a = v > 0.82 ? 0.9 : v > 0.62 ? 0.55 : v > 0.4 ? 0.25 : 0;
+    if (d === sel) {
+      tiles.push({ label: label + ' · 2 entries', style: 'width:12px;height:12px;border-radius:2px;background:#0e7490;box-shadow:0 0 0 2px #fff,0 0 0 4px ' + accent + ',0 0 14px ' + accent });
+      continue;
+    }
+    tiles.push({ label: label, style: 'width:12px;height:12px;border-radius:2px;background:' + (a === 0 ? '#e3eaec' : accent) + ';opacity:' + (a === 0 ? 1 : a) + (a > 0.8 ? ';box-shadow:0 0 6px ' + accent : '') });
+  }
+  fill('tiles-slot', tiles, function (t) { var el = document.createElement('div'); el.title = t.label; el.style.cssText = t.style; return el; });
+
+  // Waveform: 64 bars, first 35 played.
+  var bars = [];
+  for (var j = 0; j < 64; j++) {
+    var h = 8 + Math.round(Math.abs(Math.sin(j * 0.7) * Math.cos(j * 0.23)) * 28);
+    bars.push('flex:1;min-width:2px;border-radius:2px;height:' + h + 'px;background:' + (j < 35 ? '#0e7490' : '#c3d3d8') + (j === 34 ? ';box-shadow:0 0 8px ' + accent : ''));
+  }
+  fill('bars-slot', bars, function (s) { var el = document.createElement('span'); el.style.cssText = s; return el; });
+
+  // Transcript, highlighted up to the word being spoken.
+  var text = "Ours had gone fuzzy, so we crowded around the neighbors' set. When Armstrong came down that ladder your grandmother grabbed my arm, and nobody in that room said a word for a long time.";
+  var cur = 14;
+  var k = 0;
+  fill('words-slot', text.split(' '), function (w) {
+    var el = document.createElement('span');
+    el.textContent = w + ' ';
+    el.style.cssText = k < cur ? 'color:#1f2a30' : k === cur ? 'color:#0b4f60;background:#cff4fb;border-radius:6px;padding:0 4px;box-shadow:0 0 0 1px ' + accent + ',0 0 16px rgba(34,211,238,.45)' : 'color:#6b7c85';
+    k++;
+    return el;
+  });
+})();
+</script>
+
+</body>
+</html>

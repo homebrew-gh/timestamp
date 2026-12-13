@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TimeStamp · Heirloom Family Journal</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&amp;display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/heirloom.css" />
+  <script src="js/data.js" defer></script>
+  <script src="js/heirloom.js" defer></script>
+</head>
+<body>
+  <header class="hj-header">
+    <div class="hj-header-inner">
+      <div class="hj-brand">
+        <svg class="hj-book-icon" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+          <path d="M4 6.5C4 5.67 4.67 5 5.5 5H12c1.1 0 2 .9 2 2v15c0-.8-.7-1.4-1.5-1.4H5.5C4.67 20.6 4 19.93 4 19.1V6.5Z" fill="none" stroke="currentColor" stroke-width="1.6" />
+          <path d="M24 6.5C24 5.67 23.33 5 22.5 5H16c-1.1 0-2 .9-2 2v15c0-.8.7-1.4 1.5-1.4h7c.83 0 1.5-.67 1.5-1.5V6.5Z" fill="none" stroke="currentColor" stroke-width="1.6" />
+        </svg>
+        <div>
+          <div class="hj-brand-title">TimeStamp</div>
+          <div class="hj-brand-sub">Family Journal · 1969–2026</div>
+        </div>
+      </div>
+
+      <div class="hj-search-wrap">
+        <svg class="hj-search-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.8" fill="none" stroke="currentColor" stroke-width="1.5" />
+          <line x1="10.6" y1="10.6" x2="14" y2="14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+        </svg>
+        <input id="hj-search" type="search" placeholder="Search memories, people, places, or years..." autocomplete="off" />
+        <button type="button" id="hj-search-clear" class="hj-search-clear" aria-label="Clear search" hidden>✕</button>
+      </div>
+
+      <div class="hj-header-actions">
+        <div class="hj-scope-group" id="hj-view-group" role="group" aria-label="Reading mode">
+          <button type="button" class="hj-scope-btn is-active" data-view="book">Book</button>
+          <button type="button" class="hj-scope-btn" data-view="scroll">Scroll</button>
+        </div>
+        <div class="hj-scope-group" id="hj-scope-group" role="group" aria-label="Timeline visibility scope">
+          <button type="button" class="hj-scope-btn is-active" data-scope="family">Family Timeline</button>
+          <button type="button" class="hj-scope-btn" data-scope="all">All &amp; Private</button>
+        </div>
+        <button type="button" id="hj-add-btn" class="hj-primary-btn">+ Add Memory</button>
+        <a href="index.html" class="hj-switch-link" title="Switch to the 3D Recordist Chamber view">Recordist 3D ↗</a>
+      </div>
+    </div>
+  </header>
+
+  <!-- Interactive 3D Hardcover Memory Book Mode -->
+  <section id="hj-book-workspace" class="hj-book-workspace" aria-label="Family Memory Book">
+    <div class="hj-book-filterbar">
+      <div id="hj-book-people" class="hj-pill-row" role="group" aria-label="Filter book by person"></div>
+      <div class="hj-pill-row">
+        <div id="hj-book-types" class="hj-pill-row" role="group" aria-label="Filter book by memory type"></div>
+        <button type="button" id="hj-book-sound" class="hj-bar-chip" title="Toggle soft analog audio foley">Sound: Off</button>
+      </div>
+    </div>
+
+    <div id="hj-book-stage" class="hj-book-stage">
+      <div class="hj-book-cover">
+        <div class="hj-ribbon" id="hj-ribbon" aria-hidden="true">
+          <span id="hj-ribbon-year">1969</span>
+        </div>
+        <div class="hj-edge-left" aria-hidden="true"></div>
+        <div class="hj-edge-right" aria-hidden="true"></div>
+        <div id="hj-book-tabs" class="hj-book-tabs" aria-label="Jump to year chapter"></div>
+
+        <div id="hj-spread" class="hj-spread">
+          <article id="hj-page-left" class="hj-page hj-page-left"></article>
+          <article id="hj-page-right" class="hj-page hj-page-right"></article>
+          <div class="hj-spine-gutter" aria-hidden="true"></div>
+
+          <button type="button" id="hj-corner-prev" class="hj-page-corner hj-corner-prev" title="Previous page [←]" aria-label="Turn to previous page"></button>
+          <button type="button" id="hj-corner-next" class="hj-page-corner hj-corner-next" title="Next page [→]" aria-label="Turn to next page"></button>
+
+          <div id="hj-flip-layer" class="hj-flip-layer" aria-hidden="true"></div>
+        </div>
+      </div>
+
+      <div class="hj-book-controls">
+        <button type="button" id="hj-book-prev" class="hj-ghost-btn">← Previous Page</button>
+        <span id="hj-book-counter" class="hj-book-counter">Page 1 of 15 · 1969</span>
+        <div class="hj-book-tools">
+          <button type="button" id="hj-book-random" class="hj-ghost-btn" title="Flip to a random memory">✦ Surprise Me</button>
+        </div>
+        <button type="button" id="hj-book-next" class="hj-primary-btn">Next Page →</button>
+      </div>
+    </div>
+
+    <!-- Tactile Stage: Mid-Century CRT Television (Videos) -->
+    <div id="hj-tv-stage" class="hj-analog-stage" hidden></div>
+
+    <!-- Tactile Stage: Kodak Slide Carousel & Projection Screen (Photos) -->
+    <div id="hj-carousel-stage" class="hj-analog-stage" hidden></div>
+
+    <!-- Tactile Stage: 1950s Walnut Tabletop Tube Radio (Voice Stories) -->
+    <div id="hj-radio-stage" class="hj-analog-stage" hidden></div>
+  </section>
+
+  <div id="hj-scroll-workspace" class="hj-layout" hidden>
+    <aside class="hj-sidebar" aria-label="Journal chapters and filters">
+      <div class="hj-side-block">
+        <div class="hj-side-head">
+          <span class="hj-side-label">Timeline</span>
+          <button type="button" id="hj-sort-btn" class="hj-sort-btn">Oldest first ↕</button>
+        </div>
+        <nav id="hj-year-list" class="hj-filter-list" aria-label="Chapters by year"></nav>
+      </div>
+
+      <div class="hj-side-block">
+        <span class="hj-side-label">People</span>
+        <div id="hj-person-list" class="hj-filter-list" role="group" aria-label="Filter by family member"></div>
+      </div>
+
+      <div class="hj-side-block">
+        <span class="hj-side-label">Memory Types</span>
+        <div id="hj-type-list" class="hj-filter-list" role="group" aria-label="Filter by memory type"></div>
+      </div>
+
+      <p class="hj-provenance-note">
+        Saved locally in plain files · Timestamps verified with OpenTimestamps.
+      </p>
+    </aside>
+
+    <main class="hj-main">
+      <div class="hj-feed-summary" id="hj-feed-summary"></div>
+      <div id="hj-feed" class="hj-feed"></div>
+    </main>
+  </div>
+
+  <!-- Plain-English Add Memory Modal -->
+  <div id="hj-modal" class="hj-modal-backdrop" aria-hidden="true" role="dialog" aria-modal="true" aria-label="Add a Memory">
+    <div class="hj-modal-card">
+      <div class="hj-modal-head">
+        <div>
+          <h2 class="hj-modal-title">Save a Memory</h2>
+          <p class="hj-modal-sub">Add a story, photograph, or letter to the family book.</p>
+        </div>
+        <button type="button" id="hj-modal-close" class="hj-ghost-btn">Close</button>
+      </div>
+
+      <form id="hj-form" class="hj-form">
+        <div class="hj-form-row-2">
+          <label class="hj-field">
+            <span>What kind of memory?</span>
+            <select name="type" id="hj-form-type">
+              <option value="voice">Voice Story</option>
+              <option value="photo">Photograph</option>
+              <option value="video">Home Video</option>
+              <option value="letter">Written Diary / Letter</option>
+            </select>
+          </label>
+          <label class="hj-field">
+            <span>Who is sharing this?</span>
+            <select name="personId">
+              <option value="sam">Sam</option>
+              <option value="elena">Mom Elena</option>
+              <option value="arthur">Grandpa Arthur</option>
+              <option value="clara">Grandma Clara</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="hj-field">
+          <span>Title</span>
+          <input type="text" name="title" required placeholder="e.g., Sunday pancakes after the first snow" />
+        </label>
+
+        <div class="hj-form-row-3">
+          <label class="hj-field">
+            <span>When did this happen?</span>
+            <input type="date" name="dateAbout" value="2026-12-13" required />
+          </label>
+          <label class="hj-field">
+            <span>Approximate date (optional)</span>
+            <input type="text" name="fuzzyLabel" placeholder="e.g., Summer 1987" />
+          </label>
+          <label class="hj-field">
+            <span>Who can see this?</span>
+            <select name="visibility">
+              <option value="Family">Family Timeline</option>
+              <option value="Private">Only Me (Private)</option>
+              <option value="After Death">Open After Passing</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="hj-field">
+          <span>Part of a shared family moment? (optional)</span>
+          <select name="sharedEventId">
+            <option value="">Standalone Memory</option>
+            <option value="evt-apollo11">Apollo 11 Moon Landing (Jul 1969)</option>
+            <option value="evt-coast84">Maine Coast Road Trip (Jul 1984)</option>
+            <option value="evt-berlin89">Fall of the Berlin Wall (Nov 1989)</option>
+            <option value="evt-y2k">Millennium Rollover (Dec 1999)</option>
+            <option value="evt-archive26">TimeStamp Archive Launch (Dec 2026)</option>
+          </select>
+        </label>
+
+        <div id="hj-photo-upload-row" class="hj-upload-box" hidden>
+          <label class="hj-field">
+            <span>Choose a photo from this device</span>
+            <input type="file" id="hj-photo-file" accept="image/*" />
+          </label>
+          <div id="hj-photo-preview" class="hj-photo-preview"></div>
+        </div>
+
+        <label class="hj-field">
+          <span>Your story or transcript</span>
+          <textarea name="transcript" rows="4" required placeholder="Write what you remember so future generations can read or listen along..."></textarea>
+        </label>
+
+        <div class="hj-modal-footer">
+          <button type="button" id="hj-reset-demo" class="hj-reset-btn" hidden>Restore demo entries</button>
+          <div class="hj-modal-submit-group">
+            <button type="button" id="hj-modal-cancel" class="hj-ghost-btn">Cancel</button>
+            <button type="submit" class="hj-primary-btn">Save to Journal</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="hj-toast" class="hj-toast" role="status" aria-live="polite"></div>
+</body>
+</html>
