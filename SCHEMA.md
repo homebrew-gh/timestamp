@@ -2,6 +2,8 @@
 
 Target stack: **Go** single binary + **SQLite (`WAL` + `FTS5`, via pure-Go `modernc.org/sqlite`)** + **self-describing plain files on disk** + **`/api/v1/...`** + **MCP (`stdio` / scoped HTTP)**.
 
+See [`BRIEF.md`](BRIEF.md) for project scope, [`PLANNING.md`](PLANNING.md) for product rationale, and [`ROADMAP.md`](ROADMAP.md) for build phases.
+
 Design rule: **Zero UI or presentation state lives in canonical archival files or core SQLite tables.** Any frontend (Recordist 3D, Heirloom Book, mobile PWA, desktop Wails app, Apple TV, Roku, or AI agents) consumes pure archival primitives and stores theme and display settings separately in `user_preferences` / `archive_preferences`.
 
 ---
@@ -11,11 +13,15 @@ Design rule: **Zero UI or presentation state lives in canonical archival files o
 These rules settle what is true when two copies disagree. Everything below follows from them.
 
 1. **Disk is canonical for content; SQLite is an index.** Entries, media, entities, links, shared events, world snapshots, archive membership and legacy settings all live in plain files. SQLite can rebuild every content table from disk (`timestamp reindex`).
-2. **Some state lives only in SQLite, and the database is backed up.** Accounts, password hashes, sessions, tokens, device pairings, jobs and display preferences are not written to the archive folders. The server writes a nightly `VACUUM INTO` copy to `/data/backups/`, and that folder is part of every backup. After a total database loss, accounts are recreated and reattached to archives by username from `archive.json`.
-3. **A stamped file is never rewritten.** `entry.json` holds only what the author wrote plus hashes of original media. Anything that changes later (transcripts, proxies, thumbnails, proof status) lives in `entry.state.json` and SQLite, never in the stamped file.
+2. **Some state lives only in SQLite, and the database is backed up.** Accounts, password hashes, sessions, tokens, device pairings, notification channels, stored credentials, jobs and display preferences are not written to the archive folders. The server writes a nightly `VACUUM INTO` copy to `/data/backups/`, and that folder is part of every backup. After a total database loss, accounts are recreated and reattached to archives by username from `archive.json`. Secrets in the database are encrypted with the server key in `/data/secrets/` (see §6, Backups and recovery).
+3. **A stamped file is never rewritten.** `entry.json` holds only what the author wrote plus hashes of original media. Anything that changes later (transcripts, proxies, thumbnails, proof status, pins) lives in `entry.state.json` and SQLite, never in the stamped file.
 4. **The manifest wins over the folder path.** An entry's `visibility` in `entry.json` is authoritative; its folder (`family/`, `private/`, `legacy/`) is placement derived from it. On startup the server reconciles any mismatch by moving the folder to match the manifest and logging it.
 5. **Folder names are hints, not data.** Nothing parses meaning out of a folder name; every fact is inside the files.
 6. **Deleting has two levels.** A normal delete sets `deleted_utc` and keeps the files (recoverable by an admin). A hard delete, which only the entry's owner can request, removes the entry folder and its media for good. Its proof files go with it; a proof without its file proves nothing, so nothing leaks.
+7. **Widening visibility makes a copy; narrowing moves.** Sharing a `private` entry with the family (or a legacy release) never moves the private folder or its history. It creates a new entry in the wider folder that records where it came from (§2, Sharing). Narrowing (`family` → `private`) is an ordinary revision plus a folder move, because nothing in the history becomes more visible.
+8. **Writes are crash-safe.** Every file is written to a temporary name in the same folder, flushed to disk (`fsync`), then renamed into place. Folder moves are single renames. `/data` must therefore be **one filesystem**; the server refuses to start if `archives/`, `staging/` and `backups/` are on different devices. `timestamp reindex` deletes leftover temporary files (`*.tmp-*`) and reports any entry folder without an `entry.json`.
+9. **Old formats are read forever.** A stamped `entry.json` keeps its `schema_version` for life. The server reads every version it has ever written and upgrades them in memory, never on disk. A new format version only adds optional fields or new files; it never changes what an existing field means.
+10. **Privacy covers metadata too.** Anything derived from a private entry (that a day has entries, counts on the wall, people it mentions, pins) is only visible to people who can see that entry.
 
 ---
 
@@ -36,8 +42,8 @@ These rules settle what is true when two copies disagree. Everything below follo
 └── archives/
     └── <archive-slug>/              # e.g., "family", "sam-research", "case-2026"
         ├── archive.json             # Archive metadata, kind, members (by username + role), adapter settings
-        ├── entities.json            # Entities, entity_links, same_as links, shared_events
-        ├── legacy.json              # Per-person legacy settings + stewards (see §6)
+        ├── entities.json            # Archive-wide entities, entity_links, same_as links, shared_events
+        ├── legacy.json              # Per-person legacy settings + stewards for this archive (see §6)
         ├── README.md                # Self-describing layout guide for 50-year recovery
         ├── family/                  # Visibility: family | public (safe to export/sync together)
         │   └── 1969/
@@ -57,6 +63,7 @@ These rules settle what is true when two copies disagree. Everything below follo
         │                   └── thumb_400.jpg      # Derived (video/photo only)
         ├── private/
         │   └── <username>/          # Strictly isolated; never included in family exports
+        │       ├── entities.json    # People/places this person has only mentioned privately
         │       └── 2012/
         │           └── 2012-08-17_0195a8c4-…/
         │               ├── entry.json             # Plaintext envelope; content may be in payload.json.age
@@ -71,6 +78,8 @@ These rules settle what is true when two copies disagree. Everything below follo
         └── exports/                 # Generated self-contained plain-folder & GEDCOM bundles
 ```
 
+`/data/secrets/` (not shown) holds `server.key`, which encrypts secrets stored in the database (§6, Backups and recovery). All of `/data` sits on one filesystem (rule 8).
+
 **Folder naming:** `<date_sort>_<full entry id>`. The full UUIDv7 is required: its first characters are a clock reading, so a shortened ID collides when many entries are created in the same minute (bulk imports of letters or old videos). The date prefix is only for humans browsing the folder; if an entry's date is later refined, the folder may be renamed or left as is, and nothing depends on it.
 
 **Media folders** are named by media ID, so an entry can hold several files (a video plus photo attachments) without name clashes. Each media file's transcript and captions sit with that file.
@@ -81,9 +90,29 @@ These rules settle what is true when two copies disagree. Everything below follo
 
 Every entry writes a canonical UTF-8 `entry.json`. It contains only authored content and the hashes of original media, so its OpenTimestamps proof stays valid forever.
 
-- **Edits** create a new revision: the old `entry.json` (and its `.ots`) moves to `revisions/`, a new `entry.json` is written with `revision.version + 1` and `prev_sha256` set to the old file's hash, and it is stamped again.
-- **Changing visibility** is an edit like any other (new revision, then the folder moves to match).
+- **Edits** create a new revision, in this order (rule 8):
+  1. Write the new manifest as `entry.json.tmp-<random>` and flush it.
+  2. Copy the current `entry.json` (and its `.ots`) into `revisions/v<N>_<timestamp>.json`, flush.
+  3. Rename the temporary file over `entry.json`.
+  4. Queue the stamp for the new version.
+
+  A crash at any step leaves either the old version or the new one in place, never neither. The new manifest has `revision.version + 1` and `prev_sha256` set to the old file's hash.
+- **Edit conflicts:** every edit names the version it was based on (`expected_revision`). If someone else saved in between, the edit is rejected (`409 Conflict`) and the client shows both versions; nothing is silently overwritten.
+- **Narrowing visibility** (`family` → `private`, `family` → `after_death`) is an edit like any other: new revision, then the folder moves.
 - **Correcting a transcript** makes the corrected text authored content: the correction is saved as a new revision with the transcript text included in `entry.json`.
+
+**Sharing (widening visibility)**
+
+Sharing a private entry with the family, or a legacy release, creates a **new entry** in the wider folder instead of moving the original:
+
+- The new entry's `entry.json` is a copy of the current version's content with a new `id`, `revision.version = 1`, the wider `visibility`, and `shared_from: { "entry_id", "sha256" }` pointing at the exact private version it came from. The hash identifies that version; the revision number is left out because it would tell the family how many drafts there were (rule 10).
+- Media files are hard-linked (same filesystem, rule 8), falling back to copying if the filesystem does not support hard links (e.g., exFAT), so sharing a large video normally costs no extra space.
+- Private entities (`private/<username>/entities.json`) referenced by the entry are stripped from the shared copy by default unless the owner explicitly promotes them (`make-archive-wide`) first, preventing dangling entity IDs or accidental metadata leaks in `family/` exports.
+- The original stays in `private/<username>/` (or `legacy/<username>/`) with its full history. Drafts and earlier versions are never exposed.
+- Both are sealed. The `shared_from.sha256` proves the shared entry is exactly what the private one said at that moment.
+- Later edits to the private original don't change the shared copy; the owner can re-share, which revises the shared copy (with a new `shared_from`).
+- "Unsharing" is a hard delete or a narrowing of the shared copy; the private original is unaffected.
+- An encrypted private entry can only be shared by its owner's client, which decrypts it and uploads the shared copy; the server never decrypts.
 
 ```json
 {
@@ -101,9 +130,9 @@ Every entry writes a canonical UTF-8 `entry.json`. It contains only authored con
   "owner_username": "sam",
   "author_entity_id": "0195a8a1-0000-7000-8000-000000000010",
   "visibility": "family",
+  "shared_from": null,
   "unlock": {
-    "at_utc": null,
-    "btc_height": null
+    "at_utc": null
   },
   "encryption": null,
   "times": {
@@ -156,7 +185,9 @@ Every entry writes a canonical UTF-8 `entry.json`. It contains only authored con
       "capture_note": "Desktop condenser mic · 48kHz"
     }
   ],
-  "transcript_corrections": null
+  "transcript_corrections": null,
+  "external_id": null,
+  "extensions": {}
 }
 ```
 
@@ -166,6 +197,8 @@ Every entry writes a canonical UTF-8 `entry.json`. It contains only authored con
 - `date_about.timezone` is the time zone of the event the entry is about. It defaults to the writer's, and differs when someone recording in New York describes an event elsewhere.
 - `transcript_corrections`: `null` until someone corrects the machine transcript; then `{ "<media id>": "<corrected full text>" }`, and that text becomes the authoritative transcript.
 - `origin` other than `local` (Immich, NAS, Google Drive) means the original isn't in the archive folder yet: `original_relpath` is `null`, `external_ref` points to it, and `sha256` is the hash of the file as it was when attached. Exports copy the file in, and the hash proves it is the same file.
+- `external_id` and `extensions`: optional importer deduplication ID and opaque namespaced metadata object (e.g. `extensions["org.tailwatcher.trip"]`) so bolt-on apps can store extra structured fields without altering core schema. `external_id` is always `"<system>:<id>"` (e.g. `"immich:7f3a…"`, `"org.tailwatcher:trip-412"`), so two connected apps can never collide; it is unique per archive among non-deleted entries. Sending the same `external_id` again updates nothing and returns the existing entry, so imports can safely retry. Entities carry the same two fields (§4).
+- `shared_from`: `null`, or `{ "entry_id", "sha256" }` when this entry is a shared copy of a narrower one (see Sharing). The original may later be hard-deleted; the shared copy stays valid and simply points at nothing.
 - Proxies, thumbnails, word timings and captions are **not** listed here; they are derived and can be regenerated. They live in `entry.state.json`.
 
 **Fuzzy date rules (`date_about`)**
@@ -212,11 +245,21 @@ Everything that background jobs produce or update after the entry is written. It
     "proof_relpath": "entry.json.ots",
     "btc_block": 938412,
     "verified_utc": "2026-03-04T01:12:00Z"
-  }
+  },
+  "world_pins": [
+    {
+      "world_item_id": "0195a8c0-2222-7000-8000-000000000042",
+      "utc_date": "1969-07-20",
+      "pinned_by_username": "sam",
+      "pinned_utc": "2026-03-03T19:45:00Z"
+    }
+  ]
 }
 ```
 
 `ots.stamped_sha256` is the SHA-256 of the current `entry.json`; it lives here, not in `entry.json`, because a file cannot contain its own hash.
+
+`world_pins` live here, inside the entry's own folder, so pinning a headline needs no new revision and a pin on a private entry never appears in a shared file (rule 10).
 
 ---
 
@@ -230,13 +273,26 @@ PRAGMA foreign_keys = ON;
 PRAGMA synchronous = NORMAL;
 
 -- [db] Accounts. Reattached to archives by username after a rebuild.
+-- Reindex creates locked 'unclaimed' placeholders for usernames found on disk so FKs resolve cleanly.
+-- An unclaimed account has no password until an admin reclaims it, so nobody can sign in as it.
 CREATE TABLE users (
   id TEXT PRIMARY KEY,
   username TEXT NOT NULL UNIQUE,
   display_name TEXT NOT NULL,
-  password_hash TEXT NOT NULL,
+  password_hash TEXT,
+  -- Optional Nostr public key, always stored as 64 lowercase hex characters. The API accepts
+  -- npub… or hex and converts, so the same key can't be registered twice in two spellings.
+  -- The server never stores a user's nsec.
+  nostr_pubkey TEXT UNIQUE CHECK (nostr_pubkey IS NULL OR (length(nostr_pubkey) = 64 AND nostr_pubkey NOT GLOB '*[^0-9a-f]*')),
+  -- Offline backups (§6): the person's own age public key (age1…). Scheduled backups are
+  -- encrypted to it; the matching secret key exists only on their printed Recovery Kit.
+  backup_age_recipient TEXT CHECK (backup_age_recipient IS NULL OR backup_age_recipient GLOB 'age1*'),
+  backup_key_confirmed_utc TEXT,                 -- set when the person proves they saved the secret key
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'unclaimed', 'disabled')),
   role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
-  created_utc TEXT NOT NULL
+  created_utc TEXT NOT NULL,
+  CHECK (status = 'unclaimed' OR password_hash IS NOT NULL),
+  CHECK (backup_age_recipient IS NULL OR backup_key_confirmed_utc IS NOT NULL)
 );
 
 -- [db] Only token hashes are stored, never tokens.
@@ -254,17 +310,18 @@ CREATE TABLE auth_tokens (
   created_utc TEXT NOT NULL
 );
 
--- [db] TV/device pairing. The TV gets a secret at pair/start that only it knows; poll requires it.
--- The issued token is returned exactly once on the first successful poll and is never stored.
+-- [db] TV/device pairing via OAuth 2.0 Device Authorization Grant (RFC 8628).
+-- The device polls with its device_code (only the hash is stored); the issued token is returned once on claim.
 CREATE TABLE device_pairings (
-  code TEXT PRIMARY KEY,                         -- shown on screen, e.g. ABCD-1234
-  device_secret_hash TEXT NOT NULL,              -- hash of the secret returned only to the device
+  user_code TEXT PRIMARY KEY,                    -- shown on screen, e.g. ABCD-1234
+  device_code_hash TEXT NOT NULL UNIQUE,         -- hash of the RFC 8628 device_code held by the device
+  interval_sec INTEGER NOT NULL DEFAULT 5,
   device_name TEXT NOT NULL,
   client_kind TEXT NOT NULL CHECK (client_kind IN ('appletv', 'roku', 'mobile', 'desktop')),
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'claimed', 'expired')),
   approved_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
   issued_token_id TEXT REFERENCES auth_tokens(id) ON DELETE SET NULL,
-  failed_polls INTEGER NOT NULL DEFAULT 0,       -- lock the code after too many bad secrets
+  failed_polls INTEGER NOT NULL DEFAULT 0,       -- rate-limit / lock after repeated invalid polls
   expires_utc TEXT NOT NULL,                     -- short, e.g. 10 minutes
   created_utc TEXT NOT NULL
 );
@@ -288,21 +345,32 @@ CREATE TABLE archive_members (
   PRIMARY KEY (archive_id, user_id)
 );
 
--- [disk: entities.json]
+-- [disk: entities.json for 'archive' visibility; private/<username>/entities.json for 'private']
+-- An entity first created while writing a private entry starts private, visible only to its owner.
+-- Making it archive-wide is an explicit step. On disk, linked_user_id is stored as linked_username.
 CREATE TABLE entities (
   id TEXT PRIMARY KEY,
   archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
   kind TEXT NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'organization', 'place', 'project')),
+  visibility TEXT NOT NULL DEFAULT 'archive' CHECK (visibility IN ('archive', 'private')),
+  owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   name TEXT NOT NULL,
   short_name TEXT,
   birth_date TEXT,
   death_date TEXT,
   linked_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  nostr_pubkey TEXT CHECK (nostr_pubkey IS NULL OR (length(nostr_pubkey) = 64 AND nostr_pubkey NOT GLOB '*[^0-9a-f]*')),  -- hex only (see users); helps match people across server merges
   notes TEXT,
-  created_utc TEXT NOT NULL
+  external_id TEXT,                              -- '<system>:<id>', e.g. 'immich:person-88'
+  extensions_json TEXT NOT NULL DEFAULT '{}',
+  created_utc TEXT NOT NULL,
+  CHECK (visibility = 'archive' OR owner_user_id IS NOT NULL)
 );
 
--- [disk: entities.json]
+CREATE UNIQUE INDEX idx_entities_external_id ON entities (archive_id, external_id) WHERE external_id IS NOT NULL;
+
+-- [disk: same file as the more private of its two entities]
+-- A link touching a private entity is itself private to that entity's owner.
 CREATE TABLE entity_links (
   id TEXT PRIMARY KEY,
   archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
@@ -344,9 +412,14 @@ CREATE TABLE entries (
   shared_event_id TEXT REFERENCES shared_events(id) ON DELETE SET NULL,
   entry_type TEXT NOT NULL CHECK (entry_type IN ('text', 'audio', 'video', 'photo')),
   provenance TEXT NOT NULL DEFAULT 'typed' CHECK (provenance IN ('typed', 'dictated', 'recorded', 'transcribed_letter', 'imported')),
+  -- 'public' is reserved: v0.1 has no public endpoint, so public entries behave exactly like 'family'
+  -- until a read-only share feature exists (ROADMAP, Later).
   visibility TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private', 'family', 'after_death', 'public')),
+  -- Set on a shared copy (§2, Sharing). NULL in the index if the original was hard-deleted;
+  -- the stamped entry.json still names it.
+  shared_from_entry_id TEXT REFERENCES entries(id) ON DELETE SET NULL,
+  shared_from_sha256 TEXT,
   unlock_at_utc TEXT,
-  unlock_btc_height INTEGER,
   encryption_mode TEXT NOT NULL DEFAULT 'none' CHECK (encryption_mode IN ('none', 'age-scrypt-v1')),
   encrypted_payload_relpath TEXT,
   recorded_utc TEXT NOT NULL,
@@ -369,6 +442,8 @@ CREATE TABLE entries (
   ots_status TEXT NOT NULL DEFAULT 'none' CHECK (ots_status IN ('none', 'pending', 'verified', 'failed')),
   ots_btc_block INTEGER,
   ots_verified_utc TEXT,
+  external_id TEXT,
+  extensions_json TEXT NOT NULL DEFAULT '{}',
   manifest_relpath TEXT NOT NULL,
   manifest_sha256 TEXT NOT NULL,                 -- hash of the current entry.json (kept here and in entry.state.json)
   current_revision INTEGER NOT NULL DEFAULT 1,
@@ -379,6 +454,8 @@ CREATE TABLE entries (
 CREATE INDEX idx_entries_archive_timeline ON entries (archive_id, date_sort, id) WHERE deleted_utc IS NULL;
 CREATE INDEX idx_entries_visibility ON entries (archive_id, visibility, owner_user_id) WHERE deleted_utc IS NULL;
 CREATE INDEX idx_entries_shared_event ON entries (shared_event_id) WHERE shared_event_id IS NOT NULL;
+CREATE INDEX idx_entries_shared_from ON entries (shared_from_entry_id) WHERE shared_from_entry_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_entries_external_id ON entries (archive_id, external_id) WHERE external_id IS NOT NULL AND deleted_utc IS NULL;
 
 -- [disk: revisions/]
 CREATE TABLE entry_revisions (
@@ -431,6 +508,8 @@ CREATE TABLE media_assets (
 CREATE INDEX idx_media_entry ON media_assets (entry_id);
 
 -- [disk: archives/<slug>/world/]
+-- A world day is served to a caller only if that caller can see at least one entry on that date (rule 10).
+-- Exports include only the world days referenced by the entries being exported.
 CREATE TABLE world_days (
   archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
   utc_date TEXT NOT NULL,
@@ -444,7 +523,7 @@ CREATE TABLE world_adapters (
   archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
   adapter TEXT NOT NULL,            -- e.g. 'citadelwire', 'openmeteo', 'fred', 'chroniclingamerica', 'thesportsdb', 'rss', 'gdelt', 'wikipedia'
   enabled INTEGER NOT NULL DEFAULT 1,
-  config_json TEXT NOT NULL DEFAULT '{}',   -- feed URL, location, topics, API key reference (never the key itself)
+  config_json TEXT NOT NULL DEFAULT '{}',   -- feed URL, location, topics; never secrets or [db] credential IDs
   PRIMARY KEY (archive_id, adapter)
 );
 
@@ -467,7 +546,7 @@ CREATE TABLE world_items (
   FOREIGN KEY (archive_id, utc_date) REFERENCES world_days(archive_id, utc_date) ON DELETE CASCADE
 );
 
--- [disk: written into the day's world snapshot file, not entry.json, so pinning doesn't need a new revision]
+-- [disk: the entry's own entry.state.json (§3), so a pin on a private entry stays inside the private folder]
 -- Pins belong to an entry: "this headline mattered to this memory".
 CREATE TABLE entry_world_pins (
   entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
@@ -487,49 +566,62 @@ CREATE TABLE world_staging (
   PRIMARY KEY (utc_date, adapter)
 );
 
--- [disk: legacy.json] One settings row per person, so stewards can't disagree on the rules.
+-- [disk: archives/<slug>/legacy.json] One settings row per person per archive, so stewards can't
+-- disagree on the rules and each archive (family, personal…) can have its own stewards.
 CREATE TABLE legacy_config (
-  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   veto_window_days INTEGER NOT NULL DEFAULT 21 CHECK (veto_window_days BETWEEN 7 AND 90),
   required_approvals INTEGER NOT NULL DEFAULT 1 CHECK (required_approvals BETWEEN 1 AND 3),
   release_to_visibility TEXT NOT NULL DEFAULT 'family' CHECK (release_to_visibility IN ('family', 'public')),
-  updated_utc TEXT NOT NULL
+  updated_utc TEXT NOT NULL,
+  PRIMARY KEY (archive_id, user_id)
 );
 
--- [disk: legacy.json]
+-- [disk: archives/<slug>/legacy.json]
 CREATE TABLE legacy_stewards (
-  user_id TEXT NOT NULL REFERENCES legacy_config(user_id) ON DELETE CASCADE,
+  archive_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
   steward_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  PRIMARY KEY (user_id, steward_user_id),
+  PRIMARY KEY (archive_id, user_id, steward_user_id),
+  FOREIGN KEY (archive_id, user_id) REFERENCES legacy_config(archive_id, user_id) ON DELETE CASCADE,
   CHECK (user_id <> steward_user_id)
 );
 
--- [disk: legacy.json]
+-- [disk: archives/<slug>/legacy.json]
 CREATE TABLE legacy_release_requests (
   id TEXT PRIMARY KEY,
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
   target_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   requested_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   status TEXT NOT NULL DEFAULT 'awaiting_approvals'
-    CHECK (status IN ('awaiting_approvals', 'pending_veto', 'vetoed', 'released', 'withdrawn')),
-  veto_window_ends_utc TEXT,                     -- set when the required approvals are reached
+    CHECK (status IN ('awaiting_approvals', 'pending_veto', 'paused', 'vetoed', 'released', 'withdrawn')),
+  -- Round 1 is the normal request. Round 2 exists only to get out of a long pause (§6): it needs
+  -- every steward to approve again and then runs a second full veto window.
+  round INTEGER NOT NULL DEFAULT 1 CHECK (round IN (1, 2)),
+  veto_window_ends_utc TEXT,                     -- set when the round's approvals are reached
+  paused_utc TEXT,                               -- set if all notification channels fail during pending_veto
+  pause_reason TEXT,
+  remaining_veto_sec INTEGER,                    -- frozen remaining window seconds when paused
   vetoed_utc TEXT,
   released_utc TEXT,
   created_utc TEXT NOT NULL
 );
 
--- [disk: legacy.json] One row per steward approval; the request reaches pending_veto
--- only when approvals >= legacy_config.required_approvals.
+-- [disk: legacy.json] One row per steward approval per round. Round 1 reaches pending_veto when
+-- approvals >= legacy_config.required_approvals; round 2 needs every steward.
 CREATE TABLE legacy_release_approvals (
   request_id TEXT NOT NULL REFERENCES legacy_release_requests(id) ON DELETE CASCADE,
+  round INTEGER NOT NULL DEFAULT 1 CHECK (round IN (1, 2)),
   steward_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   approved_utc TEXT NOT NULL,
-  PRIMARY KEY (request_id, steward_user_id)
+  PRIMARY KEY (request_id, round, steward_user_id)
 );
 
 -- [db] Background work. A worker leases a job; a crashed worker's lease expires and the job is retried.
 CREATE TABLE jobs (
   id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('ffmpeg_proxy', 'thumb', 'whisper', 'ots_stamp', 'ots_upgrade', 'media_sync', 'world_capture', 'world_promote', 'export_bundle', 'db_backup')),
+  kind TEXT NOT NULL CHECK (kind IN ('ffmpeg_proxy', 'thumb', 'whisper', 'ots_stamp', 'ots_upgrade', 'media_sync', 'world_capture', 'world_promote', 'export_bundle', 'db_backup', 'notify')),
   dedupe_key TEXT,                               -- e.g. 'whisper:<media id>' so the same work isn't queued twice
   payload_json TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'done', 'failed')),
@@ -544,6 +636,43 @@ CREATE TABLE jobs (
 
 CREATE INDEX idx_jobs_queue ON jobs (status, run_after_utc);
 CREATE UNIQUE INDEX idx_jobs_dedupe ON jobs (dedupe_key) WHERE dedupe_key IS NOT NULL AND status IN ('queued', 'running');
+
+-- [db] Secrets the server needs to talk to other systems: adapter API keys (FRED), a person's Immich
+-- key, the transcription API key, Google Drive tokens, SMTP password. Encrypted with /data/secrets/server.key.
+-- owner_user_id NULL = server-wide (set by an admin); otherwise only that person's actions use it.
+CREATE TABLE credentials (
+  id TEXT PRIMARY KEY,
+  owner_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  archive_id TEXT REFERENCES archives(id) ON DELETE CASCADE,
+  adapter TEXT,                                  -- optional link to an archive's world adapter (kept out of archive.json)
+  kind TEXT NOT NULL,                            -- 'fred', 'immich', 'transcription', 'gdrive', 'smtp', ...
+  label TEXT NOT NULL,
+  secret_encrypted BLOB NOT NULL,
+  created_utc TEXT NOT NULL,
+  last_used_utc TEXT,
+  CHECK (adapter IS NULL OR archive_id IS NOT NULL)
+);
+
+CREATE UNIQUE INDEX idx_credentials_adapter ON credentials (archive_id, adapter) WHERE adapter IS NOT NULL;
+
+-- [db] How the server reaches each person. Many channels per person; each one must pass a
+-- confirmed test before it counts as verified. Secrets in config_json (SMTP credentials,
+-- service URLs, webhook secrets) are encrypted with the server key, never stored plain.
+CREATE TABLE notification_channels (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('email', 'nostr_dm', 'shoutrrr', 'webhook')),
+  label TEXT NOT NULL,                           -- e.g. "Personal email", "Nostr alerts", "Telegram"
+  config_json TEXT NOT NULL,                     -- encrypted; address, npub + relays, shoutrrr URL, or webhook URL...
+  events_json TEXT NOT NULL DEFAULT '["legacy","backup_failure"]',  -- which events this channel receives
+  enabled INTEGER NOT NULL DEFAULT 1,
+  verified_utc TEXT,                             -- set (and refreshed) each time the person confirms a test notification
+  last_success_utc TEXT,
+  last_error TEXT,
+  created_utc TEXT NOT NULL
+);
+
+CREATE INDEX idx_notification_channels_user ON notification_channels (user_id) WHERE enabled = 1;
 
 -- [db] Per-user display settings (theme, colors, monograms, 3D view, topic filters).
 CREATE TABLE user_preferences (
@@ -590,30 +719,94 @@ Encryption is off by default (see PLANNING.md). When a person turns it on for an
 - **Transcription:** by default, encrypted entries are not transcribed on the server (`transcript_status = 'skipped_encrypted'`); the client can transcribe before encrypting. If a person chooses server-side transcription instead, the server sees the audio in plaintext while it processes it (in memory, never written to disk). That protects the stored files, not the moment of upload, so it is not privacy from the server admin.
 - **Search:** encrypted entries are never in `entries_fts`.
 
-**Unlock-on-date** (`unlock.at_utc`, `unlock.btc_height`) is access control in the app, not cryptography: whoever administers the server can read unencrypted files at any time. Checking the bitcoin block height stops a client from bypassing it by changing its clock, and needs a block-height source (the server's own bitcoin node, or a public API). A real time lock would need encryption with a time-release key and is out of scope.
+**Unlock-on-date** (`unlock.at_utc`) is access control in the app, not cryptography: whoever administers the server can read unencrypted files at any time. A real cryptographic time lock would require an external time-release network and is out of scope for 30–50 year reliability.
 
 ---
 
-## 6. Legacy Release
+## 6. Legacy Release, Backups & Recovery
 
-1. A person sets their rules once in `legacy_config`: veto window, how many stewards must approve, and what visibility released entries get.
-2. A steward requests release (`awaiting_approvals`). Each steward approval adds a row to `legacy_release_approvals`.
-3. When approvals reach `required_approvals`, the request moves to `pending_veto` and the owner is alerted on every channel the server has. `veto_window_ends_utc` is set.
-4. The owner can veto at any time before the window ends (`vetoed`). Any steward can withdraw (`withdrawn`).
-5. When the window ends with no veto, the request is `released`: each of the person's `after_death` entries gets a new revision with `visibility = release_to_visibility`, signed off as a system revision naming the release request, and its folder moves from `legacy/<username>/` to `family/`.
+Legacy settings are per person **per archive**: someone can have different stewards for the family archive and a personal one.
+
+1. A person sets their rules once in `legacy_config`: veto window, how many stewards must approve, and what visibility released entries get. **Legacy release can only be turned on once the person has at least one verified notification channel** (§7), because the veto window protects nothing if they never hear about a request. While legacy release is on, a channel only counts if it was confirmed in the last 12 months (§7, Staying reachable).
+2. A steward requests release (`awaiting_approvals`). The owner is notified immediately on every verified channel, even before approvals are complete. Each steward approval adds a row to `legacy_release_approvals`.
+3. When approvals reach `required_approvals`, the request moves to `pending_veto` and `veto_window_ends_utc` is set. The owner is notified on every verified channel, with reminders 7 days and 3 days before the window ends and on its last day. Each notification links straight to the veto screen.
+4. The owner can veto at any time before the window ends (`vetoed`). Any steward can withdraw (`withdrawn`). If the owner signs in to TimeStamp while a request is open (`awaiting_approvals`, `pending_veto` or `paused`), the app shows the request full-screen before anything else, with the veto button. Signing in alone never vetoes; the owner has to choose.
+5. When the window ends with no veto, the request is `released`: each of the person's `after_death` entries in that archive is **shared** (§2, Sharing) into `family/` with `visibility = release_to_visibility`. The shared copies name the release request in `extensions["timestamp.legacy_release"]`. The originals and their drafts stay in `legacy/<username>/`, so only the final version of each entry is released.
 
 All of this is mirrored to `legacy.json` so it survives a database loss.
 
+**If every channel fails:** if no notification reaches the owner during the veto window (every delivery errors), the request transitions to `status = 'paused'` (recording `paused_utc`, `remaining_veto_sec`, and `pause_reason`) and the stewards are told that the owner could not be reached. The window resumes when a delivery succeeds or a new verified channel is confirmed. The server keeps retrying every channel daily while paused.
+
+**Getting out of a long pause.** After someone dies, their email and chat accounts are often closed, so every delivery fails and the request would stay paused forever. After **90 days** paused, the stewards can start **round 2**:
+1. **Every** steward (not just `required_approvals`) approves again.
+2. A second full veto window (`veto_window_days`) starts, with the same notifications and reminders, still sent to every channel.
+3. If no veto arrives by its end, the request is `released`. Round 2 never pauses: it already exists because the owner can't be reached.
+
+So a release can't happen on one failed message, but a family isn't locked out of its own legacy because a dead person's inbox was shut down.
+
+**What "delivered" means.** A delivery counts as successful when the service accepts it (the mail server, relay, or chat service says OK). That doesn't prove the owner saw it. An inbox nobody reads, or a DM filed under "requests", still counts as delivered. The defenses against that are the yearly re-confirmation (§7), multiple channels, the full-screen notice at sign-in, and the length of the veto window itself.
+
+### Backups and recovery
+
+**What has to be backed up** (all under `/data`, one filesystem):
+1. `archives/`: the record itself. Everything content-related can be rebuilt from it.
+2. `backups/`: the nightly database copy (accounts, permissions, tokens, notification channels, credentials, preferences).
+3. `secrets/`: `server.key` decrypts the secrets in that database copy, and `nostr.key` is the server's own Nostr identity for `nostr_dm` notifications. Without them, stored API keys and channel settings must be re-entered and Nostr users must follow the server's new `npub` (§7), but no archive content is lost.
+
+**Restoring** onto a fresh machine: copy `/data` back, start the server. If only `archives/` survived: start fresh and run `timestamp reindex`. Because `users` is `[db]`-only, `reindex` first inserts locked `'unclaimed'` placeholder rows in `users` for every username found on disk (`archive.json`, `entry.json`, `private/<username>/`, `legacy.json`) so all foreign keys and constraints hold; an admin then sets passwords to reclaim those accounts. Entries can point at each other in any direction (a shared copy that was later made private points at a private original from inside `private/`), so no folder order works. Instead, `reindex` runs in one transaction with `PRAGMA defer_foreign_keys = ON`, which checks links only at commit. Before committing, it sets `shared_from_entry_id` to `NULL` for any shared copy whose original no longer exists (hard-deleted), and logs each one; the stamped `entry.json` keeps naming it.
+
+**Offline backups and `age` public-key encryption.** Besides the live server, each person can turn on offline backups, whether or not they use legacy release. It is **one setting per person**, not per archive, so there is one key to print however many archives they belong to.
+1. Their browser generates an `age` (`X25519`) keypair. Only the public key (`age1…`) is ever sent to the server, as `users.backup_age_recipient`.
+2. The browser shows the Paper Recovery Kit (below) for printing. Before the setting is saved, the person types back the last 6 characters of the secret key from the printed page; that sets `backup_key_confirmed_utc`. A key nobody saved is caught here, not after a death.
+3. Background `export_bundle` jobs encrypt everything that person may export (see "Who can export what") to that public key, for a drive in a safe or with a will. Scheduled backups never need or store any passphrase or secret in `jobs.payload_json`.
+
+Any optional one-off passphrase export must stream-encrypt directly in RAM on the HTTP response and never write the passphrase to `jobs`.
+- The **Paper Recovery Kit** is a printable page filled in by the browser with the `AGE-SECRET-KEY-1…` (text and QR code, optionally alongside a user's dedicated TimeStamp `nsec`) and plain-English steps to open the backup with `age -d -i key.txt` and read it with any text editor, browser, or media player. No TimeStamp software is needed. The secret key is shown only this once; losing the page means generating a new key (older backups stay readable only with the old page).
+- `backup_age_recipient` is separate from any passphrase used for opt-in entry encryption (§5), and the server never stores `AGE-SECRET-KEY-1…`.
+- Opt-in encrypted entries stay encrypted inside the backup; their own passphrases are needed for those.
+
+**Who can export what:**
+- An archive owner can export `family/` and `public` entries, plus `entities.json`, `legacy.json` settings, and the world days those entries reference.
+- Each person can export their own `private/` entries and private entities. Nobody, including the archive owner, can export someone else's private entries through the app.
+- `legacy/` entries are never exported before release, except by their own author. After release, their shared copies are ordinary `family/` entries.
+
 ---
 
-## 7. `/api/v1/...` HTTP & Streaming Contract
+## 7. Notifications
+
+People choose how the server reaches them across four durable channels, and can add as many channels as they like. No channel is required for everyday use; legacy release requires at least one verified channel. (`webpush` is omitted from v0.1 because browser subscriptions silently rot across phone upgrades while push endpoints still return HTTP 201, which would mask unreachable owners.)
+
+| Kind | What the person does | Notes |
+|---|---|---|
+| `email` | Enters an address | Durable baseline for non-technical family members via admin-configured SMTP |
+| `nostr_dm` | Pastes an existing `npub`, or uses the optional guided browser flow to generate a dedicated TimeStamp `npub` + QR import into Primal/Damus/Amethyst | Encrypted Nostr DM (NIP-17) sent from the server's own single key in `/data/secrets/` to the person's usual relays; the server never stores user `nsec`s |
+| `shoutrrr` | Pastes one service URL (e.g. `telegram://…`, `discord://…`, `pushover://…`, `matrix://…`, `ntfy://…`) | One setting covers dozens of chat and push services without separate integrations |
+| `webhook` | Enters a URL | For Apprise servers, custom bots, or agent routing |
+
+**Events** a channel can receive:
+- `legacy`: release requested, approvals reached, veto reminders, veto confirmed, released. Always on for every verified channel; it cannot be turned off.
+- `backup_failure`: the nightly database backup or a scheduled export failed. On by default.
+- Optional: `sealed`, `transcript_ready`, `adapter_failure`, `shared_with_me` (someone shared an entry with you).
+
+**Verifying a channel:** adding a channel sends a test message containing a short code or a confirm link. The channel counts as verified only after the person confirms it. A channel that fails repeatedly is flagged in the app and to the person's other channels.
+
+**Staying reachable.** While legacy release is on, the app asks the person once a year, when they sign in, to re-confirm each channel with a fresh test message (it takes a few seconds). A channel not confirmed in 12 months stops counting as verified. If none count, the person is warned in the app and on every channel, and new release requests can't start until one is re-confirmed. The prompt only appears while they are signing in and using the app, so it catches a channel that has quietly died while its owner is still around to fix it.
+
+**Nostr DMs and "requests".** Most Nostr apps put DMs from accounts you don't follow into a separate requests folder. During verification the app shows the server's own `npub` and asks the person to follow it, so legacy messages land in their main inbox. The server's Nostr key is in `/data/secrets/` and is backed up with it (§6); if it is ever lost, the server gets a new `npub` and everyone using `nostr_dm` must follow it again (the app asks at their next sign-in).
+
+**Content:** notifications say as little as possible ("A release of your legacy entries was requested. Open TimeStamp to review."), never entry text, because they pass through third-party services.
+
+---
+
+## 8. `/api/v1/...` HTTP & Streaming Contract
 
 ### Auth, Pairing & Scoped Tokens
 - `POST /api/v1/auth/login` — username/password → session cookie or Bearer token
-- `POST /api/v1/auth/pair/start` — device requests a pairing; returns the on-screen code (`ABCD-1234`) **and a device secret** that only the device keeps
-- `POST /api/v1/auth/pair/approve` — logged-in browser approves the code
-- `POST /api/v1/auth/pair/poll` — body `{ code, device_secret }`; returns the scoped token **once**, then the pairing is `claimed`. Rate-limited; the code locks after repeated bad secrets and expires in minutes
+- `POST /api/v1/auth/device/authorize` — RFC 8628 device authorization start; returns `user_code` (`ABCD-1234`), `device_code`, `interval`, and `expires_in`
+- `POST /api/v1/auth/device/approve` — logged-in browser approves the `user_code`
+- `POST /api/v1/auth/device/token` — device polls with `{ device_code }`; returns the scoped token **once** after approval, then the pairing is `claimed` (rate-limited, locks on abuse)
 - `GET/POST/DELETE /api/v1/auth/tokens` — create/revoke scoped API & MCP tokens (the token is shown once at creation)
+- `GET/PATCH /api/v1/me/profile` — update display name and optional `nostr_pubkey` (accepts `npub…` or hex, stored as hex; never `nsec`)
 
 ### Archives & Preferences
 - `GET/POST /api/v1/archives` — list accessible archives or create a new `family` / `personal` / `research` / `case` archive
@@ -624,12 +817,13 @@ All of this is mirrored to `legacy.json` so it survives a database loss.
 - `GET  /api/v1/archives/{slug}/entries?scope=family|mine|all&type=...&entity=...&from=...&to=...&q=...` — chronological timeline + FTS5 search (including transcripts)
 - `POST /api/v1/archives/{slug}/entries` — create entry (writes `entry.json` + `entry.state.json`, queues Whisper/ffmpeg/OTS/world-promotion jobs)
 - `GET  /api/v1/archives/{slug}/entries/{id}` — full entry, revisions, entities, media URLs, proof status, and "The World That Day"
-- `PATCH /api/v1/archives/{slug}/entries/{id}` — new revision (content, visibility or transcript correction); previous manifest moves to `revisions/`, fresh OTS stamp
-- `GET  /api/v1/archives/{slug}/timeline/wall?year=1969` — 365-day counts for Matrix Wall & Cube Strip
-- `GET  /api/v1/archives/{slug}/timeline/dial?year=1969|ALL` — lightweight coordinates per entity ring + shared events
+- `PATCH /api/v1/archives/{slug}/entries/{id}` — new revision (content, narrowing visibility, or transcript correction). Requires `expected_revision` (or an `If-Match` header with the current manifest hash); returns `409 Conflict` if someone saved in between. Previous manifest is kept in `revisions/`, fresh seal
+- `POST /api/v1/archives/{slug}/entries/{id}/share` — widen visibility by creating a shared copy (§2, Sharing); body `{ visibility, expected_revision }`
+- `GET  /api/v1/archives/{slug}/timeline/wall?year=1969` — 365-day counts for Matrix Wall & Cube Strip, counting only entries the caller can see
+- `GET  /api/v1/archives/{slug}/timeline/dial?year=1969|ALL` — lightweight coordinates per entity ring + shared events, from entries the caller can see
 
 ### Media Upload & Multi-Client Streaming
-- `POST /api/v1/archives/{slug}/media/upload` — multipart or chunked resumable upload (`Upload-Offset` / `Content-Range`)
+- `POST/PATCH/HEAD /api/v1/archives/{slug}/uploads` — `tus` resumable upload endpoint (`tus/tusd`) for mobile and large video files
 - `GET  /api/v1/media/{mediaId}/original` — exact master recording (with `Accept-Ranges: bytes`)
 - `GET  /api/v1/media/{mediaId}/proxy` — transcoded H.264/AAC MP4 or Opus audio with **HTTP Range (`206 Partial Content`)** for web, Apple TV, and Roku
 - `GET  /api/v1/media/{mediaId}/thumb?w=400|1080` — server-resized JPEG/WebP thumbnail
@@ -637,31 +831,42 @@ All of this is mirrored to `legacy.json` so it survives a database loss.
 - `GET  /api/v1/media/{mediaId}/captions.vtt` — standard WebVTT captions for Apple TV / Roku / `<track>`
 
 ### Entities, Shared Events, World Context & Exports
-- `GET/POST /api/v1/archives/{slug}/entities` & `/entity-links` & `/entity-same-as` & `/shared-events`
-- `GET  /api/v1/archives/{slug}/world/{date}` — returns attached world snapshot (or `[]` if no entries exist on that date)
+- `GET/POST /api/v1/archives/{slug}/entities` & `/entity-links` & `/entity-same-as` & `/shared-events` — archive-wide entities plus the caller's own private ones; `POST .../entities/{id}/make-archive-wide` turns a private entity into a shared one
+- `GET  /api/v1/archives/{slug}/world/{date}` — returns the world snapshot only if the caller can see at least one entry on that date; otherwise `[]`, exactly as if no snapshot existed
 - `POST /api/v1/archives/{slug}/entries/{id}/pins` & `DELETE .../pins/{worldItemId}` — pin/unpin a headline to an entry
 - `GET/PUT /api/v1/archives/{slug}/world/adapters` — list, enable/disable and configure source adapters
 - `GET  /api/v1/archives/{slug}/export/gedcom` — standard GEDCOM 5.5.1/7.0 family tree export
-- `POST /api/v1/archives/{slug}/export/folder` — builds self-contained plain-folder archive (copying in Immich/NAS/Drive originals and checking their hashes, excluding `private/` unless explicitly requested by owner)
+- `POST /api/v1/archives/{slug}/export/folder` — builds a self-contained plain-folder archive of what the caller may export (§6, Who can export what), copying in Immich/NAS/Drive originals and checking their hashes. Optional `{ "encrypt_for_offline_backup": true }` encrypts to the caller's `users.backup_age_recipient` (`age1…` public key; never accepts or queues passphrases in `jobs`)
+
+### Notifications
+- `GET  /api/v1/me/notifications/channels` — list the caller's channels and their status
+- `POST /api/v1/me/notifications/channels` — add a channel (`email | nostr_dm | shoutrrr | webhook`); sends a test message
+- `POST /api/v1/me/notifications/channels/{id}/verify` — confirm the test code (also used for the yearly re-confirmation; refreshes `verified_utc`)
+- `GET  /api/v1/notifications/nostr-sender` — the server's `npub`, for the person to follow during `nostr_dm` setup
+- `POST /api/v1/me/notifications/channels/{id}/test` — send another test
+- `PATCH/DELETE /api/v1/me/notifications/channels/{id}` — change events, disable or remove
 
 ### Legacy & Recovery
-- `GET/PUT  /api/v1/legacy/config` — configure veto window, required approvals, release visibility and stewards
-- `POST     /api/v1/legacy/requests` — a steward requests release
-- `POST     /api/v1/legacy/requests/{id}/approve` — a steward approves
-- `POST     /api/v1/legacy/requests/{id}/veto` — the owner vetoes
-- `POST     /api/v1/legacy/requests/{id}/withdraw` — a steward withdraws
-- `GET      /api/v1/legacy/recovery-kit` — printable Paper Recovery Kit HTML/PDF template (Passphrase QR + offline instructions; passphrase never stored server-side)
+- `GET/PUT  /api/v1/archives/{slug}/legacy/config` — the caller's veto window, required approvals, release visibility and stewards for this archive (refused without a verified notification channel)
+- `GET      /api/v1/archives/{slug}/legacy/requests/open` — any open request against the caller, shown full-screen at sign-in
+- `POST     /api/v1/archives/{slug}/legacy/requests` — a steward requests release
+- `POST     /api/v1/archives/{slug}/legacy/requests/{id}/approve` — a steward approves the current round
+- `POST     /api/v1/archives/{slug}/legacy/requests/{id}/start-round-2` — a steward starts round 2 after 90 days paused (§6)
+- `POST     /api/v1/archives/{slug}/legacy/requests/{id}/veto` — the owner vetoes
+- `POST     /api/v1/archives/{slug}/legacy/requests/{id}/withdraw` — a steward withdraws
+- `GET/PUT  /api/v1/me/offline-backup` — the caller's offline backup setting (`age1…` public key, schedule); the browser sends the PUT only after the person has typed back the last 6 characters of the secret key from the printed kit (the server can't check this itself, since it never sees the secret)
+- `GET      /api/v1/me/recovery-kit` — printable Paper Recovery Kit HTML/PDF template, filled in by the browser with the browser-generated `AGE-SECRET-KEY-1…` (and optional dedicated TimeStamp `nsec`); private keys are never stored server-side
 
 ---
 
-## 8. MCP (Model Context Protocol) Surface & Security
+## 9. MCP (Model Context Protocol) Surface & Security
 
 - **Transports:**
   - `timestamp mcp` (`stdio`) for local desktop AI assistants.
   - Optional `/mcp` Streamable HTTP endpoint authenticated via scoped Bearer token (`kind = 'mcp'`).
 - **Core Tools:**
   - `list_archives` — list archives permitted by the token
-  - `search_entries` — FTS5 + date/entity/type search (never exposes `private` or `after_death` entries unless explicitly permitted by token)
+  - `search_entries` — FTS5 + date/entity/type search (never exposes `private` or `after_death` entries unless explicitly permitted by token; even then, only the token owner's own)
   - `get_entry` — fetch entry metadata, transcript, citations, and world context
   - `create_entry` / `update_entry_revision` — ingest notes/transcripts/citations via append-only revisions
   - `list_entities` / `link_entities` / `link_shared_event` — organize people, organizations, relationships, and shared moments

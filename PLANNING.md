@@ -2,7 +2,7 @@
 
 A self-hosted diary that also records what was happening in the world, built so that family members' diaries can be merged into one timeline for future generations.
 
-Status (13 Dec 2026): interactive local 3D Chamber UI prototype in root `index.html` (original static mockup in [`Mockup/`](Mockup/)). Backend architecture being finalized.
+Status (13 Dec 2026): interactive local 3D Chamber UI prototype in root `index.html` (original static mockup in [`Mockup/`](Mockup/)). Scope anchor in [`BRIEF.md`](BRIEF.md), schema in [`SCHEMA.md`](SCHEMA.md), and build phases in [`ROADMAP.md`](ROADMAP.md).
 
 ## The idea
 
@@ -17,22 +17,30 @@ Nothing I know of does all of this together. Day One and Journey add weather and
 
 ### Hosting, privacy, and legacy
 
-- **Self-hosted family server with personal-first timelines.** Not for social publishing. Each family member has their own individual timeline (defaulting to `Private`) and selectively shares entries onto the merged **Family Timeline**. Visibility is per entry with unlimited entries per day, and `family/` vs. `private/<person>/` stay strictly separated on disk and in exports.
+- **Self-hosted family server with personal-first timelines.** Not for social publishing. Each family member has their own individual timeline (defaulting to `Private`) and selectively shares entries onto the merged **Family Timeline**. Visibility is per entry with unlimited entries per day, and `family/` vs. `private/<person>/` stay strictly separated on disk and in exports. Sharing makes a sealed copy in `family/` and leaves the private original (and its drafts) where it is, so earlier versions are never exposed. Anything derived from a private entry (that a day has entries, wall counts, people mentioned, pinned headlines) stays private too.
 - **No default encryption (opt-in symmetric encryption).** By default, entries are stored as plain files + SQLite protected by server disk encryption, encrypted backups, and user permissions—because over decades, a lost key is a bigger risk to the archive than a breach. Family members who want privacy even from the server admin can opt into **256-bit symmetric passphrase encryption** (`age` passphrase mode / ChaCha20-Poly1305, which is simple and quantum-resistant). The entry's date, type and owner stay readable so it can still be placed on the timeline; everything else, media included, is encrypted. Encrypted entries are transcribed on the client before encrypting, or not at all. Server-side transcription (in RAM, never written to disk) is an opt-in that protects the stored files but means the server sees the audio while processing it. Details in SCHEMA.md §5.
-- **Visibility levels:** `Private (Never Release)`, `Family`, `After Death (Legacy)`, optional `Unlock on Date` (app-level, optionally checked against Bitcoin block height so changing local system time can't bypass it), and `Public`.
+- **Visibility levels:** `Private (Never Release)`, `Family`, `After Death (Legacy)`, optional `Unlock on Date` (app-level access control, not cryptographic time-locking), and `Public` (reserved: behaves like `Family` until a read-only share feature exists).
 - **Legacy & Recovery (`After Death`):**
-  - **Live server:** **Steward Request + Veto Window** — designate 1–3 family stewards (with optional 2-of-3 approval) and a 14–30 day alert/veto window so the author can cancel a premature request, avoiding fragile dead-man's-switch timers.
-  - **Offline / dead-server backup:** Dedicated **Legacy & Recovery** settings with a separate Legacy Passphrase (never mixed with `Private (Never Release)`) and a one-click printable **Paper Recovery Kit** (passphrase, QR code, and plain-English instructions for opening the backup drive without TimeStamp) to store in a safe or will.
-- **Nostr is optional**, not the foundation. A plain API on the self-hosted server handles syncing.
+  - **Live server:** **Steward Request + Veto Window** — designate 1–3 family stewards (with optional 2-of-3 approval) and an alert/veto window (default 21 days, adjustable from 7 to 90) so the author can cancel a premature request, avoiding fragile dead-man's-switch timers.
+  - **The owner must hear about a request:** legacy release can only be turned on after at least one notification channel has delivered a test the owner confirmed. Requests, approvals and veto-window reminders go to every verified channel, and the owner sees any open request full-screen the next time they sign in. While legacy is on, the app asks once a year at sign-in to re-confirm each channel, because an inbox nobody reads still "accepts" mail. If no message gets through at all, the window pauses instead of releasing. Since a dead person's accounts often get closed, a pause can't last forever: after 90 days, every steward can approve again to start a second full veto window.
+  - **Offline / dead-server backup:** A per-person setting, separate from legacy release (anyone can use it, and there is one key per person however many archives they're in). It uses `age` **public-key (`age1…`)** encryption: the browser generates a keypair client-side, the server stores only the public `age1…` recipient key (enabling background/scheduled encrypted offline backups without the server ever holding or queuing a secret), and the matching `AGE-SECRET-KEY-1…` is printed **only** on a one-click **Paper Recovery Kit** (text, QR code, and plain-English `age -d` instructions, optionally alongside a user's dedicated TimeStamp `nsec`) to store in a safe or will. The person types back the end of the printed key before the setting saves, so an unsaved key is caught on day one. Separate from any `Private (Never Release)` entry encryption.
+- **Notifications: four durable channels, the person picks.** Each person adds as many channels as they want:
+  - **Email (SMTP)** — durable multi-decade baseline for non-technical family members, configured once by the admin.
+  - **Nostr DM (`nostr_dm`, NIP-17)** — sovereign, device-portable channel; users either paste an existing `npub` or use an optional guided client-side flow to generate a dedicated TimeStamp `npub` (with a QR code to import into Primal, Damus, or Amethyst; the server never holds user `nsec`s). Setup asks them to follow the server's own `npub` so alerts don't get filed under DM "requests".
+  - **Shoutrrr** — one service URL covering Telegram, Discord, Matrix, Pushover, `ntfy`, and dozens more.
+  - **Webhook** — for Apprise servers or custom routing.
+
+  Every channel is verified with a test message before it counts (`webpush` is omitted from v0.1 because browser subscriptions silently rot across phone upgrades while push endpoints still return HTTP 201). Legacy alerts always go to every verified channel; backup failures are on by default; everything else (sealed, transcript ready, shared with me) is opt-in. Messages never contain entry text. Details in SCHEMA.md §7.
+- **Nostr is optional**, not the foundation. Normal signup stays username + password, and a plain API on the self-hosted server handles syncing. Users who want sovereign alerts, cross-server identity for future archive merges, or future optional signing can optionally attach an existing `npub` or generate a dedicated TimeStamp `npub` client-side (only the public `npub` is stored on the server).
 
 ### Backend stack, storage, and multi-client API
 
 - **Go (Golang) single binary.** Chosen for decades-long backwards compatibility, low memory footprint (~25 MB idle), native goroutine background workers (`ffmpeg` proxy encoding, WhisperX HTTP calls, OpenTimestamps `stamp`/`upgrade`, Citadel Wire staging buffer, Immich/NAS sync) without external queue brokers, and embedded web UI (`embed.FS`).
 - **SQLite (`WAL` mode + `FTS5`) via pure-Go `modernc.org/sqlite` + plain files on disk.** Zero-CGO cross-compilation for Linux, macOS, Windows, and ARM; 50-year archival longevity, trivial backups (`VACUUM INTO`), and built-in full-text search. Keep `timestamp.db` on local disk/SSD (never SMB/NFS).
 - **Media stays on disk, not in DB blobs.** Original audio, video, photos, canonical `entry.json` manifests, and `.ots` proofs live in a clean folder tree; SQLite indexes them.
-- **Multi-client `/api/v1/...` API (Web, Desktop, Mobile, Apple TV, Roku).** Clean JSON API + HTTP Range streaming (`H.264/AAC` MP4), standard `.vtt` captions alongside word-level karaoke JSON, server-resized image thumbnails (`/media/{id}/thumb?w=...`), chunked resumable mobile uploads, and TV device-pairing codes (`ABCD-1234`). Native desktop apps can wrap the Go server via **Wails**; opaque `user_preferences` JSON keeps UI/theme state 100% separate from canonical records.
+- **Multi-client `/api/v1/...` API (Web, Desktop, Mobile, Apple TV, Roku).** Clean JSON API + HTTP Range streaming (`H.264/AAC` MP4), standard `.vtt` captions alongside word-level karaoke JSON, server-resized image thumbnails (`/media/{id}/thumb?w=...`), resumable uploads (`tus` protocol), and standard OAuth 2.0 device sign-in (RFC 8628) for TVs. Native desktop apps can wrap the Go server via **Wails**; opaque `user_preferences` JSON keeps UI/theme state 100% separate from canonical records.
 - **Built-in MCP (Model Context Protocol) server.** Exposed via `stdio` (local desktop) and opt-in Streamable HTTP with **scoped per-archive, per-visibility Bearer tokens** so AI agents can search, transcribe, organize, cross-link, and verify archives on a user's behalf without bypassing privacy boundaries or accessing encrypted private vaults.
-- **The format outlives the software.** Because no single app is guaranteed to stay in use for 30–50 years, the self-describing plain-folder archive (UUIDv7/ULID IDs, `entry.json`, standard media formats, `.ots` proofs, GEDCOM, and `README.md`) is the true long-term artifact so any future viewer can read or merge it.
+- **The format outlives the software.** Because no single app is guaranteed to stay in use for 30–50 years, the self-describing plain-folder archive (UUIDv7 IDs, `entry.json`, standard media formats, `.ots` proofs, GEDCOM, and `README.md`) is the true long-term artifact so any future viewer can read or merge it.
 
 ### Entries
 
@@ -70,7 +78,7 @@ Nothing I know of does all of this together. Day One and Journey add weather and
 ### Multi-archive support and family timelines (designed in from the start)
 
 - **Multiple isolated `archives` on one server.** Supports `personal`, `family`, `research`, and `case` archives in separate top-level disk folders (`/data/archives/<slug>/`) with independent permissions, default themes, and world-news settings—so a work investigation or research timeline never mixes with a personal or family diary.
-- **Single shared family instance first, portable exports always.** The primary personal setup is one shared family server with family-tree navigation and selective personal-to-family sharing, while UUIDv7/ULID identifiers and self-describing exports allow separate archives to be merged later without locking into TimeStamp.
+- **Single shared family instance first, portable exports always.** The primary personal setup is one shared family server with family-tree navigation and selective personal-to-family sharing, while UUIDv7 identifiers and self-describing exports allow separate archives to be merged later without locking into TimeStamp.
 - **Generic `entities` + `entity_links` + optional `sources[]`.** Entities (`person | organization | place | project`) and typed links (`parent_of`, `spouse_of`, `worked_at`, `witness_to`, `cited_in`) plus optional `sources[]` citations power both **People & Family Trees** (with GEDCOM export) and **investigative / research timelines** from the exact same tables.
 - **Tagging** the entities mentioned in an entry links entries across timelines.
 - **Shared events:** an optional event ID links several people's accounts of the same thing (a wedding, the moon landing), shown side by side.
@@ -84,6 +92,7 @@ Nothing I know of does all of this together. Day One and Journey add weather and
 
   This export is the real long-term archive.
 - **OpenTimestamps (no hardware/device signing keys):** Stamp a canonical `entry.json` manifest (covering text, metadata, and SHA-256 hashes of all original attachments) against the Bitcoin blockchain so anyone can prove decades later when an entry existed and that it hasn't changed—without keys to lose or fees to pay. Edits stay append-only so originals remain verifiable; background `ots stamp` + `ots upgrade` finalizes `.ots` proofs once mined into a block, and `.ots` files ship beside entries in exports. The stamped `entry.json` is never rewritten: everything that changes later (transcripts, proxies, proof status) lives in a separate `entry.state.json`.
+- **Bitcoin stays under the hood.** The UI never says Bitcoin, blockchain, OpenTimestamps or block numbers. People see plain-language status: *Sealing…* (right after saving), then *Sealed: this entry existed by 4 March 2026 and hasn't changed since*. The details live only in technical places: a "How sealing works" page, the export README (so anyone can check the `.ots` proofs with standard OpenTimestamps tools, no TimeStamp needed), and the API/MCP `verify_ots` output. No wallet, coins or fees are ever involved.
 
 ### "The world that day": the news cache
 
@@ -163,10 +172,7 @@ Live canvas: https://claude.ai/artifact/7L3dy7EJNK41GoZnL6htXW
 
 ## Open questions and next steps
 
-- **Review [`SCHEMA.md`](SCHEMA.md):** verify the plain-folder layout, `entry.json` spec (including fuzzy dates), SQLite DDL (`WAL` + `FTS5`), `/api/v1/...` endpoints, and MCP tool surface before writing Go code.
-- **Scaffold the Go server + SQLite migrations:** wire `modernc.org/sqlite`, background workers (`ffmpeg`, WhisperX HTTP, OpenTimestamps, Citadel Wire staging), and `embed.FS`.
-- **Connect live prototypes to `/api/v1`:** swap `localStorage` demo persistence in `index.html` and `heirloom.html` for the live Go API.
-- **Build the Family Tree / Entity Graph view & mobile capture PWA:** plus per-entry location capture for local weather.
+The phases, exit checks, open-source reuse map and remaining decisions are in [ROADMAP.md](ROADMAP.md).
 
 ## Shelved for later
 

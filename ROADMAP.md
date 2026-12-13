@@ -1,0 +1,178 @@
+# TimeStamp: roadmap
+
+How we get from planning documents to a lean, durable, open-source self-hosted archive that real families use and agents/frontends can bolt onto. See [BRIEF.md](BRIEF.md) for what TimeStamp is and isn't, [PLANNING.md](PLANNING.md) for product rationale, and [SCHEMA.md](SCHEMA.md) for the data model.
+
+Revised 13 Dec 2026.
+
+## What we are building
+
+A **self-hosted personal and family timeline application**—a small, stable Go backend and self-describing plain-folder archive that composes existing open-source tools around our own storytelling, world-context, legacy, and hyper-themeable presentation layer. Frontends and connectors are meant to be personalized and replaceable; the plain-folder archive and core server are what last.
+
+It is not a commercial SaaS, not a passive digital-exhaust hoarder, and not project-management software.
+
+The deliverables, in order of priority:
+
+1. **The working core server & plain-folder archive:** a small Go binary + SQLite index + self-describing disk folders that rebuild cleanly from disk.
+2. **The daily-use app & themes:** the Recordist 3D Chamber and Heirloom Journal frontends (plus a plain accessible fallback reader) tested through real family use.
+3. **Agent & connector interop:** scoped MCP tools and clean API hooks (`external_id`, `extensions`) for Immich, NAS archives, and bolt-on apps.
+4. **The published specification & conformance suite:** formal JSON Schemas, OpenAPI 3.1, a sample archive, and validation tests *extracted from the battle-tested v0.1 implementation*.
+
+## Principles
+
+These settle arguments before they start.
+
+1. **Borrow before building.** Use a standard, library, or existing tool wherever one fits; build only the flavor that is uniquely ours (see "Reuse map" below).
+2. **The core stays small enough for one person to understand.** Every feature must justify the code it adds to the core. Keep optional bolt-ons in `extensions` or external connectors.
+3. **Working software first; formal spec extracted from it.** [`SCHEMA.md`](SCHEMA.md) guides v0.1, and real daily dogfooding resolves rough edges before we freeze formal JSON Schemas, OpenAPI specs, and conformance suites.
+4. **Files outlive software.** The plain-folder archive is the record; SQLite and everything derived can be rebuilt from disk.
+5. **Append-only.** People, connectors, and agents add and revise; nothing silently rewrites stamped history.
+6. **Keep built-in adapters simple and in-process; external plug-ins are optional.** Built-in world adapters implement a small Go interface with timeouts and panic isolation inside the single binary—no subprocess IPC supervisor required in v0.1. External CLI/webhook/MCP adapters can bolt on cleanly later.
+7. **Bitcoin stays under the hood.** Users see *Sealing…* and *Sealed*.
+
+## Reuse map: where other open-source projects fit
+
+How to read the "How" column:
+- **Library:** linked into the Go server.
+- **Sidecar:** a separate program the server calls over HTTP or CLI.
+- **Pattern:** an idea we copy, no code shared.
+- **Interop:** something TimeStamp imports from, exports to, or bolts onto.
+
+| Area | Project | How | Notes |
+|---|---|---|---|
+| Database | SQLite via `modernc.org/sqlite` | Library | Pure Go, zero CGO. `WAL` mode + `FTS5` for full-text search |
+| Database migrations | `pressly/goose` | Library | Versioned schema changes, embedded in the binary |
+| HTTP server | Go standard library `net/http` | Library | Go 1.22+ routing; no heavy web framework |
+| API definition | Code-first OpenAPI 3.1 (`huma` or struct export) | Library / tool | Keep OpenAPI generated from real Go handlers rather than fighting YAML-first codegen churn during v0.1 |
+| IDs | UUIDv7 via `google/uuid` | Library | Time-ordered IDs, already in the schema |
+| Resumable uploads | tus protocol + `tus/tusd` | Library | Standard resumable uploads for phones and large videos |
+| Media processing | FFmpeg / ffprobe | Sidecar | Playback proxies, audio extraction, thumbnails, durations, container metadata |
+| Photo metadata | Pure-Go EXIF (`evanoberholster/imagemeta`) + `ffprobe` | Library / sidecar | Keeps Perl/ExifTool out of core runtime requirements; ExifTool stays optional |
+| Transcription | WhisperX, Speaches, whisper.cpp server | Sidecar | Any OpenAI-compatible transcription endpoint; WhisperX gives word timings |
+| Sealing | OpenTimestamps public calendar HTTP API (pure Go) | Library / pattern | Stamps and upgrades `.ots` proofs without bundling Python; proofs verify independently with the reference `ots` CLI |
+| Opt-in encryption | `age` (`filippo.io/age`) | Library | 256-bit passphrase mode (`scrypt`) |
+| Passwords | `golang.org/x/crypto` (argon2id) | Library | Password and token hashing |
+| TV / device sign-in | OAuth 2.0 Device Authorization Grant (RFC 8628) | Pattern | Standard "enter this code on your phone" flow |
+| AI-agent tools | MCP official Go SDK (`modelcontextprotocol/go-sdk`) | Library | `stdio` first, scoped Streamable HTTP later |
+| Notification router | Shoutrrr (`containrrr/shoutrrr` or a maintained fork) | Library | One URL setting reaches Telegram, Discord, Matrix, Pushover, ntfy and more. Confirm which fork is maintained in Phase 0 |
+| Nostr DMs & identity | `go-nostr` (NIP-17 / NIP-44) | Library | Encrypted DM to a user's `npub` (first-class channel in Phase 5, plus optional guided client-side dedicated `npub` onboarding; server holds only its own sender key) |
+| Email | `wneessen/go-mail` | Library | SMTP sending, configured once by the admin (durable baseline for legacy alerts) |
+| News feeds | `mmcdole/gofeed` | Library | Reads RSS, Atom, and JSON Feed (Citadel Wire, user feeds) |
+| Nostr provenance | Plain metadata fields (`nostr_event_id`, `pubkey`, `sig`) | Pattern | Stored as provenance JSON on Citadel Wire snapshots; optional signature verification can reuse `go-nostr` once added in Phase 5 |
+| Weather | Open-Meteo API | Interop | Live and historical weather |
+| Prices | FRED API (St. Louis Fed) | Interop | Historical prices and rates |
+| Old newspapers | Chronicling America (Library of Congress) API | Interop | Front pages 1756–1963 |
+| Web capture | SingleFile CLI, ArchiveBox | Sidecar / interop | Optional archival links or single-file web snapshots |
+| Photo library | Immich API | Interop | Curated attach/import without duplicating originals until export |
+| Existing digital history | Timelinize | Interop / pattern | Study its data model in Phase 0; likely stay independent and support import |
+| Genealogy | GEDCOM 5.5.1 / 7.0, Gramps | Interop | Export GEDCOM; verify imports using Gramps |
+| Revisions | Perkeep permanodes and claims | Pattern | Permanent anchor plus append-only revisions; matches `entry.json` + `revisions/` |
+| Playback in browser | Hyperaudio Lite, native `<video>` + WebVTT | Library (frontend) | Word-by-word karaoke highlighting |
+| UI prototypes & 3D themes | Zero-dependency CSS 3D + HTML5 Canvas (current); `three.js` (optional) | Frontend | Current prototypes (`index.html`, `heirloom.html`) have zero dependencies; WebGL/`three.js` remains optional for future themes |
+| Packaging | Docker, StartOS (`start-sdk`), Umbrel | Interop | Docker first; Start9 for home server; Umbrel later |
+
+What is genuinely ours to build: the plain-folder format and rules (`entry.json`, `entry.state.json`, fuzzy dates, disk visibility), `timestamp reindex`, append-only revisions + OTS sealing workflow, personal-to-family visibility and legacy release, curated world-context promotion, and expressive swappable UIs.
+
+## Phases
+
+Each phase ends with a check that must pass before moving on. No fixed dates: this moves at whatever pace life allows.
+
+### Phase 0: Quick study & v0.1 schema lock (1–2 days)
+
+- Read Timelinize's data model (decide: independent thin server with importer vs. building on top—lean independent unless Timelinize unexpectedly fits multi-user family visibility and append-only manifests).
+- Lock [`SCHEMA.md`](SCHEMA.md) as **v0.1**:
+  - Keep `entry.json` + `entry.state.json`, fuzzy dates, entities/links, shared events, world context, legacy tables, `tus` uploads, and RFC 8628 device auth.
+  - Keep `external_id` and `extensions: {}` on `entry.json` as the clean escape hatch for importers and bolt-ons.
+  - **Explicitly defer v0.2+ ideas** (revision cryptographic signatures, access audit logs, certainty levels, recording span annotations, normalized source tables, AT-Proto-style lexicon registry) until real daily usage demands them.
+
+**Done when:** Timelinize notes are recorded and [`SCHEMA.md`](SCHEMA.md) + [`BRIEF.md`](BRIEF.md) + [`ROADMAP.md`](ROADMAP.md) are clean and consistent.
+
+### Phase 1: Core server & basic multi-user
+
+- Go binary: config, `/data/secrets/server.key` initialization on first startup, SQLite (`WAL` + `FTS5`) with `goose` migrations, plain-folder layout, stdlib `net/http` handlers.
+- Basic multi-user accounts (including optional `nostr_pubkey`), archive membership, and strict `private` vs. `family` visibility enforcement on every read (included early so real family dogfooding works cleanly).
+- Create, read, and revise text entries; entities, entity links, and shared events; FTS5 search.
+- Crash-safe writes (temporary file, `fsync`, rename) and the one-filesystem startup check; edit conflicts rejected with `409` via `expected_revision`.
+- Sharing as a sealed copy (`shared_from`, stripping private entity IDs unless promoted first), private entities, and visibility filtering on everything derived from entries (wall counts, world days, pins, entity lists).
+- `timestamp reindex`: rebuild every `[disk]` table from archive folders (creating locked `'unclaimed'` placeholder accounts on fresh DB recovery, checking foreign keys at commit so entries can point at each other in any order, and tolerating `shared_from` links to hard-deleted originals).
+- Plain-folder export with the per-person export rules, and nightly `VACUUM INTO` database backup.
+
+**Done when:**
+1. Delete `timestamp.db`, run `timestamp reindex`, and every entry, entity, link, and visibility boundary comes back intact.
+2. Two family accounts keep `private` entries strictly isolated while selectively sharing entries onto the `family` timeline: after sharing an edited entry, the family can see only the shared version, never its drafts, and nothing about the other person's private days shows up in wall counts, world days, pins or entity lists.
+3. Plain-folder export produces valid self-describing manifests and Markdown/JSON files.
+4. **Restore drill:** copy the archive folders, the nightly backup and `secrets/` onto a fresh machine, start the server, and everything works, accounts included.
+5. **Crash drill:** kill the server mid-edit many times in a loop; every entry still has a readable `entry.json` afterwards.
+
+### Phase 2: Media, transcripts, sealing & core world context
+
+- Resumable uploads via `tus/tusd`; originals SHA-256 hashed on arrival.
+- `ffmpeg`/`ffprobe` playback proxies and thumbnails + pure-Go EXIF extraction.
+- Pluggable OpenAI-compatible transcription endpoint (`TRANSCRIBE_URL`), generating word timings (`transcript.words.json`) and WebVTT (`captions.vtt`), with transcripts indexed in FTS5.
+- OpenTimestamps sealing via pure-Go calendar HTTP client: stamp on save, upgrade in background (*Sealing…* → *Sealed*). Because we write the `.ots` format ourselves, CI checks every generated proof against the reference OpenTimestamps client.
+- Store encrypted transcription endpoint and adapter API keys in SQLite using `/data/secrets/server.key`.
+- SQLite job queue with leases, retries, and `dedupe_key`.
+- First notification channels: `email` and `shoutrrr`, each verified by a confirmed test message, sending `backup_failure` and `adapter_failure` alerts, so problems surface during family dogfooding in Phase 3.
+- **In-process Go world adapters** behind a small `WorldAdapter` interface (`context.WithTimeout` + panic recovery): Citadel Wire, Open-Meteo, and generic RSS, plus nightly staging buffer, promote-on-entry, and headline pins.
+
+**Done when:** Dictate an entry on a phone → it plays back with words highlighted → today's Citadel Wire + weather attaches automatically → it shows *Sealed* the next day → the `.ots` proof verifies independently with the reference OpenTimestamps CLI.
+
+### Phase 3: Daily family app (dogfooding)
+
+- Extract a thin shared headless browser client (`TimeStampCore`) and connect both [`index.html`](index.html) (Recordist 3D) and [`heirloom.html`](heirloom.html) (Heirloom Journal) to `/api/v1/...`, replacing `localStorage` demo data.
+- Ship the plain, accessible fallback reader inside the core binary so broken themes never lock anyone out.
+- Use it with family for real for several weeks across private and shared entries; fix every workflow and API paper cut.
+
+**Done when:** Your own family has used it for real for several weeks across private and shared memories, and nothing had to be fixed by editing files by hand.
+
+### Phase 4: Agents (MCP), external media & bolt-ons
+
+- `timestamp mcp` over `stdio` with scoped per-archive, per-visibility tokens.
+- Curated media attach from Immich API and read-only NAS/home-video folders (plus Google Drive / `rclone` copy-on-attach).
+- Historical world adapters (FRED, Chronicling America) + optional external CLI/webhook adapter hook if an out-of-process adapter is genuinely needed.
+- **Agent test:** give an AI agent the MCP tools and mixed material (documents, emails, photos) and ask it to assemble a timeline; log every point of friction.
+- **Bolt-on test:** connect one external app (e.g., TailWatcher trips or FiatLife events) using only `/api/v1`, `external_id`, and `extensions`.
+
+**Done when:** The agent builds a sensible timeline with zero core schema changes, Immich/NAS attachments resolve into self-contained exports, and the bolt-on runs solely through the public API and `extensions`.
+
+### Phase 5: Legacy, opt-in encryption & genealogy
+
+- Remaining notification channels (`nostr_dm`, `webhook`), with the optional guided client-side dedicated `npub` + QR onboarding flow and the follow-the-server step for `nostr_dm`; yearly channel re-confirmation while legacy release is on.
+- `after_death` visibility, stewards, multi-steward approvals, alert/veto window with reminders, and release as a traceable system revision. Legacy release cannot be enabled without a verified channel; the window transitions to `paused` if no notification gets through; after 90 days paused, a round 2 (every steward approves, second full veto window) keeps a closed inbox from blocking release forever. Open requests show full-screen at the owner's sign-in.
+- Opt-in 256-bit `age` passphrase encryption with the plaintext timeline envelope (server and MCP agents stay blind to encrypted payloads).
+- Per-person offline backups encrypted to `users.backup_age_recipient` (`age1…` public key so background jobs never see or store secrets; independent of legacy release), and the printable Paper Recovery Kit holding the matching `AGE-SECRET-KEY-1…` (plus optional dedicated TimeStamp `nsec`) that opens them with the plain `age` tool, confirmed by typing back the end of the key.
+- GEDCOM 5.5.1 / 7.0 export verified by importing into Gramps.
+
+**Done when:**
+1. A complete legacy release runs end-to-end on a test archive (testing veto, release, `paused`-when-unreachable, and round-2-after-a-long-pause paths), and the owner is notified at every step across at least two verified channels.
+2. An encrypted entry stays unreadable to the server and to MCP agents.
+3. The GEDCOM export imports cleanly into Gramps.
+
+### Phase 6: Extract formal spec, conformance suite & `v0.1.0` release
+
+- Freeze what daily use proved out: publish JSON Schemas (`entry.json`, `entry.state.json`, `archive.json`, `entities.json`, `legacy.json`, world snapshots), OpenAPI 3.1, MCP tool schemas, a sample archive, and a validation/conformance suite.
+- Write concise docs: export `README.md`, "Build a frontend in an afternoon", "Write a world adapter", and "How sealing works".
+- Publish Docker image and StartOS package; apply license; tag `v0.1.0`.
+
+**Done when:** Someone outside the project can validate the sample archive, deploy via Docker/StartOS, and build a minimal custom frontend or importer from the docs alone.
+
+### Later (deliberately not now)
+
+- Apple TV and Roku clients (using RFC 8628 device sign-in).
+- MCP over Streamable HTTP.
+- Optional NIP-07 / NIP-46 Nostr browser or remote-signer authentication.
+- Web Push notifications (optional convenience alerts only, never a sole legacy-release channel).
+- Outbound webhooks and embeddable read-only timeline view.
+- A read-only share feature that gives `public` visibility a meaning (reserved and treated as `family` until then).
+- v0.2 schema additions if real demand emerges (revision cryptographic signatures, audit logs, certainty levels, recording span annotations).
+- Shared news cache (only with explicit permission from sources).
+- Umbrel package.
+- Physical archive cubes.
+
+## Decisions needed
+
+| Decision | Options | Leaning |
+|---|---|---|
+| Repository license | Single license across the whole repo (`MIT`, `Apache-2.0`, or `AGPL-3.0`) | `Apache-2.0` (cleanest for a hackable FOSS project unless you want `AGPL-3.0` to require hosted SaaS forks to share changes) |
+| Relationship with Timelinize | Independent + importer vs. building on top | Independent thin Go server + importer (confirm in Phase 0) |
+| Where the repository lives | `homebrew-gh`, `RogerUp-Labs`, a new organization | Owner's call |
+| Project name | Keep "TimeStamp", or check for name clashes first | Check before public `v0.1.0` release |
