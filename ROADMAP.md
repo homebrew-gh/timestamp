@@ -89,19 +89,24 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 ### Phase 1: Core server & basic multi-user
 
 - Go binary: config, `/data/secrets/server.key` initialization on first startup, SQLite (`WAL` + `FTS5`) with `goose` migrations, plain-folder layout, stdlib `net/http` handlers.
-- Basic multi-user accounts (including optional `nostr_pubkey`), archive membership, and strict `private` vs. `family` visibility enforcement on every read (included early so real family dogfooding works cleanly).
-- Create, read, and revise text entries; entities, entity links, and shared events; FTS5 search.
+- Accounts and sign-in: **Sign in with Nostr** as the primary method (a NIP-98 signed challenge from a NIP-07 extension, Amber via NIP-55, or a NIP-46 remote signer), email and password for everyone else, several keys per account (rotation = add new, remove old, which ends that key's sessions), invitation-only joining by email link or npub, and admin password resets. Archive membership, and strict `private` vs. `family` visibility enforcement on every read (included early so real family dogfooding works cleanly).
+- Create, read, and revise text entries through autosaving drafts (sealed only on Done), with the approval list for drafts proposed by importers; entities, entity links, and shared events; FTS5 search.
+- The edit rule: only the owner changes an entry's content, visibility or existence; contributors can correct transcripts and pin headlines.
 - Crash-safe writes (temporary file, `fsync`, rename) and the one-filesystem startup check; edit conflicts rejected with `409` via `expected_revision`.
-- Sharing as a sealed copy (`shared_from`, stripping private entity IDs unless promoted first), private entities, and visibility filtering on everything derived from entries (wall counts, world days, pins, entity lists).
+- Sharing as a sealed copy (`shared_from`, stripping private entity and shared-event IDs unless promoted first), private entities and shared events, and visibility filtering on everything derived from entries (wall counts, world days, pins, entity and event lists).
+- The `/changes` sync feed (`change_seq`, `entry_removals`, a new `sync_epoch` after reindex).
+- Interop primitives from the suite contract: `timestamp:<type>:<id>` refs, cards (`/cards`), links on entries, entities and shared events, backlink notices, and provenance (`drafted_by`) on everything written.
 - `timestamp reindex`: rebuild every `[disk]` table from archive folders (creating locked `'unclaimed'` placeholder accounts on fresh DB recovery, checking foreign keys at commit so entries can point at each other in any order, and tolerating `shared_from` links to hard-deleted originals).
 - Plain-folder export with the per-person export rules, and nightly `VACUUM INTO` database backup.
 
 **Done when:**
 1. Delete `timestamp.db`, run `timestamp reindex`, and every entry, entity, link, and visibility boundary comes back intact.
-2. Two family accounts keep `private` entries strictly isolated while selectively sharing entries onto the `family` timeline: after sharing an edited entry, the family can see only the shared version, never its drafts, and nothing about the other person's private days shows up in wall counts, world days, pins or entity lists.
+2. Two family accounts keep `private` entries strictly isolated while selectively sharing entries onto the `family` timeline: after sharing an edited entry, the family can see only the shared version, never its drafts, and nothing about the other person's private days shows up in wall counts, world days, pins, entity or shared-event lists, or the sync feed. Narrowing a shared entry back to private removes it from the other person's synced copy.
 3. Plain-folder export produces valid self-describing manifests and Markdown/JSON files.
 4. **Restore drill:** copy the archive folders, the nightly backup and `secrets/` onto a fresh machine, start the server, and everything works, accounts included.
 5. **Crash drill:** kill the server mid-edit many times in a loop; every entry still has a readable `entry.json` afterwards.
+6. **Sign-in drill:** one person signs in with Amber and with a browser extension, another with only email and password; removing a key ends its sessions, and neither person can remove their last way in.
+7. A card requested for a record the caller can't see looks exactly like a record that doesn't exist.
 
 ### Phase 2: Media, transcripts, sealing & core world context
 
@@ -111,7 +116,7 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 - OpenTimestamps sealing via pure-Go calendar HTTP client: stamp on save, upgrade in background (*Sealing…* → *Sealed*). Because we write the `.ots` format ourselves, CI checks every generated proof against the reference OpenTimestamps client.
 - Store encrypted transcription endpoint and adapter API keys in SQLite using `/data/secrets/server.key`.
 - SQLite job queue with leases, retries, and `dedupe_key`.
-- First notification channels: `email` and `shoutrrr`, each verified by a confirmed test message, sending `backup_failure` and `adapter_failure` alerts, so problems surface during family dogfooding in Phase 3.
+- First notification channels: `email` and `shoutrrr`, each verified by a confirmed test message, sending `backup_failure` and `adapter_failure` alerts, so problems surface during family dogfooding in Phase 3. The same SMTP setup turns on email verification and password-reset links (respecting each person's `email_reset_allowed`).
 - **In-process Go world adapters** behind a small `WorldAdapter` interface (`context.WithTimeout` + panic recovery): Citadel Wire, Open-Meteo, and generic RSS, plus nightly staging buffer, promote-on-entry, and headline pins.
 
 **Done when:** Dictate an entry on a phone → it plays back with words highlighted → today's Citadel Wire + weather attaches automatically → it shows *Sealed* the next day → the `.ots` proof verifies independently with the reference OpenTimestamps CLI.
@@ -126,13 +131,14 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 
 ### Phase 4: Agents (MCP), external media & bolt-ons
 
-- `timestamp mcp` over `stdio` with scoped per-archive, per-visibility tokens.
+- `timestamp mcp` over `stdio` with scoped per-archive, per-visibility tokens, offering the suite's common tools (`search`, `get`, `get_card`, `list_links`, `recent_changes`, `create_draft`) plus TimeStamp's own. Agents only draft; every change waits in the approval list.
+- Peer cards: show linked records from other suite apps (`/peer-cards`, using tokens each person grants in those apps).
 - Curated media attach from Immich API and read-only NAS/home-video folders (plus Google Drive / `rclone` copy-on-attach).
 - Historical world adapters (FRED, Chronicling America) + optional external CLI/webhook adapter hook if an out-of-process adapter is genuinely needed.
 - **Agent test:** give an AI agent the MCP tools and mixed material (documents, emails, photos) and ask it to assemble a timeline; log every point of friction.
-- **Bolt-on test:** connect one external app (e.g., TailWatcher trips or FiatLife events) using only `/api/v1`, `external_id`, and `extensions`.
+- **Suite test** (the homebrew-suite plan's first thin slice): a rebuilt CypherLog links a home project to a TimeStamp shared event and a FiatLife budget card; an agent answers "how's the kitchen remodel going?" across the three apps and drafts a TimeStamp entry that a person approves.
 
-**Done when:** The agent builds a sensible timeline with zero core schema changes, Immich/NAS attachments resolve into self-contained exports, and the bolt-on runs solely through the public API and `extensions`.
+**Done when:** The agent builds a sensible timeline with zero core schema changes and without writing anything unapproved, Immich/NAS attachments resolve into self-contained exports, and the suite test runs solely through the public API, cards, links and `extensions`.
 
 ### Phase 5: Legacy, opt-in encryption & genealogy
 
@@ -140,12 +146,12 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 - `after_death` visibility, stewards, multi-steward approvals, alert/veto window with reminders, and release as a traceable system revision. Legacy release cannot be enabled without a verified channel; the window transitions to `paused` if no notification gets through; after 90 days paused, a round 2 (every steward approves, second full veto window) keeps a closed inbox from blocking release forever. Open requests show full-screen at the owner's sign-in.
 - Opt-in 256-bit `age` passphrase encryption with the plaintext timeline envelope (server and MCP agents stay blind to encrypted payloads).
 - Per-person offline backups encrypted to `users.backup_age_recipient` (`age1…` public key so background jobs never see or store secrets; independent of legacy release), and the printable Paper Recovery Kit holding the matching `AGE-SECRET-KEY-1…` (plus optional dedicated TimeStamp `nsec`) that opens them with the plain `age` tool, confirmed by typing back the end of the key.
-- GEDCOM 5.5.1 / 7.0 export verified by importing into Gramps.
+- GEDCOM 5.5.1 / 7.0 export verified by importing into Gramps, carrying vague birth and death dates as `ABT`, `BEF`, `AFT` and `BET … AND …`.
 
 **Done when:**
 1. A complete legacy release runs end-to-end on a test archive (testing veto, release, `paused`-when-unreachable, and round-2-after-a-long-pause paths), and the owner is notified at every step across at least two verified channels.
 2. An encrypted entry stays unreadable to the server and to MCP agents.
-3. The GEDCOM export imports cleanly into Gramps.
+3. The GEDCOM export imports cleanly into Gramps, vague dates included.
 
 ### Phase 6: Extract formal spec, conformance suite & `v0.1.0` release
 
@@ -159,7 +165,6 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 
 - Apple TV and Roku clients (using RFC 8628 device sign-in).
 - MCP over Streamable HTTP.
-- Optional NIP-07 / NIP-46 Nostr browser or remote-signer authentication.
 - Web Push notifications (optional convenience alerts only, never a sole legacy-release channel).
 - Outbound webhooks and embeddable read-only timeline view.
 - A read-only share feature that gives `public` visibility a meaning (reserved and treated as `family` until then).

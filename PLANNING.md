@@ -31,7 +31,8 @@ Nothing I know of does all of this together. Day One and Journey add weather and
   - **Webhook** — for Apprise servers or custom routing.
 
   Every channel is verified with a test message before it counts (`webpush` is omitted from v0.1 because browser subscriptions silently rot across phone upgrades while push endpoints still return HTTP 201). Legacy alerts always go to every verified channel; backup failures are on by default; everything else (sealed, transcript ready, shared with me) is opt-in. Messages never contain entry text. Details in SCHEMA.md §7.
-- **Nostr is optional**, not the foundation. Normal signup stays username + password, and a plain API on the self-hosted server handles syncing. Users who want sovereign alerts, cross-server identity for future archive merges, or future optional signing can optionally attach an existing `npub` or generate a dedicated TimeStamp `npub` client-side (only the public `npub` is stored on the server).
+- **Nostr for identity, not storage.** **Sign in with Nostr** is the primary button (browser extension, Amber on Android, or a remote signer); **email and password** sits underneath for family members who don't use Nostr, and one person can have both. The key never leaves the signer, and losing it never touches anyone's data: the account is the person, a key is just one way in, and keys can be added and removed (which is also how rotation works). Data lives on the self-hosted server, and a plain API handles syncing. Joining is by invitation (email link or npub).
+- **Built to interoperate.** TimeStamp is the reference app for the homebrew suite's interop contract: records have suite-wide references (`timestamp:entry:<id>`), any app can show a TimeStamp record as a small card, and entries, people and shared events can link to records in other apps (a CypherLog project, a FiatLife budget). Agents work across the suite through each app's MCP tools and can only propose drafts that a person approves.
 
 ### Backend stack, storage, and multi-client API
 
@@ -50,6 +51,8 @@ Nothing I know of does all of this together. Day One and Journey add weather and
   - the writer's time zone,
   - the date it is *about*, which may be fuzzy ("summer 1987", "around 1962").
 - **The timeline is sorted by the date an entry is about**, so a memory recorded in 2026 about 1969 sits in 1969.
+- **Drafts autosave; Done seals.** Writing or editing autosaves to a private draft as you go. Only tapping Done writes and seals the entry, so an evening of writing makes one sealed version, not hundreds.
+- **Only the owner changes an entry.** Family members can pin a headline to a shared entry or fix its transcript (the fix is saved as a revision under their name), but only the owner edits its content, changes who sees it, or deletes it.
 - **Transcription (pluggable OpenAI-compatible HTTP endpoint):** Decoupled from the core app via settings (`TRANSCRIBE_URL` + optional API key and model name) so Whisper isn't baked into TimeStamp:
   - **Self-hosted sidecar (default for privacy):** local WhisperX container (best forced-alignment word timings for karaoke playback), with faster-whisper / Speaches or whisper.cpp server as lighter CPU fallbacks (same machine or over LAN/Tailscale).
   - **Hosted Whisper API option:** for people who don't want to host a model, allow entering an API key and endpoint (OpenAI Whisper, Groq, or any compatible Whisper API) directly in settings.
