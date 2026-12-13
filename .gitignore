@@ -1,0 +1,17 @@
+# Compiled binaries & build artifacts
+/timestamp
+/bin/
+*.exe
+
+# Local runtime data & SQLite files
+/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Atomic staging temp files
+*.tmp-*
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
