@@ -107,6 +107,14 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 4. **Restore drill:** copy the archive folders, the nightly backup and `secrets/` onto a fresh machine, start the server, and everything works, accounts included.
 5. **Crash drill:** kill the server mid-edit many times in a loop; every entry still has a readable `entry.json` afterwards.
 6. **Sign-in drill:** one person signs in with Amber and with a browser extension, another with only email and password; removing a key ends its sessions, and neither person can remove their last way in.
+7. **Invariant suites and drills pass** (`go test ./...` and `go test -tags drills ./internal/drills ./internal/api -timeout 40m`) as committed in `f62d094`, with no invariant test weakened and the mechanisms built as SCHEMA.md §6 and §8 specify. Spec changes go through a written proposal first, and any test changes in the same commit.
+
+**Phase 1 close-out (fixed 14 Dec 2026).** Phase 1 is done when checks 1–7 are met. The review after that round is a check against this bar, not a fresh hunt:
+- It replays every earlier exploit, runs the suites and drills, and confirms no test was weakened and no spec rule was quietly bypassed.
+- Anything else noticed along the way blocks Phase 1 only if ordinary use or an ordinary member can trigger it: data loss, a privacy leak, or account takeover.
+- Everything else goes on the Phase 2 list.
+
+The server is assumed to face the internet someday, so the auth hardening stays in scope.
 
 ### Phase 2: Media, transcripts, sealing & core world context
 
