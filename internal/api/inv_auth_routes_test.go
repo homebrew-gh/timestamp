@@ -42,6 +42,7 @@ const (
 // invAuthFixture holds the ids each sweep request targets.
 type invAuthFixture struct {
 	privEntity, privEvent, privEntry, famEntry, deletedEntry, draft string
+	privLink                                                        string // private link whose ends are both archive-wide
 	otherArch, inviteToken, foreignPK, tag                          string
 }
 
@@ -197,6 +198,9 @@ var invAuthRouteTable = []invAuthRouteRow{
 	}, false},
 	{"POST /api/v1/archives/{slug}/entities/{id}/make-archive-wide", "promote private entity", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/entities/" + fx.privEntity + "/make-archive-wide", nil
+	}, false},
+	{"POST /api/v1/archives/{slug}/entity-links/{id}/make-archive-wide", "promote private entity link", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entity-links/" + fx.privLink + "/make-archive-wide", nil
 	}, false},
 	{"POST /api/v1/archives/{slug}/shared-events/{id}/make-archive-wide", "promote private event", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/shared-events/" + fx.privEvent + "/make-archive-wide", nil
@@ -379,6 +383,12 @@ func invAuthSeed(t *testing.T, r *invAuthRig, tag string) *invAuthFixture {
 	fx := &invAuthFixture{tag: tag}
 	fx.privEntity = id("POST", invAuthF+"/entities", map[string]any{"kind": "person", "visibility": "private", "name": "PrivEnt"})
 	fx.privEvent = id("POST", invAuthF+"/shared-events", map[string]any{"visibility": "private", "title": "PrivEv", "date_sort": "2026-12-01"})
+	// A link made while one end was private stays private after that end is promoted
+	// (R4-P3); the link-promotion row promotes it.
+	linkEnd := id("POST", invAuthF+"/entities", map[string]any{"kind": "person", "visibility": "private", "name": "LinkEnd"})
+	linkTo := id("POST", invAuthF+"/entities", map[string]any{"kind": "person", "visibility": "archive", "name": "LinkTo"})
+	fx.privLink = id("POST", invAuthF+"/entity-links", map[string]any{"from_entity_id": linkEnd, "to_entity_id": linkTo, "relation": "knows"})
+	id("POST", invAuthF+"/entities/"+linkEnd+"/make-archive-wide", nil)
 	fx.privEntry = id("POST", invAuthF+"/entries", map[string]any{"type": "text", "visibility": "private", "times": invAuthDate, "title": "PrivEntry", "body": "SECRET-PRIV"})
 	fx.famEntry = id("POST", invAuthF+"/entries", map[string]any{"type": "text", "visibility": "family", "times": invAuthDate, "title": "FamEntry"})
 	fx.deletedEntry = id("POST", invAuthF+"/entries", map[string]any{"type": "text", "visibility": "family", "times": invAuthDate, "title": "FamEntry2"})

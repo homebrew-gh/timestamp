@@ -89,6 +89,9 @@ func invStoreR4Ops() []invStoreR4Op {
 		{name: "entity-link", must: []string{"entity_links"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
 			return r.do("POST", "/entity-links", map[string]any{"from_entity_id": b.grandpa, "to_entity_id": b.grandma, "relation": "spouse_of"})
 		}},
+		{name: "entity-link-promote", must: []string{"entity_links"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
+			return r.do("POST", "/entity-links/"+b.privLink+"/make-archive-wide", nil)
+		}},
 		{name: "shared-event-create", must: []string{"shared_events"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
 			return r.do("POST", "/shared-events", map[string]any{"visibility": "archive", "title": "Reunion", "date_sort": "1991-01-01"})
 		}},
@@ -215,6 +218,7 @@ func TestInvStoreFailureInjectionCoversEveryWritePath(t *testing.T) {
 		"POST /api/v1/archives/{slug}/entities":                             true,
 		"POST /api/v1/archives/{slug}/entities/{id}/make-archive-wide":      true,
 		"POST /api/v1/archives/{slug}/entity-links":                         true,
+		"POST /api/v1/archives/{slug}/entity-links/{id}/make-archive-wide":  true,
 		"POST /api/v1/archives/{slug}/shared-events":                        true,
 		"POST /api/v1/archives/{slug}/shared-events/{id}/make-archive-wide": true,
 	}

@@ -153,7 +153,7 @@ func invPrivTimes() map[string]any {
 // invPrivPhotoMedia is a remote (Immich) photo; client_ref is the client's own
 // correlation value (SCHEMA §8, Security mechanisms, 4).
 func invPrivPhotoMedia(clientID, sha string) map[string]any {
-	return map[string]any{"id": clientID, "client_ref": "cref-" + clientID, "role": "primary", "origin": "immich", "external_ref": "immich:asset:" + clientID[:8], "mime": "image/jpeg", "bytes": 1, "sha256": sha}
+	return map[string]any{"id": clientID, "client_ref": "cref-" + clientID, "role": "primary", "origin": "immich", "external_ref": "immich:asset:" + sha[:8], "mime": "image/jpeg", "bytes": 1, "sha256": sha}
 }
 
 // invPrivSweepRoutes lists every ID/reference route the sweep drives, in an
@@ -368,9 +368,7 @@ var invPrivReadRouteKeys = []string{
 // invPrivSpecRoutesPending: routes SCHEMA §8 specifies that the sweep already
 // drives but server.go does not register yet. Each fails with its finding until
 // it is built; then it must be deleted from this map.
-var invPrivSpecRoutesPending = map[string]string{
-	"POST " + invPrivA + "/entity-links/{id}/make-archive-wide": "R4-P3",
-}
+var invPrivSpecRoutesPending = map[string]string{}
 
 // invPrivExcludedRoutes: routes that carry no private archive records. Each
 // needs a reason; account/credential routes are guarded by the auth suites.

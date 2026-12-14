@@ -17,7 +17,7 @@ A failure message starts with the finding it guards, e.g. `[R3-N1]`. Look that I
 
 1. **Nothing readable ever leaves `archives/`.**
    - This applies to every canonical file: `entry.json`, revisions, `entry.state.json`, `entities.json`, `archive.json` and `legacy.json`.
-   - No reader (reindex, startup reconcile, restore, export) moves or deletes a file that parses. Quarantine *copies*, and only files that can't be parsed at all.
+   - No reader (reindex, startup reconcile, restore, export) deletes a file that parses, or moves one anywhere except into the folder its own manifest names (SCHEMA §0 rule 4). Quarantine *copies*, and only files that can't be parsed at all. Leftover `.trash-*` folders from an interrupted hard delete are the one thing a reader removes.
    - A file that parses but doesn't fully validate is indexed read-only (entries) or left alone with its database rows kept (catalog files), as SCHEMA §6 specifies.
    - **No single record can stop recovery:** every per-record failure, constraint violations included, is a warning that skips that record.
 2. **Live database == rebuilt database.**
@@ -26,6 +26,7 @@ A failure message starts with the finding it guards, e.g. `[R3-N1]`. Look that I
 3. **Disk is written only after validation, and the database never overwrites disk.**
    - Every value is checked before the first byte reaches disk: format, enum, reference, path, and every uniqueness key any migration defines.
    - If the database step fails after a disk write, the disk write is undone. That includes moves, media links and state files.
+   - An undo removes only that request's own changes. It never restores a whole-file snapshot over writes that other requests made in the meantime and were already acknowledged.
    - A shared copy is built completely before anything appears in a wider folder.
    - Disk files are read, modified and written back. They are never regenerated from SQLite (the single exception, a missing `archive.json`, is in SCHEMA §6).
 4. **Unknown fields survive.** Any field the code doesn't know, at any depth including inside array items, is kept byte-for-byte in meaning through every revision, share and catalog rewrite.
@@ -128,8 +129,8 @@ Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting
 | Rule | Tests |
 |---|---|
 | 1 | `TestInvStoreParseableEntriesNeverLeaveArchives` (api and archive), `TestInvStoreOnlyUnparseableIsQuarantined`, `TestInvStoreExportSurvivesOddEntries`, `TestInvStoreExportManifestHashes`, `TestDrillRestore`, `TestDrillUpgrade`, `TestInvStoreUnparseableCanonicalFilesQuarantineCopies`, `TestInvStoreUndecodableCanonicalFilesLeftInPlace`, `TestInvStoreUndecodableCatalogFilesKeptAndWritesRefused`, `TestInvStoreFutureValuesNeverAbortReindex` |
-| 2 | `TestInvStoreLiveEqualsRebuiltRichScenario`, `TestInvStoreDBOnlyStateSurvivesReindex`, `TestDrillSIGKILLLoop`, `TestInvStoreFailureInjectionDiskUnchanged` |
-| 3 | `TestInvPrivInvalidInputRejectedWithoutDiskChanges`, `TestInvPrivValidFuzzyDatesAccepted`, `TestInvStoreFailureInjectionDiskUnchanged`, `TestInvStoreFailedShareLeavesFamilyTreeUnchanged` |
+| 2 | `TestInvStoreLiveEqualsRebuiltRichScenario`, `TestInvStoreDBOnlyStateSurvivesReindex`, `TestDrillSIGKILLLoop`, `TestInvStoreFailureInjectionDiskUnchanged`, `TestInvStoreConcurrentCatalogWritesKeepAcknowledged` |
+| 3 | `TestInvPrivInvalidInputRejectedWithoutDiskChanges`, `TestInvPrivValidFuzzyDatesAccepted`, `TestInvStoreFailureInjectionDiskUnchanged`, `TestInvStoreFailedShareLeavesFamilyTreeUnchanged`, `TestInvStoreConcurrentCatalogWritesKeepAcknowledged` |
 | 4 | `TestInvStoreUnknownFieldsSurviveRewrites`, `TestInvStoreCatalogRewritesKeepUnknownAndLinks` |
 | 5 | `TestInvStoreReconcileConvergesEntries`, `TestInvStoreReconcileConvergesCatalog`, `TestInvStoreReconcileNoChurnOnDuplicateArrays`, `TestInvStoreUncommittedTrashSurvivesReindexAndRestore`, `TestInvStoreEmptyRevisionsLeftoverCleaned`, `TestDrillSIGKILLLoop` |
 | 6 | `TestInvStoreDuplicateFoldersHighestRevisionWins`, `TestInvStoreDuplicateFolderNextEditHitsCurrent`, `TestInvStoreArchiveJSONFallbackKeepsMembers`, `TestInvStoreDuplicateTieNarrowestWins`, `TestInvStoreSameEntryIDInTwoArchives` |

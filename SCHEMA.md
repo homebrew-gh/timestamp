@@ -1155,7 +1155,7 @@ These four mechanisms are specified here so they are built once, the same way, e
   - A per-request `Authorization: Nostr` event with a `payload` tag, signed by a key that was on the account before this request.
 - A NIP-98 step-up event's `created_at` must be within 60 seconds. A bodyless request binds `payload = sha256("")`. A per-request `Authorization: Nostr` event without a `payload` tag authenticates the request but is not a step-up.
 - A key being added can never sign its own step-up.
-- A failed step-up answers exactly `403` with one identical body whatever the reason (no proof, wrong password, wrong key, stale challenge), on admin routes too.
+- A failed step-up answers exactly `403` with one identical body whatever the reason (no proof, wrong password, wrong key, stale challenge), on admin routes too. When the password limiter refuses the attempt before checking it, the answer is the limiter's `429`.
 - After a credential change the acting session survives; every other session that depended on the changed credential ends (INVARIANTS rule 15).
 - **No role-change route exists yet.** Any route added that changes roles or membership is an admin credential route and needs the step-up above.
 

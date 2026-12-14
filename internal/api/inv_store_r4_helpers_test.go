@@ -240,6 +240,7 @@ type invStoreR4Base struct {
 	localMedia               string
 	draftCreate, draftRevise string
 	worldItem1, worldItem2   string
+	privLink                 string // sam's private link whose ends are both archive-wide (R4-P3)
 }
 
 // invStoreR4WriteWorldDay writes the 1990-05-06 world snapshot so pins work,
@@ -283,12 +284,18 @@ func invStoreR4SetupBase(t *testing.T, r *invStoreRig) (invStoreR4Base, string) 
 		return invStoreR4ID(res)
 	}
 	b.evPub, b.evPriv = ev("Pub", "archive"), ev("Priv", "private")
+	linkEnd := ent("LinkEnd", "private")
+	code, res := r.do("POST", "/entity-links", map[string]any{"from_entity_id": linkEnd, "to_entity_id": b.grandma, "relation": "knows"})
+	r.mustOK("private link", code, res, 201)
+	b.privLink = invStoreR4ID(res)
+	code, res = r.do("POST", "/entities/"+linkEnd+"/make-archive-wide", nil)
+	r.mustOK("promote link end", code, res, 200)
 	b.fam = r.mustCreate(map[string]any{"visibility": "family", "title": "fam", "entity_ids": []string{b.grandpa}, "shared_event_id": b.evPub,
 		"media": []any{invStoreMedia("0195a8b3-1111-7000-8000-0000000004a1", "immich:asset:4a1")}})
 	b.priv = r.mustCreate(map[string]any{"visibility": "private", "title": "priv", "entity_ids": []string{b.secret}, "shared_event_id": b.evPriv})
 	b.src = r.mustCreate(map[string]any{"visibility": "private", "title": "src v1", "entity_ids": []string{b.grandpa},
 		"media": []any{invStoreMedia("0195a8b3-1111-7000-8000-0000000004a2", "immich:asset:4a2")}})
-	code, res := r.do("POST", "/entries/"+b.src+"/share", map[string]any{"expected_revision": 1})
+	code, res = r.do("POST", "/entries/"+b.src+"/share", map[string]any{"expected_revision": 1})
 	r.mustOK("share src", code, res, 201)
 	b.srcCopy = invStoreR4ID(res)
 	code, res = r.do("PATCH", "/entries/"+b.src, map[string]any{"expected_revision": 1, "title": "src v2", "body": "changed after sharing"})

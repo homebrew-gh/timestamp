@@ -101,7 +101,9 @@ func invAuthR4NewEnv(t *testing.T, o invAuthR4Opts) *invAuthR4Env {
 		s.now = clock.now
 		s.auth.WithClock(clock.now)
 		if h, ok := any(s).(invAuthPasswordLimitsHook); ok {
-			lim.perAddr, lim.perAcct, lim.perDev, lim.hooked = 4, 10, 3, true
+			// perAcct must exceed perAddr+6: exhausting one address sends perAddr+6
+			// failures and must stay under the account ceiling (ROUND5_PROPOSALS 3a).
+			lim.perAddr, lim.perAcct, lim.perDev, lim.hooked = 4, 12, 3, true
 			h.SetPasswordLimits(lim.perAddr, lim.perAcct, lim.perDev)
 		}
 		reqPerIP := 1000000
