@@ -366,13 +366,13 @@ END;
 -- /auth/nostr/verify, so the person can choose their username before the account exists.
 CREATE TABLE auth_challenges (
   challenge TEXT PRIMARY KEY,                    -- random, 32 bytes hex
-  purpose TEXT NOT NULL CHECK (purpose IN ('sign_in', 'add_key', 'signup')),
-  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,  -- set for 'add_key' (the signed-in person adding a key)
+  purpose TEXT NOT NULL CHECK (purpose IN ('sign_in', 'add_key', 'signup', 'step_up')),
+  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,  -- set for 'add_key' and 'step_up'
   pubkey TEXT CHECK (pubkey IS NULL OR (length(pubkey) = 64 AND pubkey NOT GLOB '*[^0-9a-f]*')),  -- 'signup': the key that proved itself
   invitation_id TEXT REFERENCES invitations(id) ON DELETE CASCADE,                               -- 'signup': the invitation it answers
   expires_utc TEXT NOT NULL,
   used_utc TEXT,
-  CHECK (purpose <> 'add_key' OR user_id IS NOT NULL),
+  CHECK (purpose NOT IN ('add_key', 'step_up') OR user_id IS NOT NULL),
   CHECK (purpose <> 'signup' OR (pubkey IS NOT NULL AND invitation_id IS NOT NULL))
 );
 
@@ -476,7 +476,9 @@ CREATE TABLE archive_members (
 CREATE TABLE entities (
   id TEXT PRIMARY KEY,
   archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'organization', 'place', 'project')),
+  -- migration 0004: kind, date precisions, and pubkey CHECKs are enforced on API write and relaxed
+  -- on the index table so future catalog records (e.g. kind: 'pet', precision: 'decade') index cleanly (R4-S2).
+  kind TEXT NOT NULL DEFAULT 'person',
   visibility TEXT NOT NULL DEFAULT 'archive' CHECK (visibility IN ('archive', 'private')),
   owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   name TEXT NOT NULL,
@@ -487,32 +489,22 @@ CREATE TABLE entities (
   birth_date_sort TEXT,
   birth_date_start TEXT,
   birth_date_end TEXT,
-  birth_date_precision TEXT CHECK (birth_date_precision IN ('exact', 'month', 'season', 'year', 'range', 'approx', 'before', 'after')),
+  birth_date_precision TEXT,
   birth_date_label TEXT,
   death_date_sort TEXT,
   death_date_start TEXT,
   death_date_end TEXT,
-  death_date_precision TEXT CHECK (death_date_precision IN ('exact', 'month', 'season', 'year', 'range', 'approx', 'before', 'after')),
+  death_date_precision TEXT,
   death_date_label TEXT,
   linked_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-  nostr_pubkey TEXT CHECK (nostr_pubkey IS NULL OR (length(nostr_pubkey) = 64 AND nostr_pubkey NOT GLOB '*[^0-9a-f]*')),  -- hex only (see users); helps match people across server merges
+  nostr_pubkey TEXT,  -- hex only (see users); helps match people across server merges
   notes TEXT,
   external_id TEXT,                              -- '<system>:<id>', e.g. 'immich:person-88'
   extensions_json TEXT NOT NULL DEFAULT '{}',
   created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,   -- on disk: created_by_username
   drafted_by TEXT,                               -- NULL, 'agent:<label>' or 'importer:<name>' (§2)
   created_utc TEXT NOT NULL,
-  CHECK (visibility = 'archive' OR owner_user_id IS NOT NULL),
-  CHECK ((birth_date_precision IS NULL) = (birth_date_sort IS NULL)),
-  CHECK (birth_date_precision IS NULL
-      OR (birth_date_precision = 'before' AND birth_date_start IS NULL AND birth_date_end IS NOT NULL)
-      OR (birth_date_precision = 'after' AND birth_date_start IS NOT NULL AND birth_date_end IS NULL)
-      OR (birth_date_precision NOT IN ('before', 'after') AND birth_date_start IS NOT NULL AND birth_date_end IS NOT NULL)),
-  CHECK ((death_date_precision IS NULL) = (death_date_sort IS NULL)),
-  CHECK (death_date_precision IS NULL
-      OR (death_date_precision = 'before' AND death_date_start IS NULL AND death_date_end IS NOT NULL)
-      OR (death_date_precision = 'after' AND death_date_start IS NOT NULL AND death_date_end IS NULL)
-      OR (death_date_precision NOT IN ('before', 'after') AND death_date_start IS NOT NULL AND death_date_end IS NOT NULL))
+  CHECK (visibility = 'archive' OR owner_user_id IS NOT NULL)
 );
 
 -- Import IDs (§8, Security mechanisms, 4): archive-wide entities are unique per archive,
@@ -559,7 +551,8 @@ CREATE TABLE shared_events (
   date_sort TEXT NOT NULL,
   date_start TEXT NOT NULL,
   date_end TEXT NOT NULL,
-  date_precision TEXT NOT NULL DEFAULT 'exact' CHECK (date_precision IN ('exact', 'month', 'season', 'year', 'range', 'approx')),
+  -- migration 0004: date_precision CHECK relaxed on the index table for Rule 1 / R4-S2.
+  date_precision TEXT NOT NULL DEFAULT 'exact',
   summary TEXT,
   created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,   -- on disk: created_by_username
   drafted_by TEXT,                               -- NULL, 'agent:<label>' or 'importer:<name>' (§2)
@@ -575,8 +568,8 @@ CREATE TABLE entries (
   owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   author_entity_id TEXT REFERENCES entities(id) ON DELETE SET NULL,
   shared_event_id TEXT REFERENCES shared_events(id) ON DELETE SET NULL,
-  -- migration 0003: entry_type, provenance, and date_precision CHECKs are enforced on API write
-  -- and relaxed on the index table so future/legacy parseable entries index read-only (Rule 9).
+  -- migration 0003/0004: entry_type, provenance, date_precision, encryption_mode, and ots_status CHECKs
+  -- are enforced on API write and relaxed on the index table so future/legacy parseable entries index read-only (Rule 1 / Rule 9).
   entry_type TEXT NOT NULL,
   provenance TEXT NOT NULL DEFAULT 'typed',
   -- 'public' is reserved: v0.1 has no public endpoint, so public entries behave exactly like 'family'
@@ -587,7 +580,7 @@ CREATE TABLE entries (
   shared_from_entry_id TEXT REFERENCES entries(id) ON DELETE SET NULL,
   shared_from_sha256 TEXT,
   unlock_at_utc TEXT,
-  encryption_mode TEXT NOT NULL DEFAULT 'none' CHECK (encryption_mode IN ('none', 'age-scrypt-v1')),
+  encryption_mode TEXT NOT NULL DEFAULT 'none',
   encrypted_payload_relpath TEXT,
   recorded_utc TEXT NOT NULL,
   recorded_timezone TEXT NOT NULL,
@@ -606,7 +599,7 @@ CREATE TABLE entries (
   location_lon REAL,
   tags_json TEXT,
   sources_json TEXT,
-  ots_status TEXT NOT NULL DEFAULT 'none' CHECK (ots_status IN ('none', 'pending', 'verified', 'failed')),
+  ots_status TEXT NOT NULL DEFAULT 'none',
   ots_btc_block INTEGER,
   ots_verified_utc TEXT,
   external_id TEXT,
@@ -614,12 +607,13 @@ CREATE TABLE entries (
   manifest_relpath TEXT NOT NULL,
   manifest_sha256 TEXT NOT NULL,                 -- hash of the current entry.json (kept here and in entry.state.json)
   current_revision INTEGER NOT NULL DEFAULT 1,
+  -- migration 0004: [disk]-derived flag set when entry.json parses but fails write validation or uses a future format (§6).
+  read_only INTEGER NOT NULL DEFAULT 0 CHECK (read_only IN (0, 1)),
   deleted_utc TEXT,
   -- [derived] Bumped from server_meta.change_seq whenever anything a client shows for this entry
   -- changes: a revision, a visibility move, a soft delete or restore, a transcript or proxy becoming
   -- ready, sealing, or a pin. Lets apps sync without reloading everything (§8, Sync).
-  change_seq INTEGER NOT NULL,
-  CHECK (encryption_mode = 'none' OR encrypted_payload_relpath IS NOT NULL)
+  change_seq INTEGER NOT NULL
 );
 
 CREATE INDEX idx_entries_archive_timeline ON entries (archive_id, date_sort, id) WHERE deleted_utc IS NULL;

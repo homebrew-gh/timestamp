@@ -24,6 +24,8 @@ type IndexEntryOptions struct {
 	Manifest               EntryManifest
 	State                  EntryState
 	ManifestSHA            string
+	EffectiveVisibility    string
+	ReadOnly               bool
 	OwnerUserID            string
 	ActorUserID            string
 	UserIDsByUsername      map[string]string
@@ -176,6 +178,14 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 		sharedEvID = nil
 	}
 
+	effectiveVis := opts.EffectiveVisibility
+	if !validVisibility[effectiveVis] {
+		effectiveVis = m.Visibility
+		if !validVisibility[effectiveVis] {
+			effectiveVis = "private"
+		}
+	}
+
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO entries (
 			id, archive_id, owner_user_id, author_entity_id, shared_event_id,
@@ -186,8 +196,8 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 			title, body, caption, location_label, location_lat, location_lon,
 			tags_json, sources_json, ots_status, ots_btc_block, ots_verified_utc,
 			external_id, extensions_json, manifest_relpath, manifest_sha256,
-			current_revision, deleted_utc, change_seq
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			current_revision, read_only, deleted_utc, change_seq
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 			owner_user_id = excluded.owner_user_id,
 			author_entity_id = excluded.author_entity_id,
@@ -224,10 +234,11 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 			manifest_relpath = excluded.manifest_relpath,
 			manifest_sha256 = excluded.manifest_sha256,
 			current_revision = excluded.current_revision,
+			read_only = excluded.read_only,
 			deleted_utc = excluded.deleted_utc,
 			change_seq = excluded.change_seq`,
 		m.ID, opts.ArchiveID, opts.OwnerUserID, authorEntID, sharedEvID,
-		m.Type, m.Provenance, m.Visibility, sharedFromID, sharedFromSHA,
+		m.Type, m.Provenance, effectiveVis, sharedFromID, sharedFromSHA,
 		m.Unlock.AtUTC, encMode, encPayload,
 		m.Times.RecordedUTC, m.Times.RecordedTimezone,
 		m.Times.DateAbout.DateSort, m.Times.DateAbout.DateStart, m.Times.DateAbout.DateEnd,
@@ -235,7 +246,7 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 		titleV, bodyV, captionV, locLabel, locLat, locLon,
 		tagsJ, sourcesJ, otsStat, st.OTS.BTCBlock, st.OTS.VerifiedUTC,
 		m.ExternalID, string(extB), relManifest, opts.ManifestSHA,
-		m.Revision.Version, st.DeletedUTC, seq,
+		m.Revision.Version, boolToInt(opts.ReadOnly), st.DeletedUTC, seq,
 	); err != nil {
 		return err
 	}
@@ -257,13 +268,20 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 				}
 				continue
 			}
-			var rm EntryManifest
-			if err := json.Unmarshal(rawR, &rm); err != nil {
+			parsedRev := ParseEntryForIndex(rawR)
+			if parsedRev.Case == ParseCaseUnparseable {
 				if opts.DataDir != "" {
 					_, _ = QuarantineFile(opts.DataDir, rPath)
 				}
 				if opts.Warnings != nil {
-					*opts.Warnings = append(*opts.Warnings, fmt.Sprintf("quarantined corrupt revision %s: %v", rPath, err))
+					*opts.Warnings = append(*opts.Warnings, fmt.Sprintf("quarantined unparseable revision %s: %s", rPath, parsedRev.warnText()))
+				}
+				continue
+			}
+			rm := parsedRev.Manifest
+			if parsedRev.Case == ParseCaseNoIdentity || rm.Revision.Version <= 0 {
+				if opts.Warnings != nil {
+					*opts.Warnings = append(*opts.Warnings, fmt.Sprintf("skipped undecodable revision %s", rPath))
 				}
 				continue
 			}

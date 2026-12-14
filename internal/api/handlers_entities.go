@@ -142,16 +142,30 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 	if req.ExternalID != nil && strings.TrimSpace(*req.ExternalID) != "" {
 		ext := strings.TrimSpace(*req.ExternalID)
 		req.ExternalID = &ext
-		var dup int
-		if dupErr := s.db.QueryRowContext(r.Context(),
-			`SELECT COUNT(*) FROM entities
-			  WHERE archive_id = ? AND visibility = ? AND COALESCE(owner_user_id, created_by_user_id, '') = ? AND external_id = ?`,
-			acc.ArchiveID, req.Visibility, p.UserID, ext,
-		).Scan(&dup); dupErr != nil {
-			s.writeError(w, dupErr)
+		var exID, exKind, exName string
+		var qErr error
+		if req.Visibility == "archive" {
+			qErr = s.db.QueryRowContext(r.Context(),
+				`SELECT id, kind, name FROM entities WHERE archive_id = ? AND visibility = 'archive' AND external_id = ? LIMIT 1`,
+				acc.ArchiveID, ext,
+			).Scan(&exID, &exKind, &exName)
+		} else {
+			qErr = s.db.QueryRowContext(r.Context(),
+				`SELECT id, kind, name FROM entities WHERE archive_id = ? AND visibility = 'private' AND owner_user_id = ? AND external_id = ? LIMIT 1`,
+				acc.ArchiveID, p.UserID, ext,
+			).Scan(&exID, &exKind, &exName)
+		}
+		if qErr == nil {
+			s.writeJSON(w, http.StatusOK, map[string]any{
+				"id":         exID,
+				"kind":       exKind,
+				"visibility": req.Visibility,
+				"name":       exName,
+			})
 			return
-		} else if dup > 0 {
-			s.writeError(w, fmt.Errorf("%w: entity external_id already exists", auth.ErrConflict))
+		}
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			s.writeError(w, qErr)
 			return
 		}
 	} else {
@@ -212,7 +226,9 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		CreatedByUsername: &createdBy,
 		CreatedUTC:        nowStr,
 	}
+	catSnap := archive.CaptureCatalogSnapshot(archDir, p.Username, false)
 	if err := archive.AddEntityOnDisk(s.locker, archDir, entManifest); err != nil {
+		catSnap.Rollback()
 		s.writeError(w, err)
 		return
 	}
@@ -229,7 +245,7 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		dSort, dStart, dEnd, dPrec, dLabel,
 		req.NostrPubkey, req.Notes, req.ExternalID, string(extBytes), p.UserID, nowStr,
 	); err != nil {
-		_ = archive.RemoveEntityOnDisk(s.locker, archDir, req.Visibility, p.Username, id)
+		catSnap.Rollback()
 		s.writeError(w, err)
 		return
 	}
@@ -293,24 +309,28 @@ func (s *Server) handleMakeEntityArchiveWide(w http.ResponseWriter, r *http.Requ
 		s.writeError(w, err)
 		return
 	}
+	var catSnap *archive.CatalogSnapshot
 	if vis == "private" {
 		var extID sql.NullString
 		if qErr := s.db.QueryRowContext(r.Context(), `SELECT external_id FROM entities WHERE id = ? AND archive_id = ?`, entID, acc.ArchiveID).Scan(&extID); qErr == nil && extID.Valid && extID.String != "" {
-			var dup int
-			if dErr := s.db.QueryRowContext(r.Context(),
-				`SELECT COUNT(*) FROM entities
-				  WHERE archive_id = ? AND visibility = 'archive' AND COALESCE(owner_user_id, created_by_user_id, '') = ? AND external_id = ? AND id != ?`,
-				acc.ArchiveID, p.UserID, extID.String, entID,
-			).Scan(&dup); dErr != nil {
-				s.writeError(w, dErr)
+			var existingID string
+			dErr := s.db.QueryRowContext(r.Context(),
+				`SELECT id FROM entities WHERE archive_id = ? AND visibility = 'archive' AND external_id = ? AND id != ? LIMIT 1`,
+				acc.ArchiveID, extID.String, entID,
+			).Scan(&existingID)
+			if dErr == nil && existingID != "" {
+				s.writeJSON(w, http.StatusConflict, map[string]any{"error": "conflict", "existing_id": existingID})
 				return
-			} else if dup > 0 {
-				s.writeError(w, fmt.Errorf("%w: entity external_id already exists in archive", auth.ErrConflict))
+			}
+			if dErr != nil && !errors.Is(dErr, sql.ErrNoRows) {
+				s.writeError(w, dErr)
 				return
 			}
 		}
 		archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
+		catSnap = archive.CaptureCatalogSnapshot(archDir, p.Username, false)
 		if err := archive.PromoteEntityOnDisk(s.locker, archDir, p.Username, entID); err != nil {
+			catSnap.Rollback()
 			s.writeError(w, err)
 			return
 		}
@@ -319,6 +339,7 @@ func (s *Server) handleMakeEntityArchiveWide(w http.ResponseWriter, r *http.Requ
 		`UPDATE entities SET visibility = 'archive' WHERE id = ? AND archive_id = ?`,
 		entID, acc.ArchiveID,
 	); err != nil {
+		catSnap.Rollback()
 		s.writeError(w, err)
 		return
 	}
@@ -333,7 +354,7 @@ func (s *Server) handleListEntityLinks(w http.ResponseWriter, r *http.Request, p
 	}
 	rows, err := s.db.QueryContext(r.Context(),
 		`SELECT l.id, l.from_entity_id, l.to_entity_id, l.relation, l.start_date, l.end_date, l.notes,
-		        ef.visibility, ef.owner_user_id, et.visibility, et.owner_user_id
+		        l.visibility, COALESCE(l.owner_user_id, ''), ef.visibility, ef.owner_user_id, et.visibility, et.owner_user_id
 		   FROM entity_links l
 		   JOIN entities ef ON ef.id = l.from_entity_id
 		   JOIN entities et ON et.id = l.to_entity_id
@@ -355,14 +376,19 @@ func (s *Server) handleListEntityLinks(w http.ResponseWriter, r *http.Request, p
 		StartDate    *string `json:"start_date"`
 		EndDate      *string `json:"end_date"`
 		Notes        *string `json:"notes"`
+		Visibility   string  `json:"visibility"`
 	}
 	out := []linkResp{}
 	for rows.Next() {
 		var lr linkResp
+		var lVis, lOwner string
 		var st, en, notes, fv, fo, tv, to sql.NullString
-		if err := rows.Scan(&lr.ID, &lr.FromEntityID, &lr.ToEntityID, &lr.Relation, &st, &en, &notes, &fv, &fo, &tv, &to); err != nil {
+		if err := rows.Scan(&lr.ID, &lr.FromEntityID, &lr.ToEntityID, &lr.Relation, &st, &en, &notes, &lVis, &lOwner, &fv, &fo, &tv, &to); err != nil {
 			s.writeError(w, err)
 			return
+		}
+		if lVis == "private" && (!allowPriv || lOwner != p.UserID) {
+			continue
 		}
 		if fv.String == "private" && (!allowPriv || fo.String != p.UserID) {
 			continue
@@ -370,6 +396,7 @@ func (s *Server) handleListEntityLinks(w http.ResponseWriter, r *http.Request, p
 		if tv.String == "private" && (!allowPriv || to.String != p.UserID) {
 			continue
 		}
+		lr.Visibility = lVis
 		if st.Valid {
 			lr.StartDate = &st.String
 		}
@@ -423,6 +450,8 @@ func (s *Server) handleCreateEntityLink(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	privOwner := ""
+	linkVis := "archive"
+	var linkOwnerUID *string
 	for _, eid := range []string{req.FromEntityID, req.ToEntityID} {
 		vis, _, err := s.loadVisibleEntity(r.Context(), acc.ArchiveID, eid, p)
 		if err != nil {
@@ -431,6 +460,9 @@ func (s *Server) handleCreateEntityLink(w http.ResponseWriter, r *http.Request, 
 		}
 		if vis == "private" {
 			privOwner = p.Username
+			linkVis = "private"
+			uid := p.UserID
+			linkOwnerUID = &uid
 		}
 	}
 	id, err := uuid.NewV7()
@@ -448,20 +480,79 @@ func (s *Server) handleCreateEntityLink(w http.ResponseWriter, r *http.Request, 
 		EndDate:      req.EndDate,
 		Notes:        req.Notes,
 	}
+	catSnap := archive.CaptureCatalogSnapshot(archDir, privOwner, false)
 	if err := archive.AddEntityLinkOnDisk(s.locker, archDir, privOwner, elManifest); err != nil {
+		catSnap.Rollback()
 		s.writeError(w, err)
 		return
 	}
 	if _, err := s.db.ExecContext(r.Context(),
-		`INSERT INTO entity_links (id, archive_id, from_entity_id, to_entity_id, relation, start_date, end_date, notes)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		id.String(), acc.ArchiveID, req.FromEntityID, req.ToEntityID, req.Relation, req.StartDate, req.EndDate, req.Notes,
+		`INSERT INTO entity_links (id, archive_id, from_entity_id, to_entity_id, relation, start_date, end_date, notes, visibility, owner_user_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id.String(), acc.ArchiveID, req.FromEntityID, req.ToEntityID, req.Relation, req.StartDate, req.EndDate, req.Notes, linkVis, linkOwnerUID,
 	); err != nil {
-		_ = archive.RemoveEntityLinkOnDisk(s.locker, archDir, privOwner, id.String())
+		catSnap.Rollback()
 		s.writeError(w, err)
 		return
 	}
-	s.writeJSON(w, http.StatusCreated, map[string]any{"id": id.String()})
+	s.writeJSON(w, http.StatusCreated, map[string]any{"id": id.String(), "visibility": linkVis})
+}
+
+func (s *Server) handleMakeEntityLinkArchiveWide(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
+	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if !p.HasScope("write") || acc.Role == "reader" {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
+	linkID := r.PathValue("id")
+	var linkVis, ownerUID, fromVis, toVis string
+	err = s.db.QueryRowContext(r.Context(),
+		`SELECT l.visibility, COALESCE(l.owner_user_id, ''), ef.visibility, et.visibility
+		   FROM entity_links l
+		   JOIN entities ef ON ef.id = l.from_entity_id
+		   JOIN entities et ON et.id = l.to_entity_id
+		  WHERE l.id = ? AND l.archive_id = ?`,
+		linkID, acc.ArchiveID,
+	).Scan(&linkVis, &ownerUID, &fromVis, &toVis)
+	if errors.Is(err, sql.ErrNoRows) {
+		s.writeError(w, auth.ErrNotFound)
+		return
+	}
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if linkVis == "private" && (!p.AllowsVisibility("private") || ownerUID != p.UserID) {
+		s.writeError(w, auth.ErrNotFound)
+		return
+	}
+	if fromVis != "archive" || toVis != "archive" {
+		s.writeError(w, fmt.Errorf("%w: both linked entities must be archive-wide first", auth.ErrValidation))
+		return
+	}
+	var catSnap *archive.CatalogSnapshot
+	if linkVis == "private" {
+		archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
+		catSnap = archive.CaptureCatalogSnapshot(archDir, p.Username, false)
+		if err := archive.PromoteEntityLinkOnDisk(s.locker, archDir, p.Username, linkID); err != nil {
+			catSnap.Rollback()
+			s.writeError(w, err)
+			return
+		}
+	}
+	if _, err := s.db.ExecContext(r.Context(),
+		`UPDATE entity_links SET visibility = 'archive' WHERE id = ? AND archive_id = ?`,
+		linkID, acc.ArchiveID,
+	); err != nil {
+		catSnap.Rollback()
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"id": linkID, "visibility": "archive"})
 }
 
 func (s *Server) handleListSharedEvents(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
@@ -602,7 +693,9 @@ func (s *Server) handleCreateSharedEvent(w http.ResponseWriter, r *http.Request,
 		Links:             []archive.RecordLink{},
 		CreatedByUsername: &createdBy,
 	}
+	catSnap := archive.CaptureCatalogSnapshot(archDir, p.Username, false)
 	if err := archive.AddSharedEventOnDisk(s.locker, archDir, evManifest); err != nil {
+		catSnap.Rollback()
 		s.writeError(w, err)
 		return
 	}
@@ -611,7 +704,7 @@ func (s *Server) handleCreateSharedEvent(w http.ResponseWriter, r *http.Request,
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id.String(), acc.ArchiveID, req.Visibility, ownerUID, req.Title, req.DateSort, req.DateStart, req.DateEnd, req.DatePrecision, req.Summary, p.UserID,
 	); err != nil {
-		_ = archive.RemoveSharedEventOnDisk(s.locker, archDir, req.Visibility, p.Username, id.String())
+		catSnap.Rollback()
 		s.writeError(w, err)
 		return
 	}
@@ -638,9 +731,12 @@ func (s *Server) handleMakeEventArchiveWide(w http.ResponseWriter, r *http.Reque
 		s.writeError(w, err)
 		return
 	}
+	var catSnap *archive.CatalogSnapshot
 	if vis == "private" {
 		archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
+		catSnap = archive.CaptureCatalogSnapshot(archDir, p.Username, false)
 		if err := archive.PromoteSharedEventOnDisk(s.locker, archDir, p.Username, evID); err != nil {
+			catSnap.Rollback()
 			s.writeError(w, err)
 			return
 		}
@@ -649,6 +745,7 @@ func (s *Server) handleMakeEventArchiveWide(w http.ResponseWriter, r *http.Reque
 		`UPDATE shared_events SET visibility = 'archive' WHERE id = ? AND archive_id = ?`,
 		evID, acc.ArchiveID,
 	); err != nil {
+		catSnap.Rollback()
 		s.writeError(w, err)
 		return
 	}

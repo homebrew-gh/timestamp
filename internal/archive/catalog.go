@@ -30,6 +30,22 @@ func ReadArchiveManifest(archiveDir string) (ArchiveManifest, error) {
 	return m, nil
 }
 
+// CheckArchiveManifestWritable verifies archive.json parses cleanly before accepting mutations (SCHEMA.md §6).
+func CheckArchiveManifestWritable(archiveDir string) error {
+	raw, err := os.ReadFile(filepath.Join(archiveDir, "archive.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: archive.json", ErrReadOnlyCatalog)
+	}
+	var m ArchiveManifest
+	if pc, _ := ParseCatalogJSON(raw, &m); pc != ParseCaseValid {
+		return fmt.Errorf("%w: archive.json", ErrReadOnlyCatalog)
+	}
+	return nil
+}
+
 // UpdateArchiveMemberOnDisk performs a disk-canonical read-modify-write of
 // archive.json to upsert a member without overwriting unrelated adapters or members.
 func UpdateArchiveMemberOnDisk(locker *EntryLocker, archiveDir, username, role string) error {
@@ -42,8 +58,8 @@ func UpdateArchiveMemberOnDisk(locker *EntryLocker, archiveDir, username, role s
 		return err
 	}
 	var m ArchiveManifest
-	if err := DecodeJSONUseNumber(raw, &m); err != nil {
-		return fmt.Errorf("parse archive.json: %w", err)
+	if pc, _ := ParseCatalogJSON(raw, &m); pc != ParseCaseValid {
+		return fmt.Errorf("%w: archive.json", ErrReadOnlyCatalog)
 	}
 	var curRaw map[string]any
 	_ = DecodeJSONUseNumber(raw, &curRaw)
@@ -88,8 +104,8 @@ func readEntitiesFileWithRaw(path string) (EntitiesFile, map[string]any, error) 
 	if err != nil {
 		return empty, nil, err
 	}
-	if err := DecodeJSONUseNumber(raw, &empty); err != nil {
-		return empty, nil, err
+	if pc, _ := ParseCatalogJSON(raw, &empty); pc != ParseCaseValid {
+		return empty, nil, fmt.Errorf("%w: entities.json", ErrReadOnlyCatalog)
 	}
 	var curRaw map[string]any
 	_ = DecodeJSONUseNumber(raw, &curRaw)
@@ -142,7 +158,7 @@ func AddEntityOnDisk(locker *EntryLocker, archiveDir string, ent EntityManifest)
 	path := entitiesFilePath(archiveDir, ent.Visibility, owner)
 	ef, curRaw, err := readEntitiesFileWithRaw(path)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
+		return err
 	}
 	if ent.Extensions == nil {
 		ent.Extensions = map[string]any{}
@@ -167,7 +183,7 @@ func AddEntityLinkOnDisk(locker *EntryLocker, archiveDir, privateOwner string, e
 	path := entitiesFilePath(archiveDir, vis, privateOwner)
 	ef, curRaw, err := readEntitiesFileWithRaw(path)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
+		return err
 	}
 	ef.EntityLinks = append(ef.EntityLinks, el)
 	return writeEntitiesFilePreservingUnknown(path, curRaw, ef)
@@ -185,7 +201,7 @@ func AddSharedEventOnDisk(locker *EntryLocker, archiveDir string, ev SharedEvent
 	path := entitiesFilePath(archiveDir, ev.Visibility, owner)
 	ef, curRaw, err := readEntitiesFileWithRaw(path)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
+		return err
 	}
 	if ev.Links == nil {
 		ev.Links = []RecordLink{}
@@ -258,9 +274,9 @@ func RemoveSharedEventOnDisk(locker *EntryLocker, archiveDir, visibility, ownerU
 	return writeEntitiesFilePreservingUnknown(path, curRaw, ef)
 }
 
-// PromoteEntityOnDisk moves entityID from private/<owner>/entities.json into
-// <archiveDir>/entities.json, rewriting private/<owner>/entities.json even when
-// empty (Must-Fix #7) and preserving all unrelated records and links.
+// PromoteEntityOnDisk moves ONLY entityID from private/<owner>/entities.json into
+// <archiveDir>/entities.json; entity links created while private remain in
+// private/<owner>/entities.json until promoted explicitly (INVARIANTS rule 11 / R4-P3).
 func PromoteEntityOnDisk(locker *EntryLocker, archiveDir, ownerUsername, entityID string) error {
 	if locker != nil {
 		defer locker.LockArchive(archiveDir)()
@@ -279,7 +295,6 @@ func PromoteEntityOnDisk(locker *EntryLocker, archiveDir, ownerUsername, entityI
 
 	var promoted *EntityManifest
 	keptEnts := make([]EntityManifest, 0, len(privEF.Entities))
-	privSet := map[string]bool{}
 	for _, ent := range privEF.Entities {
 		if ent.ID == entityID {
 			copyEnt := ent
@@ -287,25 +302,55 @@ func PromoteEntityOnDisk(locker *EntryLocker, archiveDir, ownerUsername, entityI
 			promoted = &copyEnt
 		} else {
 			keptEnts = append(keptEnts, ent)
-			privSet[ent.ID] = true
 		}
 	}
 	if promoted == nil {
 		return fmt.Errorf("%w: private entity %s", ErrNotFound, entityID)
 	}
 	privEF.Entities = keptEnts
+	archEF.Entities = append(archEF.Entities, *promoted)
+	archRawMap = carryPromotedRawArrayItem(archRawMap, privRawMap, "entities", entityID)
 
+	if err := writeEntitiesFilePreservingUnknown(archPath, archRawMap, archEF); err != nil {
+		return err
+	}
+	return writeEntitiesFilePreservingUnknown(privPath, privRawMap, privEF)
+}
+
+// PromoteEntityLinkOnDisk moves a single entity_link from private/<owner>/entities.json
+// into <archiveDir>/entities.json (INVARIANTS rule 11 / R4-P3).
+func PromoteEntityLinkOnDisk(locker *EntryLocker, archiveDir, ownerUsername, linkID string) error {
+	if locker != nil {
+		defer locker.LockArchive(archiveDir)()
+	}
+	privPath := entitiesFilePath(archiveDir, "private", ownerUsername)
+	archPath := entitiesFilePath(archiveDir, "archive", "")
+
+	privEF, privRawMap, err := readEntitiesFileWithRaw(privPath)
+	if err != nil {
+		return err
+	}
+	archEF, archRawMap, err := readEntitiesFileWithRaw(archPath)
+	if err != nil {
+		return err
+	}
+
+	var promoted *EntityLinkManifest
 	keptLinks := make([]EntityLinkManifest, 0, len(privEF.EntityLinks))
 	for _, el := range privEF.EntityLinks {
-		if !privSet[el.FromEntityID] && !privSet[el.ToEntityID] {
-			archEF.EntityLinks = append(archEF.EntityLinks, el)
+		if el.ID == linkID {
+			copyEl := el
+			promoted = &copyEl
 		} else {
 			keptLinks = append(keptLinks, el)
 		}
 	}
+	if promoted == nil {
+		return fmt.Errorf("%w: private entity_link %s", ErrNotFound, linkID)
+	}
 	privEF.EntityLinks = keptLinks
-	archEF.Entities = append(archEF.Entities, *promoted)
-	archRawMap = carryPromotedRawArrayItem(archRawMap, privRawMap, "entities", entityID)
+	archEF.EntityLinks = append(archEF.EntityLinks, *promoted)
+	archRawMap = carryPromotedRawArrayItem(archRawMap, privRawMap, "entity_links", linkID)
 
 	if err := writeEntitiesFilePreservingUnknown(archPath, archRawMap, archEF); err != nil {
 		return err
@@ -395,6 +440,10 @@ func DeduplicatePromotedCatalogOnDisk(locker *EntryLocker, archiveDir string) ([
 	for _, ev := range archEF.SharedEvents {
 		archEvs[ev.ID] = true
 	}
+	archLinks := make(map[string]bool, len(archEF.EntityLinks))
+	for _, el := range archEF.EntityLinks {
+		archLinks[el.ID] = true
+	}
 
 	var warnings []string
 	privRoot := filepath.Join(archiveDir, "private")
@@ -408,7 +457,7 @@ func DeduplicatePromotedCatalogOnDisk(locker *EntryLocker, archiveDir string) ([
 		}
 		privPath := filepath.Join(privRoot, pu.Name(), "entities.json")
 		privEF, privRaw, rErr := readEntitiesFileWithRaw(privPath)
-		if rErr != nil || (len(privEF.Entities) == 0 && len(privEF.SharedEvents) == 0) {
+		if rErr != nil || (len(privEF.Entities) == 0 && len(privEF.SharedEvents) == 0 && len(privEF.EntityLinks) == 0) {
 			continue
 		}
 		changed := false
@@ -430,9 +479,19 @@ func DeduplicatePromotedCatalogOnDisk(locker *EntryLocker, archiveDir string) ([
 			}
 			keptEvs = append(keptEvs, ev)
 		}
+		keptLinks := make([]EntityLinkManifest, 0, len(privEF.EntityLinks))
+		for _, el := range privEF.EntityLinks {
+			if archLinks[el.ID] {
+				changed = true
+				warnings = append(warnings, fmt.Sprintf("pruned mid-promote duplicate entity_link %s from private/%s/entities.json", el.ID, pu.Name()))
+				continue
+			}
+			keptLinks = append(keptLinks, el)
+		}
 		if changed {
 			privEF.Entities = keptEnts
 			privEF.SharedEvents = keptEvs
+			privEF.EntityLinks = keptLinks
 			if wErr := writeEntitiesFilePreservingUnknown(privPath, privRaw, privEF); wErr != nil {
 				return warnings, wErr
 			}

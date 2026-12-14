@@ -210,8 +210,9 @@ func TestRereviewC5AndC7AndC9_ErrorsLiveMediaRevisionsPinsAndNarrowing(t *testin
 		"media": []map[string]any{{"id": medID, "role": "primary", "origin": "immich", "external_ref": "immich:99", "mime": "image/jpeg", "bytes": 100, "sha256": strings.Repeat("e", 64)}},
 	})
 	eID := eRes["id"].(string)
+	serverMedID := eRes["media"].([]any)[0].(map[string]any)["id"].(string)
 	var liveMedCnt int
-	_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM media_assets WHERE id = ?`, medID).Scan(&liveMedCnt)
+	_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM media_assets WHERE id = ?`, serverMedID).Scan(&liveMedCnt)
 	if liveMedCnt != 1 {
 		t.Fatalf("C7 live POST did not populate media_assets! count=%d", liveMedCnt)
 	}
@@ -289,10 +290,16 @@ func TestRereviewC10_NullSessionExpiryBacklinkScopeAndNostrUserEmailInvite(t *te
 	doJSON(t, client, "POST", ts.URL+"/api/v1/archives", sess.Token, map[string]any{"slug": "work", "kind": "personal"})
 	_, invRes := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/work/invitations", sess.Token, map[string]any{"role": "contributor", "email": "bobnostr@example.com"})
 
-	evProof := signEventForURL(t, bobSK, ts.URL+"/api/v1/invitations/accept", "POST", "")
-	if cAcc2, rAcc2 := doJSON(t, client, "POST", ts.URL+"/api/v1/invitations/accept", "", map[string]any{
-		"token": invRes["token"].(string), "auth_event": evProof,
-	}); cAcc2 != 201 {
-		t.Fatalf("C10 existing Nostr-only user accepting email invite expected 201, got %d (%+v)", cAcc2, rAcc2)
+	// Anonymous email invite matching verified Nostr user must fail 401 (R4-A1), while signed-in user accepts 200.
+	if cAnon, _ := doJSON(t, client, "POST", ts.URL+"/api/v1/invitations/accept", "", map[string]any{
+		"token": invRes["token"].(string),
+	}); cAnon != 401 {
+		t.Fatalf("R4-A1 anonymous email invite for existing verified user expected 401, got %d", cAnon)
+	}
+	bobTok := acc["session"].(map[string]any)["token"].(string)
+	if cAcc2, rAcc2 := doJSON(t, client, "POST", ts.URL+"/api/v1/invitations/accept", bobTok, map[string]any{
+		"token": invRes["token"].(string),
+	}); cAcc2 != 200 {
+		t.Fatalf("C10 existing Nostr-only user accepting email invite signed in expected 200, got %d (%+v)", cAcc2, rAcc2)
 	}
 }

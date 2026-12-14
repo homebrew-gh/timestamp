@@ -16,14 +16,41 @@ const (
 	rateLimiterSweepInterval = 10 * time.Second
 )
 
+type rateEntry struct {
+	ts  time.Time
+	exp time.Time
+}
+
 type rateLimiter struct {
 	mu        sync.Mutex
-	buckets   map[string][]time.Time
+	buckets   map[string][]rateEntry
+	bounded   bool
+	maxKeys   int
 	lastSweep time.Time
 }
 
 func newRateLimiter() *rateLimiter {
-	return &rateLimiter{buckets: make(map[string][]time.Time)}
+	return &rateLimiter{
+		buckets: make(map[string][]rateEntry),
+		bounded: true,
+		maxKeys: rateLimiterMaxKeys,
+	}
+}
+
+func newUnboundedRateLimiter() *rateLimiter {
+	return &rateLimiter{
+		buckets: make(map[string][]rateEntry),
+		bounded: false,
+	}
+}
+
+func (rl *rateLimiter) SetMaxKeys(n int) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if n < 0 {
+		n = 0
+	}
+	rl.maxKeys = n
 }
 
 // Allow checks and records an event under key within window using a sliding window.
@@ -40,33 +67,107 @@ func (rl *rateLimiter) Reserve(key string, now time.Time, limit int, window time
 	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	rl.maybeSweepLocked(now, window)
+	rl.maybeSweepLocked(now)
 
-	kept := rl.pruneKeyLocked(key, now.Add(-window))
+	kept, existed := rl.pruneKeyLocked(key, now)
+	if !existed && rl.bounded && rl.maxKeys > 0 && len(rl.buckets) >= rl.maxKeys {
+		rl.sweepLocked(now)
+		if len(rl.buckets) >= rl.maxKeys {
+			return time.Time{}, false
+		}
+	}
 	if len(kept) >= limit {
 		rl.buckets[key] = kept
 		return time.Time{}, false
 	}
-	kept = append(kept, now)
+	kept = append(kept, rateEntry{ts: now, exp: now.Add(window)})
 	rl.buckets[key] = kept
-	rl.capBucketsLocked(key)
 	return now, true
 }
 
-// Release removes a single matching reservation timestamp previously returned by Reserve
-// (used when a credential check succeeds or aborts with 503 ErrServiceBusy).
+// ReserveTwo atomically checks and reserves slots in two keys under one lock.
+func (rl *rateLimiter) ReserveTwo(k1 string, lim1 int, w1 time.Duration, k2 string, lim2 int, w2 time.Duration, now time.Time) (t1, t2 time.Time, ok bool) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.maybeSweepLocked(now)
+
+	var kept1, kept2 []rateEntry
+	if lim1 > 0 && k1 != "" {
+		var ex1 bool
+		kept1, ex1 = rl.pruneKeyLocked(k1, now)
+		if !ex1 && rl.bounded && rl.maxKeys > 0 && len(rl.buckets) >= rl.maxKeys {
+			rl.sweepLocked(now)
+			if len(rl.buckets) >= rl.maxKeys {
+				return time.Time{}, time.Time{}, false
+			}
+		}
+		if len(kept1) >= lim1 {
+			rl.buckets[k1] = kept1
+			return time.Time{}, time.Time{}, false
+		}
+	}
+	if lim2 > 0 && k2 != "" {
+		var ex2 bool
+		kept2, ex2 = rl.pruneKeyLocked(k2, now)
+		extra := 0
+		if lim1 > 0 && k1 != "" && k1 != k2 && rl.buckets[k1] == nil {
+			extra = 1
+		}
+		if !ex2 && rl.bounded && rl.maxKeys > 0 && len(rl.buckets)+extra >= rl.maxKeys {
+			rl.sweepLocked(now)
+			if len(rl.buckets)+extra >= rl.maxKeys {
+				return time.Time{}, time.Time{}, false
+			}
+		}
+		if len(kept2) >= lim2 {
+			if len(kept1) > 0 {
+				rl.buckets[k1] = kept1
+			}
+			rl.buckets[k2] = kept2
+			return time.Time{}, time.Time{}, false
+		}
+	}
+	if lim1 > 0 && k1 != "" {
+		kept1 = append(kept1, rateEntry{ts: now, exp: now.Add(w1)})
+		rl.buckets[k1] = kept1
+		t1 = now
+	}
+	if lim2 > 0 && k2 != "" {
+		kept2 = append(kept2, rateEntry{ts: now, exp: now.Add(w2)})
+		rl.buckets[k2] = kept2
+		t2 = now
+	}
+	return t1, t2, true
+}
+
+// Release removes a single matching reservation timestamp previously returned by Reserve.
 func (rl *rateLimiter) Release(key string, token time.Time) {
-	if token.IsZero() {
+	if token.IsZero() || key == "" {
 		return
 	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	rl.releaseLocked(key, token)
+}
+
+func (rl *rateLimiter) ReleaseTwo(k1 string, t1 time.Time, k2 string, t2 time.Time) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if !t1.IsZero() && k1 != "" {
+		rl.releaseLocked(k1, t1)
+	}
+	if !t2.IsZero() && k2 != "" {
+		rl.releaseLocked(k2, t2)
+	}
+}
+
+func (rl *rateLimiter) releaseLocked(key string, token time.Time) {
 	arr := rl.buckets[key]
 	if len(arr) == 0 {
 		return
 	}
 	for i := len(arr) - 1; i >= 0; i-- {
-		if arr[i].Equal(token) {
+		if arr[i].ts.Equal(token) {
 			arr = append(arr[:i], arr[i+1:]...)
 			break
 		}
@@ -78,17 +179,16 @@ func (rl *rateLimiter) Release(key string, token time.Time) {
 	}
 }
 
-// Check returns true if key currently has fewer than limit events inside window,
-// without recording an event.
-func (rl *rateLimiter) Check(key string, now time.Time, limit int, window time.Duration) bool {
+// Check returns true if key currently has fewer than limit live events, without recording.
+func (rl *rateLimiter) Check(key string, now time.Time, limit int, _ time.Duration) bool {
 	if limit <= 0 {
 		return true
 	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	rl.maybeSweepLocked(now, window)
+	rl.maybeSweepLocked(now)
 
-	kept := rl.pruneKeyLocked(key, now.Add(-window))
+	kept, _ := rl.pruneKeyLocked(key, now)
 	if len(kept) == 0 {
 		delete(rl.buckets, key)
 		return true
@@ -101,19 +201,24 @@ func (rl *rateLimiter) Check(key string, now time.Time, limit int, window time.D
 func (rl *rateLimiter) Record(key string, now time.Time, window time.Duration) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	rl.maybeSweepLocked(now, window)
+	rl.maybeSweepLocked(now)
 
-	kept := rl.pruneKeyLocked(key, now.Add(-window))
-	kept = append(kept, now)
+	kept, existed := rl.pruneKeyLocked(key, now)
+	if !existed && rl.bounded && rl.maxKeys > 0 && len(rl.buckets) >= rl.maxKeys {
+		rl.sweepLocked(now)
+		if len(rl.buckets) >= rl.maxKeys {
+			return
+		}
+	}
+	kept = append(kept, rateEntry{ts: now, exp: now.Add(window)})
 	rl.buckets[key] = kept
-	rl.capBucketsLocked(key)
 }
 
-// Sweep removes all empty/expired buckets relative to now-window.
-func (rl *rateLimiter) Sweep(now time.Time, window time.Duration) {
+// Sweep removes all empty/expired buckets relative to now.
+func (rl *rateLimiter) Sweep(now time.Time, _ time.Duration) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	rl.sweepLocked(now, window)
+	rl.sweepLocked(now)
 }
 
 // Len returns the number of keys currently retained in the limiter (for tests).
@@ -123,53 +228,35 @@ func (rl *rateLimiter) Len() int {
 	return len(rl.buckets)
 }
 
-func (rl *rateLimiter) pruneKeyLocked(key string, cutoff time.Time) []time.Time {
-	prev := rl.buckets[key]
-	if len(prev) == 0 {
-		return nil
+func (rl *rateLimiter) pruneKeyLocked(key string, now time.Time) ([]rateEntry, bool) {
+	prev, existed := rl.buckets[key]
+	if !existed || len(prev) == 0 {
+		return nil, existed
 	}
 	kept := prev[:0]
-	for _, ts := range prev {
-		if ts.After(cutoff) {
-			kept = append(kept, ts)
+	for _, ent := range prev {
+		if ent.exp.After(now) {
+			kept = append(kept, ent)
 		}
 	}
-	return kept
+	return kept, true
 }
 
-func (rl *rateLimiter) maybeSweepLocked(now time.Time, window time.Duration) {
+func (rl *rateLimiter) maybeSweepLocked(now time.Time) {
 	if rl.lastSweep.IsZero() {
 		rl.lastSweep = now
 		return
 	}
 	// Sweep only on a timer (never scanning large maps on every request: R3-N13).
 	if now.Sub(rl.lastSweep) >= rateLimiterSweepInterval {
-		rl.sweepLocked(now, window)
+		rl.sweepLocked(now)
 	}
 }
 
-func (rl *rateLimiter) capBucketsLocked(keepKey string) {
-	if len(rl.buckets) <= rateLimiterMaxKeys {
-		return
-	}
-	removed := 0
-	for k := range rl.buckets {
-		if k == keepKey {
-			continue
-		}
-		delete(rl.buckets, k)
-		removed++
-		if len(rl.buckets) <= rateLimiterMaxKeys || removed >= 8 {
-			break
-		}
-	}
-}
-
-func (rl *rateLimiter) sweepLocked(now time.Time, window time.Duration) {
+func (rl *rateLimiter) sweepLocked(now time.Time) {
 	rl.lastSweep = now
-	cutoff := now.Add(-window)
 	for k := range rl.buckets {
-		kept := rl.pruneKeyLocked(k, cutoff)
+		kept, _ := rl.pruneKeyLocked(k, now)
 		if len(kept) == 0 {
 			delete(rl.buckets, k)
 		} else {

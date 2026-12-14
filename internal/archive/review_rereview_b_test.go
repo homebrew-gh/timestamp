@@ -165,11 +165,11 @@ func TestRereviewB7_ForgivingReindexKeepsCurrentOnBadRevisionV2NullTZMissingArch
 	if draftCnt != 1 {
 		t.Fatalf("missing archive.json wiped draft d-1! count=%d", draftCnt)
 	}
-	if _, err := os.Stat(badRevPath); !os.IsNotExist(err) {
-		t.Fatalf("expected corrupt revision quarantined away from %s", badRevPath)
+	if _, err := os.Stat(badRevPath); err != nil {
+		t.Fatalf("expected corrupt revision left in place on disk at %s: %v", badRevPath, err)
 	}
 	qMatches, _ := filepath.Glob(filepath.Join(dataDir, "quarantine", "*"))
 	if len(qMatches) == 0 {
-		t.Fatalf("expected quarantined file in %s/quarantine", dataDir)
+		t.Fatalf("expected quarantine copy in %s/quarantine", dataDir)
 	}
 }

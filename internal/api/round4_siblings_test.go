@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/homebrew-gh/timestamp/internal/archive"
+	"github.com/homebrew-gh/timestamp/internal/auth"
 	"github.com/homebrew-gh/timestamp/internal/db"
 	"github.com/nbd-wtf/go-nostr"
 )
@@ -96,15 +97,15 @@ func TestRound4Siblings_PromoteEntityExternalIDIsolation(t *testing.T) {
 		t.Fatalf("[R3-L-conflict] non-revision conflict used revision wording: %v", promRes["error"])
 	}
 
-	// Alex has a private entity with the SAME external_id: promoting Alex's must succeed (Rule 10: no cross-owner block)!
+	// Alex has a private entity with the SAME archive external_id: promoting Alex's converges/conflicts per R4-S6b (409 conflict + existing_id).
 	cAP, alexPriv := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entities", alexTok, map[string]any{
 		"name": "Alex Private", "visibility": "private", "external_id": "dup:ext",
 	})
 	if cAP != 201 {
 		t.Fatalf("alex private entity: %d %+v", cAP, alexPriv)
 	}
-	if cAProm, rAProm := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entities/"+alexPriv["id"].(string)+"/make-archive-wide", alexTok, nil); cAProm != 200 {
-		t.Fatalf("[R3-N10 sibling] alex promote same external_id as sam blocked: %d %+v", cAProm, rAProm)
+	if cAProm, rAProm := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entities/"+alexPriv["id"].(string)+"/make-archive-wide", alexTok, nil); cAProm != 409 || rAProm["existing_id"] == "" {
+		t.Fatalf("[R4-S6b] alex promote colliding archive external_id expected 409 with existing_id, got %d %+v", cAProm, rAProm)
 	}
 	_ = h
 }
@@ -137,7 +138,7 @@ func TestRound4Siblings_StepUpClearEmailAndPasswordKeyRemoval(t *testing.T) {
 		t.Fatalf("[R3-N5 sibling] DELETE key without step-up expected 403, got %d", c)
 	}
 
-	// DELETE with X-Current-Password header succeeds 204.
+	// X-Current-Password header is NOT accepted (SM 1 & 3); returns 403 step-up required.
 	reqHdr, _ := http.NewRequest("DELETE", ts.URL+"/api/v1/me/nostr-keys/"+pk2, nil)
 	reqHdr.Header.Set("Authorization", "Bearer "+sess.Token)
 	reqHdr.Header.Set("X-Current-Password", "sam-password-123")
@@ -146,8 +147,12 @@ func TestRound4Siblings_StepUpClearEmailAndPasswordKeyRemoval(t *testing.T) {
 		t.Fatalf("delete key with header: %v", err)
 	}
 	respHdr.Body.Close()
-	if respHdr.StatusCode != 204 {
-		t.Fatalf("[R3-N5 sibling] DELETE key with X-Current-Password expected 204, got %d", respHdr.StatusCode)
+	if respHdr.StatusCode != 403 {
+		t.Fatalf("[R4-A3] DELETE key with X-Current-Password expected 403, got %d", respHdr.StatusCode)
+	}
+	// JSON body current_password succeeds 204.
+	if cDel, rDel := doJSON(t, client, "DELETE", ts.URL+"/api/v1/me/nostr-keys/"+pk2, sess.Token, map[string]any{"current_password": "sam-password-123"}); cDel != 204 {
+		t.Fatalf("[R3-N5 sibling] DELETE key with JSON current_password expected 204, got %d %+v", cDel, rDel)
 	}
 	_ = h
 }
@@ -162,7 +167,7 @@ func TestRound4Siblings_KnownDeviceCookieRule17AndLoopbackOriginCSRF(t *testing.
 
 	// 1. CSRF allows http://localhost:8765 <-> http://127.0.0.1:8765, rejects mismatched port/host/scheme.
 	loginWithOrigin := func(origin, xff string, cookies ...*http.Cookie) (*http.Response, map[string]any) {
-		b, _ := json.Marshal(map[string]any{"identifier": "sam", "password": "sam-password-123"})
+		b, _ := json.Marshal(map[string]any{"identifier": "sam", "password": "sam-password-123", "remember_device": true})
 		req, _ := http.NewRequest("POST", ts.URL+"/api/v1/auth/login", bytes.NewReader(b))
 		req.Header.Set("Content-Type", "application/json")
 		if origin != "" {
@@ -196,12 +201,12 @@ func TestRound4Siblings_KnownDeviceCookieRule17AndLoopbackOriginCSRF(t *testing.
 	}
 	var devCookie *http.Cookie
 	for _, ck := range rOwner.Cookies() {
-		if ck.Name == deviceCookieName {
+		if ck.Name == auth.DeviceCookieName {
 			devCookie = ck
 		}
 	}
 	if devCookie == nil {
-		t.Fatalf("[R3-N12 sibling] expected %s cookie set on login", deviceCookieName)
+		t.Fatalf("[R3-N12 sibling] expected %s cookie set on login", auth.DeviceCookieName)
 	}
 
 	// Verify NIP-98 u tag still rejects localhost when PublicURL is 127.0.0.1:8765 (Rule 16 exact binding)!

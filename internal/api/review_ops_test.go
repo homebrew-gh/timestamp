@@ -409,7 +409,8 @@ func TestMustFix20_KeyRevocationAndPasswordChangeRevokeAccess(t *testing.T) {
 	alexID := alexProf["id"].(string)
 
 	code, _ = doJSON(t, client, "POST", ts.URL+"/api/v1/admin/users/"+alexID+"/reset-password", pwSessTok, map[string]any{
-		"password": "admin-reset-pass-789",
+		"password":         "admin-reset-pass-789",
+		"current_password": "new-sam-password-456",
 	})
 	if code != 200 {
 		t.Fatalf("admin reset-password: %d", code)

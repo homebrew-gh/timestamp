@@ -129,9 +129,10 @@ func RelSlash(baseDir, targetPath string) (string, error) {
 	return filepath.ToSlash(rel), nil
 }
 
-// QuarantineFile moves a corrupt or malformed file into <dataDir>/quarantine/
-// preserving its archive-relative structure so bad files are never silently lost.
-// Directory mode is 0700 and quarantined files are 0600 (R3-L-quarantine-perms).
+// QuarantineFile COPIES an unparseable JSON file into <dataDir>/quarantine/
+// preserving its archive-relative structure so corrupt inputs are preserved for
+// inspection without ever moving or deleting files in archives/ (SCHEMA.md §6).
+// Directory mode is 0700 and quarantined files are 0600.
 func QuarantineFile(dataDir, badPath string) (string, error) {
 	qDir := filepath.Join(dataDir, "quarantine")
 	if err := os.MkdirAll(qDir, 0o700); err != nil {
@@ -144,7 +145,7 @@ func QuarantineFile(dataDir, badPath string) (string, error) {
 	}
 	safeName := strings.ReplaceAll(rel, "/", "__")
 	dest := filepath.Join(qDir, fmt.Sprintf("%s_%s", time.Now().UTC().Format("20060102T150405.000000000Z"), safeName))
-	if err := os.Rename(badPath, dest); err != nil {
+	if err := CopyFileAtomic(badPath, dest, 0o600); err != nil {
 		return "", err
 	}
 	_ = os.Chmod(dest, 0o600)

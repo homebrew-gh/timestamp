@@ -18,6 +18,8 @@ var (
 	ErrNotFound           = errors.New("not found")
 	ErrInvalid            = errors.New("invalid manifest")
 	ErrUnsupportedVersion = errors.New("unsupported schema version")
+	ErrReadOnlyEntry      = errors.New("read-only: written by a newer or unknown format")
+	ErrReadOnlyCatalog    = errors.New("read-only catalog")
 )
 
 const archiveReadmeText = `# TimeStamp Archive (Plain-Folder Format v0.1)
@@ -204,12 +206,19 @@ func ReviseEntry(entryDir string, next EntryManifest, expectedRevision int) (str
 	if err := DecodeJSONUseNumber(curBytes, &curRaw); err != nil {
 		return "", fmt.Errorf("parse current raw entry.json: %w", err)
 	}
+	parsedCur := ParseEntryForIndex(curBytes)
+	if parsedCur.Case == ParseCaseUnparseable || parsedCur.Case == ParseCaseNoIdentity {
+		return "", fmt.Errorf("%w: unreadable entry.json", ErrInvalid)
+	}
+	if parsedCur.ReadOnly {
+		return "", ErrReadOnlyEntry
+	}
 	var cur EntryManifest
 	if err := DecodeJSONUseNumber(curBytes, &cur); err != nil {
-		return "", fmt.Errorf("parse current entry.json: %w", err)
+		return "", ErrReadOnlyEntry
 	}
 	if cur.SchemaVersion > MaxSupportedSchemaVersion || cur.SchemaVersion < 1 {
-		return "", fmt.Errorf("%w: cannot revise schema_version %d", ErrUnsupportedVersion, cur.SchemaVersion)
+		return "", ErrReadOnlyEntry
 	}
 	if cur.Revision.Version != expectedRevision {
 		return "", fmt.Errorf("%w: expected revision %d, current is %d", ErrConflict, expectedRevision, cur.Revision.Version)
@@ -411,9 +420,19 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 		}
 		return "", EntryManifest{}, "", err
 	}
+	parsedSrc := ParseEntryForIndex(srcBytes)
+	if parsedSrc.Case == ParseCaseUnparseable || parsedSrc.Case == ParseCaseNoIdentity {
+		return "", EntryManifest{}, "", fmt.Errorf("%w: unreadable source entry.json", ErrInvalid)
+	}
+	if parsedSrc.ReadOnly {
+		return "", EntryManifest{}, "", ErrReadOnlyEntry
+	}
 	var src EntryManifest
 	if err := DecodeJSONUseNumber(srcBytes, &src); err != nil {
-		return "", EntryManifest{}, "", fmt.Errorf("parse source entry.json: %w", err)
+		return "", EntryManifest{}, "", ErrReadOnlyEntry
+	}
+	if src.Encryption != nil && src.Encryption.Mode != "" && src.Encryption.Mode != "none" {
+		return "", EntryManifest{}, "", fmt.Errorf("%w: encrypted entries cannot be shared in Phase 1", ErrInvalid)
 	}
 	srcSHA := SHA256Bytes(srcBytes)
 
@@ -447,20 +466,9 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 	}
 	copied.AuthorEntityID, copied.EntityIDs, copied.SharedEventID, copied.Links = filterSharedMetadata(src, opts)
 
-	// Assign fresh media IDs so SQLite media_assets.id primary keys never collide.
-	bucket, err := VisibilityBucketDir(archiveDir, copied.Visibility, copied.OwnerUsername)
-	if err != nil {
-		return "", EntryManifest{}, "", err
-	}
-	year := entryYear(copied.Times.DateAbout.DateSort)
-	destDir := filepath.Join(bucket, year, EntryFolderName(copied.Times.DateAbout.DateSort, copied.ID))
-	if err := os.MkdirAll(filepath.Join(destDir, "revisions"), 0o755); err != nil {
-		return "", EntryManifest{}, "", err
-	}
-
 	var srcState EntryState
 	if rawSt, err := os.ReadFile(filepath.Join(srcDir, "entry.state.json")); err == nil {
-		_ = json.Unmarshal(rawSt, &srcState)
+		_ = DecodeJSONUseNumber(rawSt, &srcState)
 	}
 	destState := EntryState{
 		EntryID:     copied.ID,
@@ -469,8 +477,30 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 		WorldPins:   []WorldPin{},
 	}
 
+	// Build copied media metadata and validate local source paths BEFORE touching destDir (R4-S3).
+	type mediaCopyPlan struct {
+		srcOrig  string
+		destRel  string
+		destOrig string
+	}
+	var plans []mediaCopyPlan
+	var inheritedLegacy []MediaManifest
 	newMedia := make([]MediaManifest, 0, len(src.Media))
 	newCorrections := map[string]string{}
+
+	bucket, err := VisibilityBucketDir(archiveDir, copied.Visibility, copied.OwnerUsername)
+	if err != nil {
+		return "", EntryManifest{}, "", err
+	}
+	if err := ValidateDateYYYYMMDD(copied.Times.DateAbout.DateSort); err != nil {
+		return "", EntryManifest{}, "", err
+	}
+	year := entryYear(copied.Times.DateAbout.DateSort)
+	destDir, err := SafeJoinInside(bucket, filepath.Join(year, EntryFolderName(copied.Times.DateAbout.DateSort, copied.ID)))
+	if err != nil {
+		return "", EntryManifest{}, "", err
+	}
+
 	for _, m := range src.Media {
 		mUUID, err := uuid.NewV7()
 		if err != nil {
@@ -483,10 +513,13 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 
 		nm := m
 		nm.ID = newMID
-		if m.Origin == "local" && m.OriginalRelpath != nil {
+		if m.Origin == "local" && m.OriginalRelpath != nil && strings.TrimSpace(*m.OriginalRelpath) != "" {
 			srcOrig, err := SafeJoinInside(srcDir, *m.OriginalRelpath)
 			if err != nil {
 				return "", EntryManifest{}, "", err
+			}
+			if _, statErr := os.Stat(srcOrig); statErr != nil {
+				return "", EntryManifest{}, "", fmt.Errorf("%w: missing local media %s", ErrInvalid, *m.OriginalRelpath)
 			}
 			baseName := filepath.Base(srcOrig)
 			rel := filepath.ToSlash(filepath.Join("media", newMID, baseName))
@@ -494,10 +527,12 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 			if err != nil {
 				return "", EntryManifest{}, "", err
 			}
-			if err := LinkOrCopy(srcOrig, destOrig); err != nil {
-				return "", EntryManifest{}, "", fmt.Errorf("copy/link media %s: %w", m.ID, err)
-			}
+			plans = append(plans, mediaCopyPlan{srcOrig: srcOrig, destRel: rel, destOrig: destOrig})
 			nm.OriginalRelpath = &rel
+		}
+		if (m.Origin == "immich" && (m.ExternalRef == nil || strings.TrimSpace(*m.ExternalRef) == "")) ||
+			(m.Origin == "local" && (m.OriginalRelpath == nil || strings.TrimSpace(*m.OriginalRelpath) == "")) {
+			inheritedLegacy = append(inheritedLegacy, nm)
 		}
 		newMedia = append(newMedia, nm)
 
@@ -515,7 +550,10 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 	}
 
 	normalizeEntryManifest(&copied)
-	if err := ValidateEntryManifest(&copied); err != nil {
+	if err := validateEntryBasics(&copied); err != nil {
+		return "", EntryManifest{}, "", err
+	}
+	if err := ValidateEntryManifestForRevise(&copied, inheritedLegacy); err != nil {
 		return "", EntryManifest{}, "", err
 	}
 	rawCopied, err := MarshalCanonical(copied)
@@ -523,48 +561,81 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 		return "", EntryManifest{}, "", err
 	}
 	copiedSHA := SHA256Bytes(rawCopied)
-	if err := WriteFileAtomic(filepath.Join(destDir, "entry.json"), rawCopied, 0o644); err != nil {
-		return "", EntryManifest{}, "", err
-	}
-
 	normalizeEntryState(&destState, copied.ID, 1, copiedSHA)
 	rawState, err := MarshalCanonical(destState)
 	if err != nil {
 		return "", EntryManifest{}, "", err
 	}
+
+	// Only now create destDir; clean it up completely on ANY later failure.
+	if err := os.MkdirAll(filepath.Join(destDir, "revisions"), 0o755); err != nil {
+		return "", EntryManifest{}, "", err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(destDir)
+		}
+	}()
+
+	for _, pl := range plans {
+		if err := LinkOrCopy(pl.srcOrig, pl.destOrig); err != nil {
+			return "", EntryManifest{}, "", fmt.Errorf("copy/link media %s: %w", pl.destRel, err)
+		}
+	}
+	if err := WriteFileAtomic(filepath.Join(destDir, "entry.json"), rawCopied, 0o644); err != nil {
+		return "", EntryManifest{}, "", err
+	}
 	if err := WriteFileAtomic(filepath.Join(destDir, "entry.state.json"), rawState, 0o644); err != nil {
 		return "", EntryManifest{}, "", err
 	}
-
+	committed = true
 	return destDir, copied, copiedSHA, nil
 }
 
 // ReviseSharedCopy updates an existing shared entry directory on disk with the latest
-// sanitized snapshot from srcDir via ReviseEntry, avoiding duplicate family entries.
-func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts ShareOptions) (EntryManifest, string, error) {
+// sanitized snapshot from srcDir via ReviseEntry, returning an EntryDirSnapshot for DB rollback (R4-S12).
+func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts ShareOptions) (EntryManifest, string, *EntryDirSnapshot, error) {
 	srcBytes, err := os.ReadFile(filepath.Join(srcDir, "entry.json"))
 	if err != nil {
-		return EntryManifest{}, "", err
+		return EntryManifest{}, "", nil, err
+	}
+	parsedSrc := ParseEntryForIndex(srcBytes)
+	if parsedSrc.Case == ParseCaseUnparseable || parsedSrc.Case == ParseCaseNoIdentity {
+		return EntryManifest{}, "", nil, fmt.Errorf("%w: unreadable source entry.json", ErrInvalid)
+	}
+	if parsedSrc.ReadOnly {
+		return EntryManifest{}, "", nil, ErrReadOnlyEntry
 	}
 	var src EntryManifest
 	if err := DecodeJSONUseNumber(srcBytes, &src); err != nil {
-		return EntryManifest{}, "", fmt.Errorf("parse source entry.json: %w", err)
+		return EntryManifest{}, "", nil, ErrReadOnlyEntry
 	}
 	if src.Encryption != nil && src.Encryption.Mode != "" && src.Encryption.Mode != "none" {
-		return EntryManifest{}, "", fmt.Errorf("%w: encrypted entries cannot be shared in Phase 1", ErrInvalid)
+		return EntryManifest{}, "", nil, fmt.Errorf("%w: encrypted entries cannot be shared in Phase 1", ErrInvalid)
 	}
 	srcSHA := SHA256Bytes(srcBytes)
 
 	dstBytes, err := os.ReadFile(filepath.Join(sharedDir, "entry.json"))
 	if err != nil {
-		return EntryManifest{}, "", err
+		return EntryManifest{}, "", nil, err
+	}
+	parsedDst := ParseEntryForIndex(dstBytes)
+	if parsedDst.Case == ParseCaseUnparseable || parsedDst.Case == ParseCaseNoIdentity {
+		return EntryManifest{}, "", nil, fmt.Errorf("%w: unreadable shared entry.json", ErrInvalid)
+	}
+	if parsedDst.ReadOnly {
+		return EntryManifest{}, "", nil, ErrReadOnlyEntry
 	}
 	var next EntryManifest
 	if err := DecodeJSONUseNumber(dstBytes, &next); err != nil {
-		return EntryManifest{}, "", fmt.Errorf("parse existing shared entry.json: %w", err)
+		return EntryManifest{}, "", nil, ErrReadOnlyEntry
 	}
 	if next.Encryption != nil && next.Encryption.Mode != "" && next.Encryption.Mode != "none" {
-		return EntryManifest{}, "", fmt.Errorf("%w: cannot overwrite an encrypted shared copy", ErrInvalid)
+		return EntryManifest{}, "", nil, fmt.Errorf("%w: cannot overwrite an encrypted shared copy", ErrInvalid)
+	}
+	if next.Revision.Version != expectedSharedRev {
+		return EntryManifest{}, "", nil, fmt.Errorf("%w: expected revision %d, current is %d", ErrConflict, expectedSharedRev, next.Revision.Version)
 	}
 
 	createdUTC := opts.CreatedUTC
@@ -587,8 +658,6 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 		dstState.Media = map[string]MediaState{}
 	}
 
-	// Reuse existing shared media IDs when matching origin+sha256+role so re-sharing refreshes
-	// newly added/updated media and transcript corrections without churning unchanged media IDs (C2).
 	reuseByKey := map[string]MediaManifest{}
 	for _, oldM := range next.Media {
 		key := oldM.Origin + "|" + oldM.Role + "|" + oldM.SHA256
@@ -597,6 +666,12 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 		}
 	}
 
+	type mediaCopyPlan struct {
+		srcOrig  string
+		destOrig string
+		rel      string
+	}
+	var linkPlans []mediaCopyPlan
 	newMedia := make([]MediaManifest, 0, len(src.Media))
 	newCorrections := map[string]string{}
 	existingCorrections := next.TranscriptCorrections
@@ -610,34 +685,33 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 		} else {
 			mUUID, err := uuid.NewV7()
 			if err != nil {
-				return EntryManifest{}, "", err
+				return EntryManifest{}, "", nil, err
 			}
 			newMID = mUUID.String()
 		}
-		if corr, ok := src.TranscriptCorrections[m.ID]; ok {
-			newCorrections[newMID] = corr
-		} else if existingCorr, ok := existingCorrections[newMID]; ok {
-			// R3-N11: keep existing corrections added on the shared copy for retained media.
+		// R4-P7: preserve member corrections already made on the family copy even when
+		// the private source also has a correction for the same media item.
+		if existingCorr, ok := existingCorrections[newMID]; ok {
 			newCorrections[newMID] = existingCorr
+		} else if corr, ok := src.TranscriptCorrections[m.ID]; ok {
+			newCorrections[newMID] = corr
 		}
 
 		nm := m
 		nm.ID = newMID
-		if m.Origin == "local" && m.OriginalRelpath != nil {
+		if m.Origin == "local" && m.OriginalRelpath != nil && strings.TrimSpace(*m.OriginalRelpath) != "" {
 			srcOrig, err := SafeJoinInside(srcDir, *m.OriginalRelpath)
 			if err != nil {
-				return EntryManifest{}, "", err
+				return EntryManifest{}, "", nil, err
 			}
 			baseName := filepath.Base(srcOrig)
 			rel := filepath.ToSlash(filepath.Join("media", newMID, baseName))
 			destOrig, err := SafeJoinInside(sharedDir, rel)
 			if err != nil {
-				return EntryManifest{}, "", err
+				return EntryManifest{}, "", nil, err
 			}
 			if _, stErr := os.Stat(destOrig); errors.Is(stErr, os.ErrNotExist) {
-				if err := LinkOrCopy(srcOrig, destOrig); err != nil {
-					return EntryManifest{}, "", fmt.Errorf("copy/link media %s: %w", m.ID, err)
-				}
+				linkPlans = append(linkPlans, mediaCopyPlan{srcOrig: srcOrig, destOrig: destOrig, rel: rel})
 			}
 			nm.OriginalRelpath = &rel
 		}
@@ -649,18 +723,13 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 		}
 		newDestMediaState[newMID] = ms
 	}
+
 	next.Media = newMedia
 	if len(newCorrections) > 0 {
 		next.TranscriptCorrections = newCorrections
 	} else {
 		next.TranscriptCorrections = nil
 	}
-	dstState.Media = newDestMediaState
-	normalizeEntryState(&dstState, next.ID, expectedSharedRev+1, dstState.OTS.StampedSHA256)
-	if stateBytes, mErr := MarshalCanonical(dstState); mErr == nil {
-		_ = WriteFileAtomic(filepath.Join(sharedDir, "entry.state.json"), stateBytes, 0o644)
-	}
-
 	next.Type = src.Type
 	next.Provenance = src.Provenance
 	next.Times = src.Times
@@ -678,20 +747,41 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 	next.Revision.CreatedByUsername = createdBy
 	next.Revision.DraftedBy = nil
 
+	snap, err := CaptureEntryDirSnapshot(sharedDir)
+	if err != nil {
+		return EntryManifest{}, "", nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			snap.Rollback(sharedDir, sharedDir)
+		}
+	}()
+
+	for _, pl := range linkPlans {
+		if err := LinkOrCopy(pl.srcOrig, pl.destOrig); err != nil {
+			return EntryManifest{}, "", nil, fmt.Errorf("copy/link media %s: %w", pl.rel, err)
+		}
+	}
+
 	newSHA, err := ReviseEntry(sharedDir, next, expectedSharedRev)
 	if err != nil {
-		return EntryManifest{}, "", err
+		return EntryManifest{}, "", nil, err
 	}
+	dstState.Media = newDestMediaState
 	normalizeEntryState(&dstState, next.ID, expectedSharedRev+1, newSHA)
 	if stateBytes, mErr := MarshalCanonical(dstState); mErr == nil {
-		_ = WriteFileAtomic(filepath.Join(sharedDir, "entry.state.json"), stateBytes, 0o644)
+		if err := WriteFileAtomic(filepath.Join(sharedDir, "entry.state.json"), stateBytes, 0o644); err != nil {
+			return EntryManifest{}, "", nil, err
+		}
 	}
 	rawOut, err := os.ReadFile(filepath.Join(sharedDir, "entry.json"))
 	if err != nil {
-		return EntryManifest{}, "", err
+		return EntryManifest{}, "", nil, err
 	}
 	_ = DecodeJSONUseNumber(rawOut, &next)
-	return next, newSHA, nil
+	ok = true
+	return next, newSHA, snap, nil
 }
 
 func normalizeEntryManifest(m *EntryManifest) {

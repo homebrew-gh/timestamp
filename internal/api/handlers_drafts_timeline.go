@@ -311,15 +311,15 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 	draftID := r.PathValue("id")
 	var recType, contentJSON string
 	var targetID, draftedBy, targetVis sql.NullString
-	var baseRev sql.NullInt64
+	var baseRev, targetRO sql.NullInt64
 	var contentEnc int
 	err = s.db.QueryRowContext(r.Context(),
-		`SELECT d.record_type, d.target_id, d.base_revision, d.content_json, d.content_encrypted, d.drafted_by, e.visibility
+		`SELECT d.record_type, d.target_id, d.base_revision, d.content_json, d.content_encrypted, d.drafted_by, e.visibility, e.read_only
 		   FROM drafts d
 		   LEFT JOIN entries e ON e.id = d.target_id
 		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ?`,
 		draftID, p.UserID, acc.ArchiveID,
-	).Scan(&recType, &targetID, &baseRev, &contentJSON, &contentEnc, &draftedBy, &targetVis)
+	).Scan(&recType, &targetID, &baseRev, &contentJSON, &contentEnc, &draftedBy, &targetVis, &targetRO)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, auth.ErrNotFound)
 		return
@@ -330,6 +330,10 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 	}
 	if (targetVis.Valid && !p.AllowsVisibility(targetVis.String)) || !p.AllowsVisibility(draftEffectiveVisibility(contentJSON, targetVis)) {
 		s.writeError(w, auth.ErrNotFound)
+		return
+	}
+	if targetID.Valid && targetRO.Valid && targetRO.Int64 == 1 {
+		s.writeError(w, archive.ErrReadOnlyEntry)
 		return
 	}
 	if recType != "entry" || contentEnc == 1 {
@@ -348,10 +352,10 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 	if !targetID.Valid {
 		var payload createEntryPayload
 		if err := json.Unmarshal([]byte(contentJSON), &payload); err != nil {
-			s.writeError(w, err)
+			s.writeError(w, auth.ErrInvalidBody)
 			return
 		}
-		m, _, _, err := s.createEntryOnDiskAndDB(r.Context(), acc, p, payload, draftedPtr)
+		m, _, _, _, err := s.createEntryOnDiskAndDB(r.Context(), acc, p, payload, draftedPtr, draftID)
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -364,11 +368,11 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 		}
 		rawFields := map[string]json.RawMessage{}
 		if err := json.Unmarshal([]byte(contentJSON), &rawFields); err != nil {
-			s.writeError(w, err)
+			s.writeError(w, auth.ErrInvalidBody)
 			return
 		}
 		defer s.locker.Lock(targetID.String)()
-		next, err := s.reviseEntryCore(r.Context(), acc, p, targetID.String, int(baseRev.Int64), "", []byte(contentJSON), rawFields, draftedPtr)
+		next, err := s.reviseEntryCore(r.Context(), acc, p, targetID.String, int(baseRev.Int64), "", []byte(contentJSON), rawFields, draftedPtr, draftID)
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -376,10 +380,6 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 		resultEntry = next
 	}
 
-	if _, err := s.db.ExecContext(r.Context(), `DELETE FROM drafts WHERE id = ? AND user_id = ?`, draftID, p.UserID); err != nil {
-		s.writeError(w, err)
-		return
-	}
 	s.writeJSON(w, http.StatusOK, resultEntry)
 }
 
@@ -543,9 +543,10 @@ func (s *Server) handleAddPin(w http.ResponseWriter, r *http.Request, p *auth.Pr
 	nowStr := s.now().Format(time.RFC3339)
 	visCond, visArgs := visibleEntryWhere("e", p, nowStr, "all")
 	var relpath, ownerUID, vis, entryDateSort string
-	query := fmt.Sprintf(`SELECT e.manifest_relpath, e.owner_user_id, e.visibility, e.date_sort FROM entries e WHERE e.archive_id = ? AND e.id = ? AND %s`, visCond)
+	var ro int
+	query := fmt.Sprintf(`SELECT e.manifest_relpath, e.owner_user_id, e.visibility, e.date_sort, e.read_only FROM entries e WHERE e.archive_id = ? AND e.id = ? AND %s`, visCond)
 	args := append([]any{acc.ArchiveID, entryID}, visArgs...)
-	if err := s.db.QueryRowContext(r.Context(), query, args...).Scan(&relpath, &ownerUID, &vis, &entryDateSort); err != nil {
+	if err := s.db.QueryRowContext(r.Context(), query, args...).Scan(&relpath, &ownerUID, &vis, &entryDateSort, &ro); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			s.writeError(w, auth.ErrNotFound)
 			return
@@ -555,6 +556,10 @@ func (s *Server) handleAddPin(w http.ResponseWriter, r *http.Request, p *auth.Pr
 	}
 	if ownerUID != p.UserID && vis != "family" && vis != "public" {
 		s.writeError(w, auth.ErrForbidden)
+		return
+	}
+	if ro == 1 {
+		s.writeError(w, archive.ErrReadOnlyEntry)
 		return
 	}
 
@@ -576,6 +581,11 @@ func (s *Server) handleAddPin(w http.ResponseWriter, r *http.Request, p *auth.Pr
 	}
 
 	entryDir := filepath.Dir(filepath.Join(s.cfg.DataDir, "archives", acc.Slug, filepath.FromSlash(relpath)))
+	snap, snapErr := archive.CaptureEntryDirSnapshot(entryDir)
+	if snapErr != nil {
+		s.writeError(w, snapErr)
+		return
+	}
 	if err := archive.UpdateEntryStateAtomic(nil, entryDir, entryID, func(st *archive.EntryState) error {
 		for _, pin := range st.WorldPins {
 			if pin.WorldItemID == req.WorldItemID {
@@ -590,6 +600,7 @@ func (s *Server) handleAddPin(w http.ResponseWriter, r *http.Request, p *auth.Pr
 		})
 		return nil
 	}); err != nil {
+		snap.Rollback(entryDir, entryDir)
 		s.writeError(w, err)
 		return
 	}
@@ -598,6 +609,7 @@ func (s *Server) handleAddPin(w http.ResponseWriter, r *http.Request, p *auth.Pr
 		`INSERT OR IGNORE INTO entry_world_pins (entry_id, world_item_id, pinned_by_user_id, created_utc) VALUES (?, ?, ?, ?)`,
 		entryID, req.WorldItemID, p.UserID, nowStr,
 	); err != nil {
+		snap.Rollback(entryDir, entryDir)
 		s.writeError(w, err)
 		return
 	}
@@ -620,9 +632,10 @@ func (s *Server) handleDeletePin(w http.ResponseWriter, r *http.Request, p *auth
 	nowStr := s.now().Format(time.RFC3339)
 	visCond, visArgs := visibleEntryWhere("e", p, nowStr, "all")
 	var relpath, ownerUID, vis string
-	query := fmt.Sprintf(`SELECT e.manifest_relpath, e.owner_user_id, e.visibility FROM entries e WHERE e.archive_id = ? AND e.id = ? AND %s`, visCond)
+	var ro int
+	query := fmt.Sprintf(`SELECT e.manifest_relpath, e.owner_user_id, e.visibility, e.read_only FROM entries e WHERE e.archive_id = ? AND e.id = ? AND %s`, visCond)
 	args := append([]any{acc.ArchiveID, entryID}, visArgs...)
-	if err := s.db.QueryRowContext(r.Context(), query, args...).Scan(&relpath, &ownerUID, &vis); err != nil {
+	if err := s.db.QueryRowContext(r.Context(), query, args...).Scan(&relpath, &ownerUID, &vis, &ro); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			s.writeError(w, auth.ErrNotFound)
 			return
@@ -634,22 +647,54 @@ func (s *Server) handleDeletePin(w http.ResponseWriter, r *http.Request, p *auth
 		s.writeError(w, auth.ErrForbidden)
 		return
 	}
+	if ro == 1 {
+		s.writeError(w, archive.ErrReadOnlyEntry)
+		return
+	}
 
 	entryDir := filepath.Dir(filepath.Join(s.cfg.DataDir, "archives", acc.Slug, filepath.FromSlash(relpath)))
+	if ownerUID != p.UserID {
+		var pinnedBy sql.NullString
+		err := s.db.QueryRowContext(r.Context(),
+			`SELECT COALESCE(pinned_by_user_id, '') FROM entry_world_pins WHERE entry_id = ? AND world_item_id = ?`,
+			entryID, worldItemID,
+		).Scan(&pinnedBy)
+		if err == nil {
+			if pinnedBy.String != p.UserID {
+				s.writeError(w, auth.ErrForbidden)
+				return
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			s.writeError(w, err)
+			return
+		}
+	}
+
+	snap, snapErr := archive.CaptureEntryDirSnapshot(entryDir)
+	if snapErr != nil {
+		s.writeError(w, snapErr)
+		return
+	}
 	if err := archive.UpdateEntryStateAtomic(nil, entryDir, entryID, func(st *archive.EntryState) error {
 		kept := make([]archive.WorldPin, 0, len(st.WorldPins))
 		for _, pin := range st.WorldPins {
-			if pin.WorldItemID != worldItemID {
-				kept = append(kept, pin)
+			if pin.WorldItemID == worldItemID {
+				if ownerUID != p.UserID && pin.PinnedByUsername != p.Username {
+					return auth.ErrForbidden
+				}
+				continue
 			}
+			kept = append(kept, pin)
 		}
 		st.WorldPins = kept
 		return nil
 	}); err != nil {
+		snap.Rollback(entryDir, entryDir)
 		s.writeError(w, err)
 		return
 	}
 	if _, err := s.db.ExecContext(r.Context(), `DELETE FROM entry_world_pins WHERE entry_id = ? AND world_item_id = ?`, entryID, worldItemID); err != nil {
+		snap.Rollback(entryDir, entryDir)
 		s.writeError(w, err)
 		return
 	}

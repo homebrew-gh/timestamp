@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	nip98Kind          = 27235
-	nip98ClockSkew     = 60 * time.Second
-	nip98ReplayWindow  = 120 * time.Second
+	nip98Kind         = 27235
+	nip98ClockSkew    = 60 * time.Second
+	nip98ReplayWindow = 120 * time.Second
 )
 
 // ReplayCache prevents NIP-98 request replay within the active server process.
@@ -87,6 +87,80 @@ func NormalizePubkey(input string) (string, error) {
 // EncodeNpub formats a 64-char hex pubkey as npub1...
 func EncodeNpub(pubkeyHex string) (string, error) {
 	return nip19.EncodePublicKey(pubkeyHex)
+}
+
+// VerifyNIP98StepUpEvent validates a NIP-98 (kind 27235) event used in X-TimeStamp-Step-Up:
+// it requires exact u/method match, a non-empty single-use step_up challenge, and an explicit
+// payload tag equal to sha256(bodyBytes) (including sha256("") when bodyBytes is empty).
+func VerifyNIP98StepUpEvent(
+	ev *nostr.Event,
+	expectedURL string,
+	expectedMethod string,
+	bodyBytes []byte,
+	now time.Time,
+	replay *ReplayCache,
+) (pubkey string, challenge string, err error) {
+	if ev == nil {
+		return "", "", fmt.Errorf("%w: missing nip-98 event", ErrUnauthorized)
+	}
+	if ev.Kind != nip98Kind {
+		return "", "", fmt.Errorf("%w: expected kind %d, got %d", ErrUnauthorized, nip98Kind, ev.Kind)
+	}
+	diff := now.Sub(ev.CreatedAt.Time())
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > nip98ClockSkew {
+		return "", "", fmt.Errorf("%w: nip-98 created_at outside 60s window", ErrUnauthorized)
+	}
+	pk, err := NormalizePubkey(ev.PubKey)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: invalid pubkey", ErrUnauthorized)
+	}
+	if ev.ID != ev.GetID() {
+		return "", "", fmt.Errorf("%w: event id mismatch", ErrUnauthorized)
+	}
+	ok, err := ev.CheckSignature()
+	if err != nil || !ok {
+		return "", "", fmt.Errorf("%w: invalid schnorr signature", ErrUnauthorized)
+	}
+
+	var uTag, methodTag, payloadTag, challengeTag string
+	for _, tag := range ev.Tags {
+		if len(tag) < 2 {
+			continue
+		}
+		switch tag[0] {
+		case "u":
+			uTag = tag[1]
+		case "method":
+			methodTag = tag[1]
+		case "payload":
+			payloadTag = tag[1]
+		case "challenge":
+			challengeTag = tag[1]
+		}
+	}
+	if !urlsMatch(uTag, expectedURL) {
+		return "", "", fmt.Errorf("%w: nip-98 u tag mismatch", ErrUnauthorized)
+	}
+	if !strings.EqualFold(methodTag, expectedMethod) {
+		return "", "", fmt.Errorf("%w: nip-98 method tag mismatch", ErrUnauthorized)
+	}
+	if strings.TrimSpace(challengeTag) == "" {
+		return "", "", fmt.Errorf("%w: step-up event requires challenge tag", ErrUnauthorized)
+	}
+	sum := sha256.Sum256(bodyBytes)
+	wantHash := hex.EncodeToString(sum[:])
+	if !strings.EqualFold(payloadTag, wantHash) {
+		return "", "", fmt.Errorf("%w: step-up event requires payload hash", ErrUnauthorized)
+	}
+	if replay != nil {
+		if err := replay.CheckAndMark(ev.ID, int64(ev.CreatedAt), now); err != nil {
+			return "", "", err
+		}
+	}
+	return pk, challengeTag, nil
 }
 
 // VerifyNIP98Event validates a NIP-98 (kind 27235) HTTP auth event locally

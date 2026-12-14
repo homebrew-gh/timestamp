@@ -161,7 +161,10 @@ func TestPasswordNostrAuthInvitesAndKeyRotation(t *testing.T) {
 	if err != nil || accEm.Session.User.Username != "alex" {
 		t.Fatalf("AcceptEmailInvite: %v", err)
 	}
-	pwSess, err := svc.LoginPassword(ctx, "alex@example.com", "correcthorse123")
+	if _, err := svc.LoginPassword(ctx, "alex@example.com", "correcthorse123"); err == nil {
+		t.Fatalf("expected unverified email from invite not to sign in by email")
+	}
+	pwSess, err := svc.LoginPassword(ctx, "alex", "correcthorse123")
 	if err != nil || pwSess.User.Username != "alex" {
 		t.Fatalf("LoginPassword: %v", err)
 	}

@@ -130,7 +130,7 @@ func (s *Server) handleCreateArchive(w http.ResponseWriter, r *http.Request, p *
 		s.writeError(w, err)
 		return
 	}
-	if err := auth.ValidateUsername(req.Slug); err != nil {
+	if err := auth.ValidateArchiveSlug(req.Slug); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -256,6 +256,10 @@ func (s *Server) handleExportFolder(w http.ResponseWriter, r *http.Request, p *a
 	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
 	if err != nil {
 		s.writeError(w, err)
+		return
+	}
+	if acc.Role == "reader" {
+		s.writeError(w, auth.ErrForbidden)
 		return
 	}
 	var req struct {

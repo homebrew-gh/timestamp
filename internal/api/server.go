@@ -2,11 +2,7 @@ package api
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -27,9 +22,13 @@ import (
 )
 
 const (
-	maxJSONBodyBytes   = 4 << 20 // 4 MiB
-	deviceCookieName   = "timestamp_device"
-	deviceCookieMaxAge = 365 * 24 * time.Hour
+	maxJSONBodyBytes      = 4 << 20 // 4 MiB
+	defaultPWLimitPerAddr = 20
+	defaultPWLimitPerAcct = 50
+	defaultPWLimitPerDev  = 5
+	pwAddrWindow          = 15 * time.Minute
+	pwAcctWindow          = 1 * time.Hour
+	pwDevWindow           = 15 * time.Minute
 )
 
 // Server implements the TimeStamp /api/v1 HTTP surface.
@@ -40,10 +39,13 @@ type Server struct {
 	mux                 *http.ServeMux
 	locker              *archive.EntryLocker
 	limiter             *rateLimiter
-	deviceSecret        []byte
+	pwLimiter           *rateLimiter
 	loopbackXFFWarnOnce sync.Once
 	rateLimitPerIP      int
-	rateLimitPerAcct    int
+	pwLimitPerAddr      int
+	pwLimitPerAcct      int
+	pwLimitPerDevice    int
+	pwLimitsExplicit    bool
 	now                 func() time.Time
 	StartupWarnings     []string
 }
@@ -53,18 +55,6 @@ func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server 
 	if absDir, err := config.ResolveDataDir(cfg.DataDir); err == nil {
 		cfg.DataDir = absDir
 	}
-	devSecret := make([]byte, 32)
-	if cfg.DataDir != "" {
-		if rawKey, err := os.ReadFile(filepath.Join(cfg.DataDir, "secrets", "server.key")); err == nil && len(rawKey) > 0 {
-			mac := hmac.New(sha256.New, rawKey)
-			mac.Write([]byte("timestamp_device_cookie_v1"))
-			copy(devSecret, mac.Sum(nil))
-		} else {
-			_, _ = rand.Read(devSecret)
-		}
-	} else {
-		_, _ = rand.Read(devSecret)
-	}
 	s := &Server{
 		cfg:              cfg,
 		db:               sqlDB,
@@ -72,9 +62,11 @@ func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server 
 		mux:              http.NewServeMux(),
 		locker:           archive.NewEntryLocker(),
 		limiter:          newRateLimiter(),
-		deviceSecret:     devSecret,
+		pwLimiter:        newUnboundedRateLimiter(),
 		rateLimitPerIP:   120,
-		rateLimitPerAcct: 30,
+		pwLimitPerAddr:   defaultPWLimitPerAddr,
+		pwLimitPerAcct:   defaultPWLimitPerAcct,
+		pwLimitPerDevice: defaultPWLimitPerDev,
 		now:              func() time.Time { return time.Now().UTC() },
 	}
 	if rep, err := archive.ReconcileStartup(context.Background(), cfg.DataDir, sqlDB, s.locker); err != nil {
@@ -91,10 +83,33 @@ func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server 
 	return s
 }
 
-// SetRateLimits overrides the per-IP and per-account per-minute limits on auth routes.
-func (s *Server) SetRateLimits(perIP, perAccount int) {
-	s.rateLimitPerIP = perIP
-	s.rateLimitPerAcct = perAccount
+// SetRateLimits overrides the per-IP request limit and (unless SetPasswordLimits was called) password limits.
+func (s *Server) SetRateLimits(perAddressPerMinute, perAccount int) {
+	s.rateLimitPerIP = perAddressPerMinute
+	if !s.pwLimitsExplicit {
+		s.pwLimitPerAddr = perAccount
+		pwAcct := perAccount * 2
+		if pwAcct < 20 {
+			pwAcct = 20
+		}
+		if perAccount <= 0 {
+			pwAcct = 0
+		}
+		s.pwLimitPerAcct = pwAcct
+	}
+}
+
+// SetPasswordLimits overrides the password-failure ceilings (SCHEMA.md §8 SM 1).
+func (s *Server) SetPasswordLimits(perAddress, perAccount, perDevice int) {
+	s.pwLimitPerAddr = perAddress
+	s.pwLimitPerAcct = perAccount
+	s.pwLimitPerDevice = perDevice
+	s.pwLimitsExplicit = true
+}
+
+// SetRateLimiterMaxKeys sets the capacity of the request-rate bucket map (SCHEMA.md §8 SM 1).
+func (s *Server) SetRateLimiterMaxKeys(n int) {
+	s.limiter.SetMaxKeys(n)
 }
 
 func (s *Server) clientIPForRequest(r *http.Request) string {
@@ -139,85 +154,58 @@ func (s *Server) resolveCanonicalLoginAccount(ctx context.Context, ident string)
 	return "raw:" + strings.ToLower(trimmed), ""
 }
 
-func (s *Server) signDeviceToken(userID string) string {
-	mac := hmac.New(sha256.New, s.deviceSecret)
-	mac.Write([]byte(userID))
-	return userID + "." + hex.EncodeToString(mac.Sum(nil))
-}
-
-func (s *Server) setKnownDeviceCookie(w http.ResponseWriter, r *http.Request, userID string) {
-	if userID == "" {
-		return
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     deviceCookieName,
-		Value:    s.signDeviceToken(userID),
-		Path:     "/",
-		MaxAge:   int(deviceCookieMaxAge.Seconds()),
-		HttpOnly: true,
-		Secure:   s.isHTTPS(r),
-		SameSite: http.SameSiteLaxMode,
-	})
-}
-
-func (s *Server) isKnownDeviceForUser(r *http.Request, userID string) bool {
-	if userID == "" {
-		return false
-	}
-	c, err := r.Cookie(deviceCookieName)
-	if err != nil || c.Value == "" {
-		return false
-	}
-	dot := strings.IndexByte(c.Value, '.')
-	if dot <= 0 || c.Value[:dot] != userID {
-		return false
-	}
-	want := s.signDeviceToken(userID)
-	return hmac.Equal([]byte(c.Value), []byte(want))
-}
-
-// reservePasswordLoginAttempt atomically checks and reserves rate-limit slots BEFORE
-// Argon2 password hashing (Rule 17 / R3-N12). Call release(true) if authentication
-// succeeds or fails transiently with 503 ErrServiceBusy.
-func (s *Server) reservePasswordLoginAttempt(r *http.Request, ident string) (release func(refund bool), err error) {
+// reservePasswordCheck implements the single password limiter (SCHEMA.md §8 SM 1):
+// atomically reserves slots BEFORE argon2 runs. When allowDeviceBypass is true and a valid
+// timestamp_device cookie for targetUserID is presented, only that device's bucket is checked.
+func (s *Server) reservePasswordCheck(r *http.Request, targetUserID, ident string, allowDeviceBypass bool) (release func(refund bool), err error) {
 	now := s.now()
+	if allowDeviceBypass && targetUserID != "" {
+		if c, cErr := r.Cookie(auth.DeviceCookieName); cErr == nil && c.Value != "" {
+			if devID, ok := s.auth.LookupValidTrustedDevice(r.Context(), c.Value, targetUserID); ok {
+				devKey := "dev:" + devID
+				tok, okDev := s.pwLimiter.Reserve(devKey, now, s.pwLimitPerDevice, pwDevWindow)
+				if !okDev {
+					return nil, ErrRateLimited
+				}
+				return func(refund bool) {
+					if refund {
+						s.pwLimiter.Release(devKey, tok)
+						s.auth.TouchTrustedDevice(r.Context(), devID)
+					} else {
+						s.auth.RecordTrustedDeviceFailure(r.Context(), devID, s.pwLimitPerDevice)
+					}
+				}, nil
+			}
+		}
+	}
+
+	if allowDeviceBypass {
+		if err := s.checkAuthIPRateLimit(r); err != nil {
+			return nil, err
+		}
+	}
+
 	ip := s.clientIPForRequest(r)
-	if !s.limiter.Allow("ip:"+ip, now, s.rateLimitPerIP, time.Minute) {
-		return nil, ErrRateLimited
+	addrKey := "addr:" + ip
+	var acctKey string
+	if targetUserID != "" {
+		acctKey = "acct:uid:" + targetUserID
+	} else {
+		bucket, uid := s.resolveCanonicalLoginAccount(r.Context(), ident)
+		if uid != "" {
+			acctKey = "acct:uid:" + uid
+		} else if bucket != "" {
+			acctKey = "acct:" + bucket
+		}
 	}
-	bucket, uid := s.resolveCanonicalLoginAccount(r.Context(), ident)
-	if bucket == "" {
-		return func(bool) {}, nil
-	}
-	keyIPAcct := "fail:" + bucket + "|" + ip
-	tokIPAcct, ok := s.limiter.Reserve(keyIPAcct, now, s.rateLimitPerAcct, time.Minute)
+
+	tAddr, tAcct, ok := s.pwLimiter.ReserveTwo(addrKey, s.pwLimitPerAddr, pwAddrWindow, acctKey, s.pwLimitPerAcct, pwAcctWindow, now)
 	if !ok {
 		return nil, ErrRateLimited
 	}
-
-	var keyGlobal string
-	var tokGlobal time.Time
-	knownDevice := s.isKnownDeviceForUser(r, uid)
-	if !knownDevice && s.rateLimitPerAcct > 0 {
-		globalCeiling := s.rateLimitPerAcct * 2
-		if globalCeiling < 20 {
-			globalCeiling = 20
-		}
-		keyGlobal = "failacct:" + bucket
-		var okGlobal bool
-		tokGlobal, okGlobal = s.limiter.Reserve(keyGlobal, now, globalCeiling, time.Minute)
-		if !okGlobal {
-			s.limiter.Release(keyIPAcct, tokIPAcct)
-			return nil, ErrRateLimited
-		}
-	}
 	return func(refund bool) {
-		if !refund {
-			return
-		}
-		s.limiter.Release(keyIPAcct, tokIPAcct)
-		if keyGlobal != "" {
-			s.limiter.Release(keyGlobal, tokGlobal)
+		if refund {
+			s.pwLimiter.ReleaseTwo(addrKey, tAddr, acctKey, tAcct)
 		}
 	}, nil
 }
@@ -234,7 +222,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/nostr/challenge", s.handleChallenge)
 	s.mux.HandleFunc("POST /api/v1/auth/nostr/verify", s.handleNostrVerify)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handlePasswordLogin)
-	s.mux.HandleFunc("POST /api/v1/auth/logout", s.withHumanAuth(s.handleLogout))
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("POST /api/v1/invitations/accept", s.handleAcceptInvitation)
 
 	s.mux.HandleFunc("GET /api/v1/me/profile", s.withHumanAuth(s.handleGetProfile))
@@ -242,6 +230,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/me/nostr-keys", s.withHumanAuth(s.handleListNostrKeys))
 	s.mux.HandleFunc("POST /api/v1/me/nostr-keys", s.withHumanAuth(s.handleAddNostrKey))
 	s.mux.HandleFunc("DELETE /api/v1/me/nostr-keys/{pubkey}", s.withHumanAuth(s.handleRemoveNostrKey))
+	s.mux.HandleFunc("GET /api/v1/me/devices", s.withHumanAuth(s.handleListDevices))
+	s.mux.HandleFunc("DELETE /api/v1/me/devices/{id}", s.withHumanAuth(s.handleRevokeDevice))
 
 	s.mux.HandleFunc("GET /api/v1/auth/tokens", s.withHumanAuth(s.handleListTokens))
 	s.mux.HandleFunc("POST /api/v1/auth/tokens", s.withHumanAuth(s.handleCreateToken))
@@ -269,6 +259,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entities/{id}/make-archive-wide", s.withWriteScope(s.handleMakeEntityArchiveWide))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entity-links", s.withReadScope(s.handleListEntityLinks))
 	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entity-links", s.withWriteScope(s.handleCreateEntityLink))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entity-links/{id}/make-archive-wide", s.withWriteScope(s.handleMakeEntityLinkArchiveWide))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/shared-events", s.withReadScope(s.handleListSharedEvents))
 	s.mux.HandleFunc("POST /api/v1/archives/{slug}/shared-events", s.withWriteScope(s.handleCreateSharedEvent))
 	s.mux.HandleFunc("POST /api/v1/archives/{slug}/shared-events/{id}/make-archive-wide", s.withWriteScope(s.handleMakeEventArchiveWide))
@@ -499,10 +490,10 @@ func readBodyBytes(r *http.Request) ([]byte, error) {
 
 func decodeJSON(body []byte, dst any) error {
 	if len(strings.TrimSpace(string(body))) == 0 {
-		return fmt.Errorf("%w: empty json body", auth.ErrValidation)
+		return auth.ErrInvalidBody
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
-		return fmt.Errorf("%w: invalid json: %v", auth.ErrValidation, err)
+		return auth.ErrInvalidBody
 	}
 	return nil
 }
@@ -526,15 +517,24 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, auth.ErrUnauthorized):
 		status = http.StatusUnauthorized
 		msg = err.Error()
+	case errors.Is(err, auth.ErrStepUpRequired):
+		status = http.StatusForbidden
+		msg = auth.ErrStepUpRequired.Error()
 	case errors.Is(err, auth.ErrForbidden), errors.Is(err, auth.ErrInviteRequired), errors.Is(err, export.ErrForbidden):
 		status = http.StatusForbidden
 		msg = err.Error()
 	case errors.Is(err, auth.ErrNotFound), errors.Is(err, archive.ErrNotFound):
 		status = http.StatusNotFound
 		msg = err.Error()
+	case errors.Is(err, archive.ErrReadOnlyEntry), errors.Is(err, archive.ErrReadOnlyCatalog):
+		status = http.StatusConflict
+		msg = archive.ErrReadOnlyEntry.Error()
 	case errors.Is(err, auth.ErrConflict), errors.Is(err, archive.ErrConflict):
 		status = http.StatusConflict
 		msg = err.Error()
+	case errors.Is(err, auth.ErrInvalidBody):
+		status = http.StatusBadRequest
+		msg = auth.ErrInvalidBody.Error()
 	case errors.Is(err, auth.ErrValidation), errors.Is(err, archive.ErrInvalid), errors.Is(err, archive.ErrUnsupportedVersion):
 		status = http.StatusBadRequest
 		msg = err.Error()

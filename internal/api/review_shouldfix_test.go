@@ -107,6 +107,7 @@ func TestShouldFix_ReshareAtomicDeleteIfMatchTranscriptAndDraftedBy(t *testing.T
 		t.Fatalf("create private entry: %d", code)
 	}
 	privID := eRes["id"].(string)
+	serverMedID := eRes["media"].([]any)[0].(map[string]any)["id"].(string)
 
 	// Bad transcript correction media key must fail 400.
 	code, _ = doJSON(t, client, "PATCH", ts.URL+"/api/v1/archives/family/entries/"+privID, sess.Token, map[string]any{
@@ -122,7 +123,7 @@ func TestShouldFix_ReshareAtomicDeleteIfMatchTranscriptAndDraftedBy(t *testing.T
 	_ = sqlDB.QueryRow(`SELECT manifest_sha256 FROM entries WHERE id = ?`, privID).Scan(&curSHA)
 	patchBytes, _ := json.Marshal(map[string]any{
 		"title":                  "Share v2",
-		"transcript_corrections": map[string]any{medID: "Accurate transcript"},
+		"transcript_corrections": map[string]any{serverMedID: "Accurate transcript"},
 	})
 	reqIf, _ := http.NewRequest("PATCH", ts.URL+"/api/v1/archives/family/entries/"+privID, bytes.NewReader(patchBytes))
 	reqIf.Header.Set("Content-Type", "application/json")

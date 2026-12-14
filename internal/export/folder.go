@@ -84,7 +84,7 @@ func ExportFolder(
 		return nil, fmt.Errorf("%w: invalid export scope %q", archive.ErrInvalid, opts.Scope)
 	}
 	allowsVis := func(v string) bool {
-		return len(opts.AllowedVisibilities) == 0 || slices.Contains(opts.AllowedVisibilities, v)
+		return opts.AllowedVisibilities == nil || slices.Contains(opts.AllowedVisibilities, v)
 	}
 	privateOnly := !isArchiveOwner || opts.Scope == "private"
 	if !isArchiveOwner && !opts.IncludeOwnPrivate && !opts.IncludeOwnLegacy {
@@ -203,74 +203,116 @@ func ExportFolder(
 		warnings = append(warnings, fmt.Sprintf("skipped entry %s: %s", rel, reason))
 	}
 
-	for _, root := range roots {
-		if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+	// Collect exact-depth entry directories per allowed root (SCHEMA.md §6, R4-S7).
+	scanExportRoot := func(bucketRoot string) []string {
+		var out []string
+		years, err := os.ReadDir(bucketRoot)
+		if err != nil {
+			return nil
+		}
+		for _, y := range years {
+			if !y.IsDir() || strings.HasPrefix(y.Name(), ".") {
+				continue
+			}
+			yp := filepath.Join(bucketRoot, y.Name())
+			entries, err := os.ReadDir(yp)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+					continue
+				}
+				ep := filepath.Join(yp, e.Name())
+				if _, sErr := os.Stat(filepath.Join(ep, "entry.json")); sErr == nil {
+					out = append(out, ep)
+				}
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	var candidateDirs []string
+	if !privateOnly {
+		candidateDirs = append(candidateDirs, scanExportRoot(filepath.Join(archiveDir, "family"))...)
+	}
+	if opts.IncludeOwnPrivate && callerUsername != "" {
+		candidateDirs = append(candidateDirs, scanExportRoot(filepath.Join(archiveDir, "private", callerUsername))...)
+	}
+	if opts.IncludeOwnLegacy && callerUsername != "" {
+		candidateDirs = append(candidateDirs, scanExportRoot(filepath.Join(archiveDir, "legacy", callerUsername))...)
+	}
+
+	for _, path := range candidateDirs {
+		manifestPath := filepath.Join(path, "entry.json")
+		rawM, statErr := os.ReadFile(manifestPath)
+		if statErr != nil {
+			recordSkip(path, "", fmt.Sprintf("read entry.json: %v", statErr))
 			continue
 		}
-		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || !d.IsDir() {
-				return err
+		parsed := archive.ParseEntryForIndex(rawM)
+		if parsed.Case == archive.ParseCaseUnparseable || parsed.Case == archive.ParseCaseNoIdentity {
+			// Also try extracting id string if present so skipped entry manifest names the torn entry ID.
+			var partial struct {
+				ID string `json:"id"`
 			}
-			// Defense-in-depth: never walk into <archive>/exports (allow private user named "exports").
-			if filepath.Clean(path) == filepath.Clean(exportsRoot) {
-				return filepath.SkipDir
-			}
-			manifestPath := filepath.Join(path, "entry.json")
-			rawM, statErr := os.ReadFile(manifestPath)
-			if statErr != nil {
-				return nil
-			}
-			var m archive.EntryManifest
-			if jErr := json.Unmarshal(rawM, &m); jErr != nil {
-				recordSkip(path, m.ID, fmt.Sprintf("invalid entry manifest JSON: %v", jErr))
-				return filepath.SkipDir
-			}
-			if vErr := archive.ValidateEntryManifestForIndex(&m); vErr != nil {
-				if errors.Is(vErr, archive.ErrUnknownVisibility) {
-					return filepath.SkipDir
+			_ = json.Unmarshal(rawM, &partial)
+			if partial.ID == "" {
+				// Best-effort regex/scan fallback if JSON truncated right after id string.
+				if idx := strings.Index(string(rawM), `"id"`); idx >= 0 {
+					rest := string(rawM)[idx+4:]
+					if q1 := strings.IndexByte(rest, '"'); q1 >= 0 {
+						rest = rest[q1+1:]
+						if q2 := strings.IndexByte(rest, '"'); q2 > 0 && q2 < 64 {
+							partial.ID = rest[:q2]
+						}
+					}
 				}
-				recordSkip(path, m.ID, vErr.Error())
-				return filepath.SkipDir
 			}
-			// Never export another user's private/after_death, disallowed token visibility, OR future time-locked entries (Rule 10).
-			if !allowsVis(m.Visibility) {
-				return filepath.SkipDir
-			}
-			if (m.Visibility == "private" || m.Visibility == "after_death") && m.OwnerUsername != callerUsername {
-				return filepath.SkipDir
-			}
-			if m.OwnerUsername != callerUsername && m.Unlock.AtUTC != nil && *m.Unlock.AtUTC > nowRFC {
-				return filepath.SkipDir
-			}
+			recordSkip(path, partial.ID, strings.Join(parsed.Warnings, "; "))
+			continue
+		}
+		m := parsed.Manifest
+		if !allowsVis(parsed.EffectiveVisibility) {
+			continue
+		}
+		if (parsed.EffectiveVisibility == "private" || parsed.EffectiveVisibility == "after_death") && m.OwnerUsername != callerUsername {
+			continue
+		}
+		if parsed.AccessFailClosed && m.OwnerUsername != callerUsername {
+			continue
+		}
+		if m.OwnerUsername != callerUsername && m.Unlock.AtUTC != nil && *m.Unlock.AtUTC > nowRFC {
+			continue
+		}
 
-			var st archive.EntryState
-			if rawSt, err := os.ReadFile(filepath.Join(path, "entry.state.json")); err == nil {
-				_ = json.Unmarshal(rawSt, &st)
-			}
-			if st.DeletedUTC != nil {
-				return filepath.SkipDir
-			}
+		var st archive.EntryState
+		if rawSt, err := os.ReadFile(filepath.Join(path, "entry.state.json")); err == nil {
+			st, _, _ = archive.ParseEntryStateForIndex(rawSt)
+		}
+		if st.DeletedUTC != nil {
+			continue
+		}
 
-			relEntryDir, err := archive.RelSlash(archiveDir, path)
-			if err != nil {
-				return err
-			}
-			dstEntryDir := filepath.Join(stagingDir, filepath.FromSlash(relEntryDir))
-			if err := copyEntryBundle(ctx, path, dstEntryDir, m, st); err != nil {
-				_ = os.RemoveAll(dstEntryDir)
-				recordSkip(path, m.ID, err.Error())
-				return filepath.SkipDir
-			}
-			entryCount++
-			if len(m.Times.DateAbout.DateSort) >= 10 {
-				referencedDates[m.Times.DateAbout.DateSort] = true
-			}
-			return filepath.SkipDir
-		})
+		relEntryDir, err := archive.RelSlash(archiveDir, path)
 		if err != nil {
 			return nil, err
 		}
+		dstEntryDir := filepath.Join(stagingDir, filepath.FromSlash(relEntryDir))
+		if err := copyEntryBundle(ctx, path, dstEntryDir, m, st); err != nil {
+			_ = os.RemoveAll(dstEntryDir)
+			recordSkip(path, m.ID, err.Error())
+			continue
+		}
+		entryCount++
+		if len(m.Times.DateAbout.DateSort) >= 10 {
+			referencedDates[m.Times.DateAbout.DateSort] = true
+		}
 	}
+	_ = exportsRoot
+	_ = fs.SkipDir
+	_ = roots
 
 	// Copy referenced world snapshots when exporting family timeline.
 	if !privateOnly {

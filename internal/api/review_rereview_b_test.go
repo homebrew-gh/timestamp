@@ -47,14 +47,12 @@ func TestRereviewB1_NostrOnlyRequiresFreshNIP98ToSetPassword(t *testing.T) {
 		t.Fatalf("stolen Nostr-only session planted password without NIP-98 proof! got %d", cFail)
 	}
 
-	// Providing a fresh NIP-98 auth_event signed by Bob succeeds (200).
-	evProof := signEventForURL(t, bobSK, ts.URL+"/api/v1/me/profile", "PATCH", "")
-	cOK, resOK := doJSON(t, client, "PATCH", ts.URL+"/api/v1/me/profile", bobTok, map[string]any{
-		"password":   "bobs-chosen-password",
-		"auth_event": evProof,
+	// Providing a fresh NIP-98 X-TimeStamp-Step-Up header signed by Bob succeeds (200).
+	cOK, resOK := doJSONStepUp(t, client, ts.URL, "PATCH", ts.URL+"/api/v1/me/profile", bobTok, bobSK, map[string]any{
+		"password": "bobs-chosen-password",
 	})
 	if cOK != 200 {
-		t.Fatalf("setting password with fresh NIP-98 proof failed (%d): %+v", cOK, resOK)
+		t.Fatalf("setting password with fresh NIP-98 step-up failed (%d): %+v", cOK, resOK)
 	}
 }
 
@@ -136,27 +134,27 @@ func TestRereviewB4_UniquenessAndValidationBeforeDiskNoOrphans(t *testing.T) {
 	dataDir, _, ts, sess := setupReviewServer(t)
 	client := ts.Client()
 
-	// 1. Duplicate entity external_id -> 409, zero orphan in entities.json.
-	c1, _ := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entities", sess.Token, map[string]any{
+	// 1. Archive-wide entity external_id is idempotent (200 returning existing entity, zero duplicate on disk).
+	c1, ent1 := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entities", sess.Token, map[string]any{
 		"kind": "person", "visibility": "archive", "name": "Ent 1", "external_id": "dup-ext-1",
 	})
 	if c1 != 201 {
 		t.Fatalf("entity 1: %d", c1)
 	}
-	c2, _ := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entities", sess.Token, map[string]any{
+	c2, ent2 := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entities", sess.Token, map[string]any{
 		"kind": "person", "visibility": "archive", "name": "Ent 2 Duplicate", "external_id": "dup-ext-1",
 	})
-	if c2 != 409 {
-		t.Fatalf("duplicate external_id expected 409, got %d", c2)
+	if c2 != 200 || ent2["id"] != ent1["id"] {
+		t.Fatalf("duplicate archive external_id expected 200 converging on %v, got %d (%+v)", ent1["id"], c2, ent2)
 	}
 	rawEnts, _ := os.ReadFile(filepath.Join(dataDir, "archives", "family", "entities.json"))
 	if strings.Contains(string(rawEnts), "Ent 2 Duplicate") {
-		t.Fatalf("rejected entity wrote orphan into entities.json!")
+		t.Fatalf("converged entity wrote duplicate into entities.json!")
 	}
 
-	// 2. Duplicate media ID across entries -> 409, no orphan entry folder created.
+	// 2. Client-sent media ID is ignored and replaced server-side (R4-P4): reusing it succeeds 201 with distinct server UUID.
 	medID := uuid.Must(uuid.NewV7()).String()
-	cE1, _ := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entries", sess.Token, map[string]any{
+	cE1, e1 := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entries", sess.Token, map[string]any{
 		"type": "photo", "visibility": "family",
 		"times": map[string]any{"date_about": map[string]any{"date_sort": "2026-12-05"}},
 		"title": "Media Owner 1",
@@ -165,18 +163,19 @@ func TestRereviewB4_UniquenessAndValidationBeforeDiskNoOrphans(t *testing.T) {
 	if cE1 != 201 {
 		t.Fatalf("entry 1: %d", cE1)
 	}
-	cE2, _ := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entries", sess.Token, map[string]any{
+	cE2, e2 := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entries", sess.Token, map[string]any{
 		"type": "photo", "visibility": "family",
 		"times": map[string]any{"date_about": map[string]any{"date_sort": "2026-12-06"}},
-		"title": "Media Duplicate Orphan",
+		"title": "Media Reused Client ID",
 		"media": []map[string]any{{"id": medID, "role": "primary", "origin": "immich", "external_ref": "immich:asset-1", "mime": "image/jpeg", "bytes": 10, "sha256": strings.Repeat("d", 64)}},
 	})
-	if cE2 != 409 {
-		t.Fatalf("duplicate media ID expected 409, got %d", cE2)
+	if cE2 != 201 {
+		t.Fatalf("reused client media ID expected 201 (R4-P4), got %d", cE2)
 	}
-	famMatches, _ := filepath.Glob(filepath.Join(dataDir, "archives", "family", "family", "2026", "*"))
-	if len(famMatches) != 1 {
-		t.Fatalf("rejected duplicate-media entry left orphan folder behind: %v", famMatches)
+	m1 := e1["media"].([]any)[0].(map[string]any)["id"].(string)
+	m2 := e2["media"].([]any)[0].(map[string]any)["id"].(string)
+	if m1 == medID || m2 == medID || m1 == m2 {
+		t.Fatalf("expected fresh distinct server-assigned media IDs, got m1=%s m2=%s (client=%s)", m1, m2, medID)
 	}
 
 	// 3. Shared event precision 'circa' -> 400 (never written to disk and never 500).
@@ -390,11 +389,20 @@ func TestRereviewB11AndB13_EncryptedEntriesAndRestorePermissions(t *testing.T) {
 		t.Fatalf("owner Alex failed to restore her own soft-deleted private entry: %d (%+v)", cOwn, ownRes)
 	}
 
-	// 2. Soft-delete again -> Admin Sam (full session) CAN restore Alex's private entry, getting ONLY status+id (200).
+	// 2. Soft-delete again -> Admin Sam CANNOT restore Alex's private entry (404 per R4-P6),
+	// whereas Admin Sam CAN restore Alex's soft-deleted family entry (200 with {status,id}).
 	doJSON(t, client, "DELETE", ts.URL+"/api/v1/archives/family/entries/"+alexEntID, alexTok, nil)
-	cAdm, admRes := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entries/"+alexEntID+"/restore", sess.Token, nil)
+	if cAdmPriv, _ := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entries/"+alexEntID+"/restore", sess.Token, nil); cAdmPriv != 404 {
+		t.Fatalf("admin restore of private entry expected 404 (R4-P6), got %d", cAdmPriv)
+	}
+	_, alexFam := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entries", alexTok, map[string]any{
+		"type": "text", "visibility": "family", "times": map[string]any{"date_about": map[string]any{"date_sort": "2026-12-07"}}, "title": "Alex Family Entry",
+	})
+	alexFamID := alexFam["id"].(string)
+	doJSON(t, client, "DELETE", ts.URL+"/api/v1/archives/family/entries/"+alexFamID, alexTok, nil)
+	cAdm, admRes := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entries/"+alexFamID+"/restore", sess.Token, nil)
 	if cAdm != 200 || len(admRes) != 2 || admRes["status"] != "restored" {
-		t.Fatalf("admin restore expected 200 with only {status,id}, got %d (%+v)", cAdm, admRes)
+		t.Fatalf("admin restore of family entry expected 200 with only {status,id}, got %d (%+v)", cAdm, admRes)
 	}
 }
 

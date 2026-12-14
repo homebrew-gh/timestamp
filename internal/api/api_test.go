@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -74,6 +75,63 @@ func signEventForURL(t *testing.T, sk, fullURL, method, challenge string) *nostr
 	return ev
 }
 
+func doJSONStepUp(t *testing.T, client *http.Client, tsURL, method, fullURL, bearer, sk string, body any) (int, map[string]any) {
+	t.Helper()
+	var bodyBytes []byte
+	var err error
+	if body != nil {
+		bodyBytes, err = json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal step-up body: %v", err)
+		}
+	}
+	code, chRes := doJSON(t, client, "POST", tsURL+"/api/v1/auth/nostr/challenge", bearer, map[string]any{"purpose": "step_up"})
+	if code != 200 {
+		t.Fatalf("step_up challenge failed (%d): %+v", code, chRes)
+	}
+	pk, _ := nostr.GetPublicKey(sk)
+	sum := sha256.Sum256(bodyBytes)
+	ev := &nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Timestamp(time.Now().UTC().Unix()),
+		Kind:      27235,
+		Tags: nostr.Tags{
+			{"u", fullURL},
+			{"method", method},
+			{"challenge", chRes["challenge"].(string)},
+			{"payload", hex.EncodeToString(sum[:])},
+		},
+	}
+	if err := ev.Sign(sk); err != nil {
+		t.Fatalf("sign step-up event: %v", err)
+	}
+	evB, _ := json.Marshal(ev)
+	var rdr io.Reader
+	if bodyBytes != nil {
+		rdr = bytes.NewReader(bodyBytes)
+	}
+	req, err := http.NewRequest(method, fullURL, rdr)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if bodyBytes != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	req.Header.Set("X-TimeStamp-Step-Up", "Nostr "+base64.StdEncoding.EncodeToString(evB))
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("do %s %s: %v", method, fullURL, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var out map[string]any
+	_ = json.Unmarshal(raw, &out)
+	return resp.StatusCode, out
+}
+
 // TestPhase1ExitDrillsHTTP exercises Exit Drills #2, #3, #4, and #6 end to end
 // over the HTTP API (multi-user sign-in, private/family isolation across
 // drafts/sharing/wall/dial/world/FTS5, plain-folder export, and full restore).
@@ -129,27 +187,22 @@ func TestPhase1ExitDrillsHTTP(t *testing.T) {
 	}
 	samAmberSess := verAmber["session"].(map[string]any)["token"].(string)
 
-	// Cannot remove Sam's only Nostr key yet (with NIP-98 step-up from existing key).
-	stepUpDelLast := signEventForURL(t, skAmber, ts.URL+"/api/v1/me/nostr-keys/"+pkAmber, "DELETE", "")
-	code, _ = doJSON(t, client, "DELETE", ts.URL+"/api/v1/me/nostr-keys/"+pkAmber, samAmberSess, map[string]any{
-		"auth_event": stepUpDelLast,
-	})
+	// Cannot remove Sam's only Nostr key yet (with NIP-98 step-up header from existing key).
+	code, _ = doJSONStepUp(t, client, ts.URL, "DELETE", ts.URL+"/api/v1/me/nostr-keys/"+pkAmber, samAmberSess, skAmber, nil)
 	if code != 400 {
 		t.Fatalf("expected 400 removing last way in, got %d", code)
 	}
 
-	// Add browser extension key #2 (with NIP-98 step-up from existing Amber key), sign in with it, remove Amber key #1 -> Amber session ends!
+	// Add browser extension key #2 (with NIP-98 step-up header from existing Amber key), sign in with it, remove Amber key #1 -> Amber session ends!
 	skExt := nostr.GeneratePrivateKey()
 	code, chAdd := doJSON(t, client, "POST", ts.URL+"/api/v1/auth/nostr/challenge", samTokenBoot, map[string]any{"purpose": "add_key"})
 	if code != 200 {
 		t.Fatalf("add_key challenge failed: %d", code)
 	}
 	evAdd := signEventForURL(t, skExt, ts.URL+"/api/v1/me/nostr-keys", "POST", chAdd["challenge"].(string))
-	stepUpAdd := signEventForURL(t, skAmber, ts.URL+"/api/v1/me/nostr-keys", "POST", "")
-	code, _ = doJSON(t, client, "POST", ts.URL+"/api/v1/me/nostr-keys", samTokenBoot, map[string]any{
-		"label":      "Browser Extension",
-		"event":      evAdd,
-		"auth_event": stepUpAdd,
+	code, _ = doJSONStepUp(t, client, ts.URL, "POST", ts.URL+"/api/v1/me/nostr-keys", samTokenBoot, skAmber, map[string]any{
+		"label": "Browser Extension",
+		"event": evAdd,
 	})
 	if code != 201 {
 		t.Fatalf("add_key failed: %d", code)
@@ -163,11 +216,8 @@ func TestPhase1ExitDrillsHTTP(t *testing.T) {
 	}
 	samExtSess := verExt["session"].(map[string]any)["token"].(string)
 
-	// Remove Amber key (with NIP-98 step-up from Ext key) -> Amber session is immediately rejected (401), Ext session works!
-	stepUpDelAmber := signEventForURL(t, skExt, ts.URL+"/api/v1/me/nostr-keys/"+pkAmber, "DELETE", "")
-	code, _ = doJSON(t, client, "DELETE", ts.URL+"/api/v1/me/nostr-keys/"+pkAmber, samExtSess, map[string]any{
-		"auth_event": stepUpDelAmber,
-	})
+	// Remove Amber key (with NIP-98 step-up header from Ext key) -> Amber session is immediately rejected (401), Ext session works!
+	code, _ = doJSONStepUp(t, client, ts.URL, "DELETE", ts.URL+"/api/v1/me/nostr-keys/"+pkAmber, samExtSess, skExt, nil)
 	if code != 204 {
 		t.Fatalf("remove Amber key failed: %d", code)
 	}
@@ -428,7 +478,7 @@ func TestPhase1ExitDrillsHTTP(t *testing.T) {
 
 	// Both Alex (password) and Sam (Ext Nostr key) sign in on the restored machine and see shared entry!
 	code, alexLogin := doJSON(t, client, "POST", tsRestored.URL+"/api/v1/auth/login", "", map[string]any{
-		"email":    "alex@example.com",
+		"username": "alex",
 		"password": "alex-secret-pass",
 	})
 	if code != 200 {

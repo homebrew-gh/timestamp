@@ -450,14 +450,14 @@ func TestRereviewA4_ExternalIDIsolatedPerOwnerAndVisibility(t *testing.T) {
 		}
 	}
 
-	// Alex retrying her OWN external_id IS idempotent.
+	// Alex retrying her OWN external_id IS idempotent (200 OK).
 	cDup, resDup := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/entries", alexTok, map[string]any{
 		"type": "text", "visibility": "family", "external_id": "ext-priv-secret",
 		"times": map[string]any{"date_about": map[string]any{"date_sort": "2026-12-03"}},
 		"title": "Retry",
 	})
-	if cDup != 201 || resDup["title"] != "Alex Own ext-priv-secret" {
-		t.Fatalf("expected Alex idempotent retry to return her own entry, got %d (%+v)", cDup, resDup)
+	if cDup != 200 || resDup["title"] != "Alex Own ext-priv-secret" {
+		t.Fatalf("expected Alex idempotent retry to return 200 with her own entry, got %d (%+v)", cDup, resDup)
 	}
 
 	// Sam retrying her own private external_id via a family-only token MUST NOT return the private entry.
