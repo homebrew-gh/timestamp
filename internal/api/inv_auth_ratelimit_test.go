@@ -84,12 +84,19 @@ func TestInvAuthLoginUsernameAndEmailShareOneBucket(t *testing.T) {
 	}
 }
 
+// TestInvAuthCorrectPasswordFromOtherIPNotLockedOut: R2-A2. An attacker who has used
+// up one address's failure bucket (but not the account's ceiling) doesn't lock the
+// owner out from another address. (Past the account ceiling only a trusted device or
+// Nostr gets through: TestInvAuthR4ValidDeviceNotBlockedByNeighbours.)
 func TestInvAuthCorrectPasswordFromOtherIPNotLockedOut(t *testing.T) {
-	r := invAuthNewRig(t, func(c *config.Config) { c.TrustProxy = true }, invAuthLimits(10000, 5))
-	for i := 0; i < 8; i++ {
-		invAuthLogin(t, r, invAuthAdminUser, "wrong-guess", invAuthHdr("X-Forwarded-For", "203.0.113.66"))
+	e := invAuthR4NewEnv(t, invAuthR4Opts{})
+	if e.lim.perAddr+6 >= e.lim.perAcct {
+		t.Fatalf("test needs per-address (%d) well below per-account (%d)", e.lim.perAddr, e.lim.perAcct)
 	}
-	if res := invAuthLogin(t, r, invAuthAdminUser, invAuthAdminPass, invAuthHdr("X-Forwarded-For", "198.51.100.7")); res.code != 200 {
+	if !e.exhaustAddr(invAuthAdminUser, invAuthAdminPass, "203.0.113.66", 0) {
+		t.Errorf("[R3-N12] %d failures from one address never produced 429 (per-address limit %d)", e.lim.perAddr+6, e.lim.perAddr)
+	}
+	if res := e.login(invAuthAdminUser, invAuthAdminPass, "198.51.100.7", nil, false); res.code != 200 {
 		t.Errorf("[R2-A2] owner's correct password from a different IP refused after an attacker's failures: %d %s", res.code, res.errText())
 	}
 }

@@ -94,8 +94,14 @@ func invPrivSetup(t *testing.T) *invPrivEnv {
 }
 
 func (e *invPrivEnv) invite(name, role string) string {
+	return e.inviteTo("family", name, role)
+}
+
+// inviteTo invites a brand-new account into archive slug (sam must own it)
+// and returns its session token.
+func (e *invPrivEnv) inviteTo(slug, name, role string) string {
 	e.t.Helper()
-	code, inv := doJSON(e.t, e.c, "POST", e.url+"/api/v1/archives/family/invitations", e.sam, map[string]any{"role": role, "email": name + "@example.com"})
+	code, inv := doJSON(e.t, e.c, "POST", e.url+"/api/v1/archives/"+slug+"/invitations", e.sam, map[string]any{"role": role, "email": name + "@example.com"})
 	if code != 201 {
 		e.t.Fatalf("setup: invite %s -> %d %v", name, code, inv)
 	}
@@ -112,6 +118,25 @@ func (e *invPrivEnv) invite(name, role string) string {
 // status and exact body.
 func (e *invPrivEnv) raw(method, path, tok string, body any) (int, string) {
 	return e.rawURL(method, e.url+"/api/v1/archives/family"+path, tok, body, nil)
+}
+
+// rawIn is raw against archive slug ("" means family).
+func (e *invPrivEnv) rawIn(slug, method, path, tok string, body any) (int, string) {
+	if slug == "" {
+		slug = "family"
+	}
+	return e.rawURL(method, e.url+"/api/v1/archives/"+slug+path, tok, body, nil)
+}
+
+// jsIn is js against archive slug.
+func (e *invPrivEnv) jsIn(slug, method, path, tok string, body any) (int, map[string]any) {
+	e.t.Helper()
+	code, s := e.rawIn(slug, method, path, tok, body)
+	out := map[string]any{}
+	if strings.TrimSpace(s) != "" {
+		_ = json.Unmarshal([]byte(s), &out)
+	}
+	return code, out
 }
 
 func (e *invPrivEnv) rawURL(method, fullURL, tok string, body any, hdr map[string]string) (int, string) {
@@ -211,11 +236,11 @@ func (e *invPrivEnv) world(id, date, headline string) {
 
 func (e *invPrivEnv) entryDir(id string) string {
 	e.t.Helper()
-	var rel string
-	if err := e.db.QueryRow(`SELECT manifest_relpath FROM entries WHERE id = ?`, id).Scan(&rel); err != nil {
+	var rel, slug string
+	if err := e.db.QueryRow(`SELECT e.manifest_relpath, a.slug FROM entries e JOIN archives a ON a.id = e.archive_id WHERE e.id = ?`, id).Scan(&rel, &slug); err != nil {
 		e.t.Fatalf("manifest_relpath(%s): %v", id, err)
 	}
-	return filepath.Dir(filepath.Join(e.dataDir, "archives", "family", filepath.FromSlash(rel)))
+	return filepath.Dir(filepath.Join(e.dataDir, "archives", slug, filepath.FromSlash(rel)))
 }
 
 func (e *invPrivEnv) readFile(p string) string {

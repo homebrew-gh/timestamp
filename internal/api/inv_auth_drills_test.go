@@ -44,7 +44,8 @@ func TestInvAuthDrillConcurrentGuessesDefaultLimits(t *testing.T) {
 		t0 := time.Now().UTC()
 		s.now = func() time.Time { return t0 }
 	})
-	perAcct := r.srv.rateLimitPerAcct
+	// From one address the binding limit is the per-address default (SCHEMA §8 SM 1).
+	perAcct := min(invAuthSpecPerAddr, invAuthSpecPerAcct)
 	var evaluated atomic.Int32
 	var wg sync.WaitGroup
 	start := make(chan struct{})
@@ -83,5 +84,60 @@ func TestInvAuthDrillLimiterCostDoesNotGrowWithKeys(t *testing.T) {
 	per := time.Since(start) / probes
 	if per > 100*time.Microsecond {
 		t.Errorf("[R3-N13] limiter costs %v per request with 8,000 live keys; sweeping must not run on every request", per)
+	}
+}
+
+// TestInvAuthDrillFloodAtDefaultCapacity: R4-A2 at real volume. Whatever hooks exist,
+// the limiter runs with its default request-rate capacity and the spec's default
+// failure limits; 140,000 distinct /64s (more than twice any default capacity up to
+// 65,536) must not evict the account ceiling, and must leave the map refusing new keys.
+func TestInvAuthDrillFloodAtDefaultCapacity(t *testing.T) {
+	e := invAuthR4NewEnv(t, invAuthR4Opts{noProxy: true, reqPerIP: 50})
+	e.lim.rateMapCap = 65536
+	invAuthR4FloodCheck(t, e, 140000)
+}
+
+// TestInvAuthDrillStepUpOracleAtDefaults: R4-A5 at the review's scale. 150 wrong
+// current_password step-ups through one stolen session, default limits: at most the
+// spec's per-address default (20) may be evaluated, and the correct password is then
+// refused.
+func TestInvAuthDrillStepUpOracleAtDefaults(t *testing.T) {
+	clock := invAuthNewClock(time.Now().UTC())
+	r := invAuthNewRig(t, nil, func(s *Server) { s.now = clock.now; s.auth.WithClock(clock.now) })
+	evaluated := 0
+	for i := 0; i < 150; i++ {
+		code, _ := doJSON(t, r.c, "PATCH", r.ts.URL+"/api/v1/me/profile", r.admin, map[string]any{"password": "attacker-pass-1", "current_password": fmt.Sprintf("guess-%d", i)})
+		if code == 403 {
+			evaluated++
+		}
+	}
+	if evaluated > invAuthSpecPerAddr {
+		t.Errorf("[R4-A5] %d of 150 wrong current_password step-ups were evaluated at default limits (per-address default %d)", evaluated, invAuthSpecPerAddr)
+	}
+	if code, _ := doJSON(t, r.c, "PATCH", r.ts.URL+"/api/v1/me/profile", r.admin, map[string]any{"password": "attacker-pass-1", "current_password": invAuthAdminPass}); code != 429 {
+		t.Errorf("[R4-A5] after 150 guesses the correct current_password -> %d; want 429 until the window passes", code)
+	}
+}
+
+// TestInvAuthDrillInviteAcceptOracleAtDefaults: R4-A1 at the review's scale (X1).
+// With sam's login already at its ceiling, 100 anonymous accepts of an invitation to
+// sam's email, then the correct password: every one is 401 and none mints a session.
+func TestInvAuthDrillInviteAcceptOracleAtDefaults(t *testing.T) {
+	e := invAuthR4NewEnv(t, invAuthR4Opts{})
+	itok := invAuthR4EveInvitesSam(t, e, "evearch")
+	e.exhaustAccount(invAuthAdminUser, invAuthAdminPass)
+	for i := 0; i <= 100; i++ {
+		pw := fmt.Sprintf("wrong-%d", i)
+		if i == 100 {
+			pw = invAuthAdminPass
+		}
+		res := e.send(invAuthReq{method: "POST", path: "/api/v1/invitations/accept", jsonBody: map[string]any{"token": itok, "password": pw},
+			header: invAuthHdr("Origin", e.baseURL, "X-Forwarded-For", "198.51.100.200")})
+		if res.code != 401 && res.code != 429 {
+			t.Errorf("[R4-A1] anonymous accept guess %d -> %d %s", i, res.code, res.errText())
+		}
+		if invAuthR4Token(res) != "" {
+			t.Fatalf("[R4-A1] anonymous accept minted a session for sam on guess %d", i)
+		}
 	}
 }

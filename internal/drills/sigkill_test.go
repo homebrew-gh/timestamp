@@ -60,6 +60,19 @@ func TestDrillSIGKILLLoop(t *testing.T) {
 		codes[op][c]++
 		mu.Unlock()
 	}
+	// distinctEnts returns up to two different archive-wide entity IDs. The
+	// API rightly rejects duplicate IDs in one entry (covered separately by
+	// TestInvStoreReconcileNoChurnOnDuplicateArrays), so the load here must
+	// send valid requests or the drill would exercise nothing.
+	distinctEnts := func() []string {
+		a := pick(&ents)
+		for i := 0; i < 8; i++ {
+			if b := pick(&ents); b != a {
+				return []string{a, b}
+			}
+		}
+		return []string{a}
+	}
 	op := func() {
 		n := rand.Intn(13)
 		mu.Lock()
@@ -82,12 +95,11 @@ func TestDrillSIGKILLLoop(t *testing.T) {
 			}
 		case n <= 4 || nIDs < 3:
 			mid, _ := uuid.NewV7()
-			ent := pick(&ents)
 			body := entryBody([]string{"family", "private"}[rand.Intn(2)], "e", fmt.Sprintf("19%02d-05-06", 50+rand.Intn(40)), map[string]any{
 				"type":       []string{"text", "photo"}[rand.Intn(2)],
 				"body":       strings.Repeat("z", 20000),
 				"location":   map[string]any{"label": "L", "lat": rand.Float64() * 90, "lon": rand.Float64() * 90},
-				"entity_ids": []string{ent, ent},
+				"entity_ids": distinctEnts(),
 				"links":      []any{map[string]any{"ref": fmt.Sprintf("cypherlog:project:%d", rand.Intn(99)), "relation": "about"}},
 				"media":      []any{media(mid.String(), "immich:asset:"+mid.String())},
 			})
@@ -128,7 +140,7 @@ func TestDrillSIGKILLLoop(t *testing.T) {
 			default:
 				body := map[string]any{"expected_revision": rev, "title": fmt.Sprintf("t%d", rand.Int()),
 					"type":       []string{"text", "photo", "video"}[rand.Intn(3)],
-					"entity_ids": []string{pick(&ents), pick(&ents)},
+					"entity_ids": distinctEnts(),
 					"location":   map[string]any{"lat": rand.Float64() * 50, "lon": rand.Float64() * 50},
 					"links": []any{map[string]any{"ref": fmt.Sprintf("cypherlog:project:%d", rand.Intn(99)), "relation": "about"},
 						map[string]any{"ref": "tailwatcher:trip:1", "relation": "about"}}}
@@ -227,6 +239,24 @@ func TestDrillSIGKILLLoop(t *testing.T) {
 			}
 			t.Errorf("[%s] %d HTTP 500 responses from %s during the drill (codes %v)", id, m[500], opName, m)
 		}
+	}
+	// Coverage guard: a crash drill whose writes are all refused proves
+	// nothing. Require real successful entry writes, not just requests.
+	ok := func(op string, want ...int) int {
+		n := 0
+		for _, c := range want {
+			n += codes[op][c]
+		}
+		return n
+	}
+	if got := ok("create", 201); got < kills {
+		t.Errorf("[DRILL-COVERAGE] only %d successful entry creates over %d kills (codes %v): the drill is not exercising entry writes", got, kills, codes["create"])
+	}
+	if got := ok("patch", 200); got < kills/4 {
+		t.Errorf("[DRILL-COVERAGE] only %d successful entry edits over %d kills (codes %v)", got, kills, codes["patch"])
+	}
+	if got := ok("share", 200, 201); got == 0 {
+		t.Errorf("[DRILL-COVERAGE] no successful shares during the drill (codes %v)", codes["share"])
 	}
 	t.Logf("SIGKILL drill: %d kills in %s, entries=%d entities=%d events=%d, codes=%v", kills, time.Since(started).Round(time.Second), len(ids), len(ents), len(evs), codes)
 }

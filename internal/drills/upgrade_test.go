@@ -182,6 +182,9 @@ func TestDrillUpgrade(t *testing.T) {
 		t.Errorf("[R3-N1] files quarantined after HEAD serve/PATCH: %v", q)
 	}
 	srv.stop()
+	drillMinRows(t, filepath.Join(dataDir, "timestamp.db"), "upgrade drill "+from, map[string]int{
+		"entries": len(entries) - 1, "entry_revisions": len(entries), "entities": 2, "shared_events": 1, "archive_members": 1,
+	})
 	diffs, _ := liveVsRebuilt(t, dataDir)
 	for _, d := range diffs {
 		side := "LIVE-only"

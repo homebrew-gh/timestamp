@@ -1,10 +1,12 @@
 package api
 
 // INVARIANTS.md #11 "Widening copies, narrowing moves, and only the owner does
-// either", plus the edit rule from SCHEMA §2: only the owner changes content,
-// visibility or existence; contributors may only correct transcripts (valid
-// media keys) and pin (matching date); readers are read-only; restore is owner
-// or admin only and answers with a status alone.
+// either", plus the edit rule from SCHEMA §2 (rule 22): only the owner changes
+// content, visibility or existence; contributors may only correct transcripts
+// (valid media keys) and pin (matching date); readers are read-only; restore is
+// the owner's, or an admin's for family and public entries only, and answers
+// with a status alone. Media IDs are assigned by the server (SCHEMA §8,
+// Security mechanisms, 4), so every test reads them back from disk.
 
 import (
 	"encoding/json"
@@ -13,17 +15,20 @@ import (
 	"testing"
 )
 
+// invPrivAudioMedia is a remote (Immich) audio file. id is only the client's
+// suggestion, which the server ignores; client_ref is the client's own
+// correlation value.
 func invPrivAudioMedia(id, sha string) map[string]any {
-	return map[string]any{"id": id, "role": "primary", "origin": "immich", "external_ref": "immich:asset:" + id[:8], "mime": "audio/ogg", "sha256": sha}
+	return map[string]any{"id": id, "client_ref": "cref-" + id, "role": "primary", "origin": "immich", "external_ref": "immich:asset:" + id[:8], "mime": "audio/ogg", "sha256": sha}
 }
 
 func TestInvPrivEditRuleOwnerContributorReader(t *testing.T) {
 	e := invPrivSetup(t)
-	mid := invPrivNewUUID()
 	e.world("invpriv-wi-same", "2001-02-03", "Same day")
 	e.world("invpriv-wi-other", "1969-07-20", "Other day")
 	ae := e.mustOK(201, "POST", "/entities", e.sam, map[string]any{"name": "Archive Person", "visibility": "archive"})
-	fam := e.mustEntry(e.sam, map[string]any{"visibility": "family", "type": "audio", "title": "sam's memo", "media": []any{invPrivAudioMedia(mid, strings.Repeat("a", 64))}})
+	fam := e.mustEntry(e.sam, map[string]any{"visibility": "family", "type": "audio", "title": "sam's memo", "media": []any{invPrivAudioMedia(invPrivNewUUID(), strings.Repeat("a", 64))}})
+	mid := e.mediaIDs(fam)[0]
 	famDir := e.entryDir(fam)
 	manifestBefore := e.readFile(filepath.Join(famDir, "entry.json"))
 
@@ -256,9 +261,9 @@ func TestInvPrivShareStripsPrivateMetadata(t *testing.T) {
 
 func TestInvPrivReshareRevisesSameCopyAndKeepsCorrections(t *testing.T) {
 	e := invPrivSetup(t)
-	m1, m2 := invPrivNewUUID(), invPrivNewUUID()
 	src := e.mustEntry(e.sam, map[string]any{"visibility": "private", "type": "audio", "title": "memo v1",
-		"media": []any{invPrivAudioMedia(m1, strings.Repeat("a", 64)), invPrivAudioMedia(m2, strings.Repeat("b", 64))}})
+		"media": []any{invPrivAudioMedia(invPrivNewUUID(), strings.Repeat("a", 64)), invPrivAudioMedia(invPrivNewUUID(), strings.Repeat("b", 64))}})
+	m2 := e.mediaBySHA(src)[strings.Repeat("b", 64)]
 	sh := e.mustOK(201, "POST", "/entries/"+src+"/share", e.sam, map[string]any{"expected_revision": 1})
 	cp := sh["id"].(string)
 	var cm1 string
@@ -334,8 +339,8 @@ func TestInvPrivEncryptedEntriesNeverRewrittenAsPlaintext(t *testing.T) {
 	checkStillEncrypted("Done", encManifest, "PLAINTEXT-DONE")
 
 	// A contributor's transcript correction can't rewrite an encrypted family entry either.
-	mid := invPrivNewUUID()
-	encFam := e.mustEntry(e.sam, map[string]any{"visibility": "family", "type": "audio", "media": []any{invPrivAudioMedia(mid, strings.Repeat("c", 64))}})
+	encFam := e.mustEntry(e.sam, map[string]any{"visibility": "family", "type": "audio", "media": []any{invPrivAudioMedia(invPrivNewUUID(), strings.Repeat("c", 64))}})
+	mid := e.mediaIDs(encFam)[0]
 	e.setEncrypted(encFam)
 	if code, _ := e.js("PATCH", "/entries/"+encFam, e.alex, map[string]any{"expected_revision": 1, "transcript_corrections": map[string]any{mid: "PLAINTEXT-CORR"}}); code != 400 {
 		t.Errorf("[R2-B11] transcript correction on an encrypted entry -> %d, want 400", code)
@@ -381,17 +386,38 @@ func TestInvPrivRestoreOwnerOrAdminStatusOnly(t *testing.T) {
 			t.Errorf("[R2-B13] %s restore response leaks entry content: %s", who, invPrivTrunc(body))
 		}
 	}
-	// Admin may restore, but learns nothing and still cannot read it.
-	code, body := e.raw("POST", "/entries/"+ap+"/restore", e.sam, nil)
+	// Rule 22: an admin may restore soft-deleted family and public entries only.
+	// Someone else's private one is hidden from the admin like from anyone else.
+	c1, b1 := e.raw("POST", "/entries/"+ap+"/restore", e.sam, nil)
+	c2, b2 := e.raw("POST", "/entries/"+invPrivFakeEntryID+"/restore", e.sam, nil)
+	if c1 != c2 || invPrivNormalize(b1, ap) != invPrivNormalize(b2, invPrivFakeEntryID) {
+		t.Errorf("[R4-P6] admin restoring alex's deleted private entry answered %d %s ; a missing ID %d %s", c1, invPrivTrunc(b1), c2, invPrivTrunc(b2))
+	}
+	var apDel *string
+	_ = e.db.QueryRow(`SELECT deleted_utc FROM entries WHERE id = ?`, ap).Scan(&apDel)
+	if apDel == nil {
+		t.Errorf("[R4-P6] the admin un-deleted alex's private entry")
+	}
+	// A family entry the admin may restore, learning nothing beyond the status.
+	af := e.mustEntry(e.alex, map[string]any{"visibility": "family", "title": "ALEX FAMILY TITLE", "body": "alex body"})
+	e.mustOK(204, "DELETE", "/entries/"+af, e.alex, nil)
+	code, body := e.raw("POST", "/entries/"+af+"/restore", e.sam, nil)
 	if code != 200 {
-		t.Errorf("[R2-B13] admin restore of alex's deleted private entry -> %d %s, want 200", code, invPrivTrunc(body))
+		t.Errorf("[R2-B13] admin restore of alex's deleted family entry -> %d %s, want 200", code, invPrivTrunc(body))
 	}
 	statusOnly("admin", body)
-	if code, _ := e.raw("GET", "/entries/"+ap, e.sam, nil); code != 404 {
-		t.Errorf("[R2-B13] after restoring it, admin can read alex's private entry (%d)", code)
+	if code, _ := e.raw("GET", "/entries/"+af, e.bob, nil); code != 200 {
+		t.Errorf("[R2-B13] after the admin restored it, the family cannot read alex's family entry (%d)", code)
 	}
-	if code, _ := e.raw("GET", "/entries/"+ap, e.alex, nil); code != 200 {
-		t.Errorf("[R2-B13] alex cannot read his entry after admin restore (%d)", code)
+	// alex restores his own private entry.
+	// (Skipped when the admin's refused restore above already un-deleted it: that is [R4-P6].)
+	if apDel != nil {
+		if code, body := e.raw("POST", "/entries/"+ap+"/restore", e.alex, nil); code != 200 {
+			t.Errorf("[R2-B13] owner restore of own deleted private entry -> %d %s, want 200", code, invPrivTrunc(body))
+		}
+	}
+	if code, _ := e.raw("GET", "/entries/"+ap, e.sam, nil); code != 404 {
+		t.Errorf("[R2-B13] after alex restored it, the admin can read alex's private entry (%d)", code)
 	}
 	// Non-admin owner restores his own.
 	ap2 := e.mustEntry(e.alex, map[string]any{"visibility": "after_death", "title": "ALEX LEGACY"})
@@ -413,8 +439,8 @@ func TestInvPrivRestoreOwnerOrAdminStatusOnly(t *testing.T) {
 	e.mustOK(204, "DELETE", "/entries/"+a1, e.alex, nil)
 	e.mustEntry(e.alex, map[string]any{"visibility": "family", "title": "replacement", "external_id": "imp:9"})
 	code, body = e.raw("POST", "/entries/"+a1+"/restore", e.alex, nil)
-	if code != 409 {
-		t.Errorf("[R3-N9] restore that collides on external_id -> %d %s, want 409", code, invPrivTrunc(body))
+	if code != 409 || !invPrivExactError(body, invPrivConflictError) {
+		t.Errorf("[R3-N9] restore that collides on external_id -> %d %s, want exactly 409 {\"error\":\"conflict\"} (SCHEMA §8, Security mechanisms, 4)", code, invPrivTrunc(body))
 	}
 	var del *string
 	_ = e.db.QueryRow(`SELECT deleted_utc FROM entries WHERE id = ?`, a1).Scan(&del)

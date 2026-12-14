@@ -209,8 +209,23 @@ func TestInvAuthChallengesAreSingleUseAndPurposeBound(t *testing.T) {
 		t.Errorf("[R3-N5] key attached through a mis-bound challenge")
 	}
 
-	// Anonymous callers can't get an add_key challenge.
+	// Anonymous callers can't get an add_key or step_up challenge.
 	if c, _ := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/auth/nostr/challenge", "", map[string]any{"purpose": "add_key"}); c == 200 {
 		t.Errorf("[R1-#1] anonymous caller received an add_key challenge")
+	}
+	if c, _ := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/auth/nostr/challenge", "", map[string]any{"purpose": "step_up"}); c == 200 {
+		t.Errorf("[R4-A9] anonymous caller received a step_up challenge")
+	}
+	// A step_up challenge is not a sign-in or add_key challenge.
+	_, su := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/auth/nostr/challenge", r.admin, map[string]any{"purpose": "step_up"})
+	if suCh, _ := su["challenge"].(string); suCh != "" {
+		ev := signEventForURL(t, r.skA, verify, "POST", suCh)
+		if c, _ := doJSON(t, r.c, "POST", verify, "", ev); c == 200 {
+			t.Errorf("[R4-A9] a step_up challenge was accepted for sign-in")
+		}
+		ev = signEventForURL(t, skX, r.u("/api/v1/me/nostr-keys"), "POST", suCh)
+		if c, _ := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/me/nostr-keys", r.admin, map[string]any{"label": "x", "event": ev, "current_password": invAuthAdminPass}); c >= 200 && c < 300 {
+			t.Errorf("[R4-A9] a step_up challenge was accepted as an add_key challenge")
+		}
 	}
 }

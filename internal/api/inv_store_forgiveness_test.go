@@ -15,6 +15,8 @@ import (
 // archive.json must never remove members (everyone would get 404), must never
 // cascade-delete [db] state, and must leave a usable archive.json behind so the
 // next rebuild from disk alone still knows the members (R3-N2, R2-B7, R1-#9).
+// Only a missing archive.json is regenerated; an unparseable one stays
+// byte-identical in place with a copy in quarantine (SCHEMA §6, rule 1).
 func TestInvStoreArchiveJSONFallbackKeepsMembers(t *testing.T) {
 	for _, mode := range []string{"missing", "typo", "empty"} {
 		t.Run(mode, func(t *testing.T) {
@@ -60,6 +62,33 @@ func TestInvStoreArchiveJSONFallbackKeepsMembers(t *testing.T) {
 				if code, _ := r.doAs(tok, "GET", "/entries/"+id, nil); code != 200 {
 					t.Errorf("[R3-N2] %s archive.json: %s locked out of their archive after reindex (GET entry -> %d)", mode, who, code)
 				}
+			}
+			if mode != "missing" {
+				// SCHEMA §6 case 1: an unparseable archive.json is copied to
+				// quarantine and the original stays byte-identical in place;
+				// the server must not regenerate over it (rule 1).
+				broken := map[string][]byte{"typo": []byte(strings.Replace(string(raw), `"slug"`, `,"slug"`, 1)), "empty": nil}[mode]
+				if got, err := os.ReadFile(ap); err != nil || string(got) != string(broken) {
+					t.Errorf("[RULE-1] %s archive.json was moved or rewritten in place by reindex (err=%v); the original must stay byte-identical", mode, err)
+				}
+				copied := false
+				for _, f := range invStoreListFiles(filepath.Join(r.absData, "quarantine")) {
+					if strings.Contains(f, "archive.json") {
+						if b, _ := os.ReadFile(filepath.Join(r.absData, "quarantine", f)); string(b) == string(broken) {
+							copied = true
+						}
+					}
+				}
+				if !copied {
+					t.Errorf("[RULE-1] %s archive.json: no byte-identical copy in data/quarantine/", mode)
+				}
+				r.restart()
+				for who, tok := range map[string]string{"sam": r.tok, "alex": alexTok} {
+					if code, _ := r.doAs(tok, "GET", "/entries/"+id, nil); code != 200 {
+						t.Errorf("[R3-N2] %s archive.json: %s locked out after restart (GET entry -> %d)", mode, who, code)
+					}
+				}
+				return
 			}
 			// The next rebuild from disk alone must still know both members.
 			m, err := archive.ReadArchiveManifest(r.archDir())

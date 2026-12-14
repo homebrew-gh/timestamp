@@ -33,6 +33,10 @@ const (
 	invAuthClassCreateArch = "createarch" // needs write scope and an all-archives token
 	invAuthClassPrivRead   = "privread"   // read scope + private visibility (hidden = 404 is a denial)
 	invAuthClassPrivWrite  = "privwrite"  // write scope + private visibility (hidden = 404 is a denial)
+	// logout works with an expired or revoked cookie (SCHEMA §8): anonymous may get 2xx
+	// (it just clears cookies) or 401; a token calling it may be refused or end only
+	// itself, never the user's sessions (R4-A8).
+	invAuthClassLogout = "logout"
 )
 
 // invAuthFixture holds the ids each sweep request targets.
@@ -48,7 +52,8 @@ type invAuthRouteRow struct {
 	build   func(fx *invAuthFixture) (path string, body any)
 	// ctrlSkip: the session positive-control can't use this request to show the
 	// gate lets humans through (the body is deliberately unusable, or a step-up
-	// proof is legitimately required).
+	// proof is legitimately required). Skipped cells are excluded from the
+	// [RULE-23] coverage count by rule, not by accident.
 	ctrlSkip bool
 }
 
@@ -73,6 +78,9 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"POST /api/v1/auth/nostr/challenge", "challenge add_key", invAuthClassHuman, func(*invAuthFixture) (string, any) {
 		return "/api/v1/auth/nostr/challenge", map[string]any{"purpose": "add_key"}
 	}, false},
+	{"POST /api/v1/auth/nostr/challenge", "challenge step_up", invAuthClassHuman, func(*invAuthFixture) (string, any) {
+		return "/api/v1/auth/nostr/challenge", map[string]any{"purpose": "step_up"}
+	}, false},
 	{"POST /api/v1/auth/nostr/verify", "nostr verify", invAuthClassPublic, func(*invAuthFixture) (string, any) {
 		return "/api/v1/auth/nostr/verify", map[string]any{"kind": 27235}
 	}, false},
@@ -88,6 +96,8 @@ var invAuthRouteTable = []invAuthRouteRow{
 		return "/api/v1/me/profile", map[string]any{"display_name": "pwned"}
 	}, false},
 	{"GET /api/v1/me/nostr-keys", "list keys", invAuthClassHuman, invAuthP("/api/v1/me/nostr-keys"), false},
+	{"GET /api/v1/me/devices", "list trusted devices", invAuthClassHuman, invAuthP("/api/v1/me/devices"), false},
+	{"DELETE /api/v1/me/devices/{id}", "revoke trusted device", invAuthClassHuman, invAuthP("/api/v1/me/devices/nonexistent"), false},
 	{"POST /api/v1/me/nostr-keys", "add key", invAuthClassHuman, func(*invAuthFixture) (string, any) {
 		return "/api/v1/me/nostr-keys", map[string]any{"label": "x", "event": map[string]any{}}
 	}, true},
@@ -99,12 +109,14 @@ var invAuthRouteTable = []invAuthRouteRow{
 		return "/api/v1/auth/tokens", map[string]any{"kind": "api", "label": "x", "scopes": []string{"read"}}
 	}, false},
 	{"DELETE /api/v1/auth/tokens/{id}", "revoke token", invAuthClassHuman, invAuthP("/api/v1/auth/tokens/nonexistent"), false},
+	// Admin credential routes need the acting admin's own step-up (R4-A3), so the
+	// session control can't pass them with a session alone.
 	{"POST /api/v1/admin/users/{id}/reset-password", "admin reset password", invAuthClassHuman, func(*invAuthFixture) (string, any) {
 		return "/api/v1/admin/users/nonexistent/reset-password", map[string]any{"password": "abcdefghijkl"}
-	}, false},
+	}, true},
 	{"POST /api/v1/admin/users/{id}/nostr-keys", "admin attach key", invAuthClassHuman, func(fx *invAuthFixture) (string, any) {
 		return "/api/v1/admin/users/nonexistent/nostr-keys", map[string]any{"npub": fx.foreignPK}
-	}, false},
+	}, true},
 
 	{"GET /api/v1/archives", "list archives", invAuthClassRead, invAuthP("/api/v1/archives"), false},
 	{"POST /api/v1/archives", "create archive", invAuthClassCreateArch, func(fx *invAuthFixture) (string, any) {
@@ -214,7 +226,14 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"DELETE /api/v1/archives/{slug}/entries/{id}", "delete family entry", invAuthClassWrite, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/entries/" + fx.famEntry, nil
 	}, false},
-	{"POST /api/v1/auth/logout", "logout", invAuthClassHuman, invAuthP("/api/v1/auth/logout"), false},
+	{"POST /api/v1/auth/logout", "logout", invAuthClassLogout, invAuthP("/api/v1/auth/logout"), false},
+}
+
+// invAuthSpecifiedRoutes are table rows the spec requires even before code registers
+// them (pattern -> finding/rule to report).
+var invAuthSpecifiedRoutes = map[string]string{
+	"GET /api/v1/me/devices":         "R4-A4",
+	"DELETE /api/v1/me/devices/{id}": "R4-A4",
 }
 
 // invAuthRegisteredRoutes parses every non-test .go file in this package for
@@ -273,6 +292,10 @@ func TestInvAuthRouteTableCoversEveryRegisteredRoute(t *testing.T) {
 		t.Errorf("[R2-B12] route %s is registered but not classified in invAuthRouteTable (inv_auth_routes_test.go): add a row with its class so the sweep checks its gate", m)
 	}
 	for _, s := range stale {
+		if invAuthSpecifiedRoutes[s] != "" {
+			t.Errorf("[%s] route %q is specified in SCHEMA.md §8 but not registered: implement it", invAuthSpecifiedRoutes[s], s)
+			continue
+		}
 		t.Errorf("[R2-B12] invAuthRouteTable lists %q but no file registers it: remove or rename the row", s)
 	}
 	// Bootstrap must never come back as an HTTP route (R1-#4).
@@ -307,7 +330,7 @@ func invAuthExpectAllowed(sp invAuthSpec, row invAuthRouteRow) bool {
 	switch row.class {
 	case invAuthClassPublic:
 		return true
-	case invAuthClassHuman, invAuthClassAccept:
+	case invAuthClassHuman, invAuthClassAccept, invAuthClassLogout:
 		return sp.session
 	case invAuthClassRead:
 		return sp.has("read")
@@ -333,6 +356,8 @@ func invAuthFindingFor(row invAuthRouteRow) string {
 		return "R1-#1"
 	case invAuthClassAccept:
 		return "R3-N4"
+	case invAuthClassLogout:
+		return "R4-A8"
 	case invAuthClassPrivRead, invAuthClassPrivWrite:
 		return "R1-#14"
 	}
@@ -362,7 +387,18 @@ func invAuthSeed(t *testing.T, r *invAuthRig, tag string) *invAuthFixture {
 	if code, res := doJSON(t, r.c, "DELETE", r.ts.URL+invAuthF+"/entries/"+fx.deletedEntry, adm, nil); code >= 300 {
 		t.Fatalf("seed soft delete: %d %v", code, res)
 	}
-	fx.inviteToken = invAuthEmailInvite(t, r, "other", invAuthAdminEmail)
+	// The invitation the accept row uses: olive (a member) invites sam's email into
+	// her own archive, which sam doesn't belong to yet (an existing member's accept is
+	// 409, R4-A7). Anonymous callers get 401 for it (existing account, R4-A1).
+	olive := invAuthEmailMember(t, r, "family", "olive", "olive@x.example", "olive-password-1")
+	if code, res := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/archives", olive, map[string]any{"slug": "olivearch", "title": "O", "kind": "family"}); code != 201 {
+		t.Fatalf("seed olive's archive: %d %v", code, res)
+	}
+	code, inv := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/archives/olivearch/invitations", olive, map[string]any{"email": invAuthAdminEmail, "role": "reader"})
+	fx.inviteToken, _ = inv["token"].(string)
+	if code != 201 || fx.inviteToken == "" {
+		t.Fatalf("seed invite: %d %v", code, inv)
+	}
 	if _, err := r.db.Exec(`INSERT INTO world_days (archive_id, utc_date, snapshot_relpath, updated_utc) VALUES (?, '2026-12-03', 'world/2026-12-03.json', '2026-12-03T00:00:00Z')`, r.archID); err != nil {
 		t.Fatalf("seed world day: %v", err)
 	}
@@ -374,9 +410,23 @@ func invAuthSeed(t *testing.T, r *invAuthRig, tag string) *invAuthFixture {
 	return fx
 }
 
+// invAuthSweepCells is how many (route x caller) cells the sweep must execute for
+// spec: every non-public row, minus the rows the session control skips by rule.
+func invAuthSweepCells(sp invAuthSpec) int {
+	n := 0
+	for _, row := range invAuthRouteTable {
+		if row.class == invAuthClassPublic || (sp.session && row.ctrlSkip) {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
 // TestInvAuthRouteClassSweep runs every classified route against every token kind,
 // anonymous, and (as a positive control) sam's own session. A route whose gate is
-// missing or wrong for its class fails here.
+// missing or wrong for its class fails here. [RULE-23]: it fails too if it executed
+// fewer (route x caller) cells than the table lists.
 func TestInvAuthRouteClassSweep(t *testing.T) {
 	all := []string{"private", "family", "after_death", "public"}
 	specs := []invAuthSpec{
@@ -389,6 +439,21 @@ func TestInvAuthRouteClassSweep(t *testing.T) {
 		{name: "peer-rdb", kind: "peer_app", scopes: []string{"read", "draft", "backlink"}, vis: all},
 		{name: "session-control", session: true},
 	}
+	executed := map[string]int{}
+	defer func() {
+		total, want := 0, 0
+		for _, sp := range specs {
+			want += invAuthSweepCells(sp)
+			total += executed[sp.name]
+			if executed[sp.name] != invAuthSweepCells(sp) {
+				t.Errorf("[RULE-23] route sweep for %s executed %d of %d (route x caller) cells; a sweep must never silently cover less than its table",
+					sp.name, executed[sp.name], invAuthSweepCells(sp))
+			}
+		}
+		if total != want || want == 0 {
+			t.Errorf("[RULE-23] route sweep executed %d of %d cells in total", total, want)
+		}
+	}()
 	for _, sp := range specs {
 		t.Run(sp.name, func(t *testing.T) {
 			r := invAuthNewRig(t, nil)
@@ -422,6 +487,18 @@ func TestInvAuthRouteClassSweep(t *testing.T) {
 					continue
 				}
 				code, out := doJSON(t, r.c, method, r.ts.URL+path, tok, body)
+				executed[sp.name]++
+				if row.class == invAuthClassLogout {
+					// Logout is checked below: anonymous gets 2xx (clears cookies) or 401;
+					// a token may be refused or end only itself.
+					if sp.anonymous && code != 401 && (code < 200 || code >= 300) {
+						t.Errorf("[R4-A8] anonymous logout -> %d %v; want 2xx (just clears cookies) or 401", code, out["error"])
+					}
+					if sp.session && (code < 200 || code >= 300) {
+						t.Errorf("[R2-B12] over-block: session logout -> %d %v", code, out["error"])
+					}
+					continue
+				}
 				hidden404 := code == 404 && (row.class == invAuthClassPrivRead || row.class == invAuthClassPrivWrite ||
 					(sp.otherOnly && strings.Contains(row.pattern, "{slug}")))
 				denied := code == 401 || code == 403 || hidden404
@@ -451,6 +528,9 @@ func TestInvAuthRouteClassSweep(t *testing.T) {
 			if !sp.session {
 				if n := invAuthCount(t, r, `SELECT COUNT(*) FROM users`); n != usersBefore {
 					t.Errorf("[R3-N4] %s: user count changed %d -> %d during the sweep", sp.name, usersBefore, n)
+				}
+				if c := invAuthStatus(t, r, r.admin); c != 200 {
+					t.Errorf("[R4-A8] %s calling logout (or another route) ended sam's own session: %d", sp.name, c)
 				}
 			}
 			// The archive-limited token: listing must not reveal archives outside its scope,

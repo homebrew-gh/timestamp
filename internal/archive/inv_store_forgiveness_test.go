@@ -159,8 +159,10 @@ func TestInvStoreParseableEntriesNeverLeaveArchives(t *testing.T) {
 		"unknown-media-origin-and-role": {func(m map[string]any) {
 			m["media"] = []any{map[string]any{"id": "0195a8b3-1111-7000-8000-0000000000ad", "role": "cover", "origin": "s3", "external_ref": "s3://b/k", "original_relpath": nil, "mime": "image/png", "bytes": 1, "sha256": strings.Repeat("a", 64)}}
 		}, true},
-		// Unknown visibility: must not be moved or deleted; whether it is indexed is a privacy decision left open.
-		"unknown-visibility": {func(m map[string]any) { m["visibility"] = "household" }, false},
+		// Unknown visibility: SCHEMA §6 case 2 + fail closed: indexed read-only and owner-only, never moved.
+		"unknown-visibility": {func(m map[string]any) { m["visibility"] = "household" }, true},
+		// R4-S10 shapes: a field of an unexpected type is still "parses but doesn't validate".
+		"tags-not-a-list": {func(m map[string]any) { m["tags"] = "letters" }, true},
 	}
 	names := make([]string, 0, len(cases))
 	for k := range cases {
@@ -224,10 +226,12 @@ func TestInvStoreParseableEntriesNeverLeaveArchives(t *testing.T) {
 	}
 }
 
-// TestInvStoreOnlyUnparseableIsQuarantined: torn JSON and manifests missing
-// their identity are quarantined (and only those), byte-for-byte, into a 0700
-// folder; the rest of the archive is still indexed (R2-B7, R1-#10, lower item
-// "quarantine is 0755 and receives private manifests").
+// TestInvStoreOnlyUnparseableIsQuarantined: torn JSON is COPIED (never
+// moved) byte-for-byte into a 0700 data/quarantine with 0600 files and the
+// original stays where it was; a manifest without a usable identity is
+// skipped with a warning and NOT copied; the rest of the archive is still
+// indexed (R4-S1, R2-B7, R1-#10, lower item "quarantine is 0755 and receives
+// private manifests"; SCHEMA §6 cases 1 and 2).
 func TestInvStoreOnlyUnparseableIsQuarantined(t *testing.T) {
 	data, archDir := invStoreFixture(t)
 	invStoreWriteManifest(t, archDir, "family", invStoreManifestMap(invStoreGoodID, "family", "sam", "good"))
@@ -240,6 +244,7 @@ func TestInvStoreOnlyUnparseableIsQuarantined(t *testing.T) {
 	noID["id"] = "0195a8b2-0000-7000-8000-00000000000c"
 	noIDPath := invStoreWriteManifest(t, archDir, "family", noID)
 	invStoreEditJSONFile(t, noIDPath, func(m map[string]any) { delete(m, "id") })
+	noIDBytes, _ := os.ReadFile(noIDPath)
 
 	d := invStoreOpenDB(t)
 	rep, err := Reindex(context.Background(), data, d)
@@ -249,15 +254,31 @@ func TestInvStoreOnlyUnparseableIsQuarantined(t *testing.T) {
 	if !invStoreHasEntry(t, d, invStoreGoodID) {
 		t.Errorf("[R1-#10] healthy entry not indexed next to unparseable ones; warnings=%v", rep.Warnings)
 	}
+	if got, err := os.ReadFile(torn); err != nil || !bytes.Equal(got, tornBytes) {
+		t.Errorf("[R4-S1] the unparseable entry.json must stay where it was, byte-identical; quarantine copies (err=%v)", err)
+	}
+	if got, err := os.ReadFile(noIDPath); err != nil || !bytes.Equal(got, noIDBytes) {
+		t.Errorf("[R4-S1] a parseable entry.json without an id left its place or was rewritten (err=%v)", err)
+	}
+	if !invStoreWarned(rep.Warnings, invStoreOddID) {
+		t.Errorf("[R4-S1] the unparseable entry was not reported in the reindex warnings: %v", rep.Warnings)
+	}
+	if !invStoreWarned(rep.Warnings, "0195a8b2-0000-7000-8000-00000000000c") {
+		t.Errorf("[R4-S1] the entry without a usable identity was skipped silently; it must be a warning: %v", rep.Warnings)
+	}
 	q := invStoreQuarantined(data)
 	if len(q) == 0 {
-		t.Errorf("[R2-B7] unparseable entry.json was not quarantined (bad files must be kept, not ignored); warnings=%v", rep.Warnings)
+		t.Errorf("[R2-B7] unparseable entry.json was not copied to quarantine (bad files must be kept, not ignored); warnings=%v", rep.Warnings)
 	}
-	found := false
+	found, noIDCopied := false, false
 	_ = filepath.WalkDir(filepath.Join(data, "quarantine"), func(p string, de fs.DirEntry, err error) error {
 		if err == nil && !de.IsDir() {
-			if b, _ := os.ReadFile(p); bytes.Equal(b, tornBytes) {
+			b, _ := os.ReadFile(p)
+			if bytes.Equal(b, tornBytes) {
 				found = true
+			}
+			if bytes.Equal(b, noIDBytes) {
+				noIDCopied = true
 			}
 		}
 		return nil
@@ -265,15 +286,18 @@ func TestInvStoreOnlyUnparseableIsQuarantined(t *testing.T) {
 	if !found {
 		t.Errorf("[R2-B7] quarantine does not hold the torn file byte-for-byte; quarantine=%v", q)
 	}
+	if noIDCopied {
+		t.Errorf("[R4-S1] a parseable entry without a usable identity was copied to quarantine; SCHEMA §6 says nothing is copied")
+	}
 	if fi, err := os.Stat(filepath.Join(data, "quarantine")); err == nil {
-		if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+		if perm := fi.Mode().Perm(); perm != 0o700 {
 			t.Errorf("[R3-L-quarantine-perms] data/quarantine is %v; it receives private manifests and must be 0700", perm)
 		}
 	}
 	_ = filepath.WalkDir(filepath.Join(data, "quarantine"), func(p string, de fs.DirEntry, err error) error {
 		if err == nil && !de.IsDir() {
-			if fi, e := de.Info(); e == nil && fi.Mode().Perm()&0o007 != 0 {
-				t.Errorf("[R3-L-quarantine-perms] quarantined file %s is world-readable (%v)", de.Name(), fi.Mode().Perm())
+			if fi, e := de.Info(); e == nil && fi.Mode().Perm() != 0o600 {
+				t.Errorf("[R3-L-quarantine-perms] quarantined file %s has mode %v, want 0600", de.Name(), fi.Mode().Perm())
 			}
 		}
 		return nil

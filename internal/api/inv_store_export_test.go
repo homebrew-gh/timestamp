@@ -32,8 +32,8 @@ func invStoreExportText(t *testing.T, dir string) string {
 
 // TestInvStoreExportSurvivesOddEntries: one hand-edited, pre-upgrade or torn
 // entry must not abort the whole export; the export finishes and its manifest
-// accounts for the odd entry (exported read-only, or listed as skipped)
-// (R3-N14).
+// accounts for the odd entry: a parseable one is exported verbatim, a torn
+// one is listed as skipped (R3-N14, R4-S1).
 func TestInvStoreExportSurvivesOddEntries(t *testing.T) {
 	odd := map[string]func(m map[string]any){
 		"null-timezone": func(m map[string]any) {
@@ -68,6 +68,15 @@ func TestInvStoreExportSurvivesOddEntries(t *testing.T) {
 			man, _ := os.ReadFile(filepath.Join(dir, "export.manifest.json"))
 			if !strings.Contains(string(man), bad) {
 				t.Errorf("[R3-N14] export.manifest.json does not account for the %s entry %s (neither exported nor listed as skipped)", name, bad)
+			}
+			// A parseable entry is indexed (read-only if needed) and exported
+			// byte-for-byte, never rewritten (SCHEMA §6 case 2, R4-S1).
+			rel := filepath.FromSlash(r.relOf(bad))
+			want, _ := os.ReadFile(filepath.Join(r.archDir(), rel))
+			if got, err := os.ReadFile(filepath.Join(dir, rel)); err != nil {
+				t.Errorf("[R4-S1] parseable %s entry %s is not in the export: %v", name, bad, err)
+			} else if string(got) != string(want) {
+				t.Errorf("[R4-S1] parseable %s entry %s was rewritten in the export instead of copied verbatim", name, bad)
 			}
 		})
 	}

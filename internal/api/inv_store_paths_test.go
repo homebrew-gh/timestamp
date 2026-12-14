@@ -171,32 +171,27 @@ func TestInvStorePathTraversalRefused(t *testing.T) {
 	}
 }
 
-// TestInvStoreUsernameExports: a user named "exports" must either be refused
-// at sign-up or be a first-class user whose private entries are indexed,
-// reconciled and exported (round-3 lower item "Reserved names").
+// TestInvStoreUsernameExports: usernames that collide with the archive layout
+// (exports, revisions, media, quarantine, family, private, legacy, public,
+// world, and anything starting with '.') are refused at invitation
+// acceptance; an ordinary name is accepted (rule 7, R4-S7, round-3 lower
+// item "Reserved names").
 func TestInvStoreUsernameExports(t *testing.T) {
 	r := invStoreNewRig(t)
-	code, tok := r.inviteMember("exports")
-	if code != 201 {
-		t.Logf("username 'exports' refused at sign-up (%d): reserved, fine", code)
-		return
+	for _, name := range []string{"exports", "revisions", "media", "quarantine", "family", "private", "legacy", "public", "world", ".hidden", "..", "Exports"} {
+		before := invStoreListFiles(r.archDir())
+		code, _ := r.inviteMember(name)
+		if code >= 200 && code < 300 {
+			t.Errorf("[RULE-7] username %q (collides with the archive layout) was accepted at invitation acceptance (%d); it must be refused", name, code)
+		}
+		if after := invStoreListFiles(r.archDir()); len(after) != len(before) {
+			t.Errorf("[RULE-7] refused username %q still changed the archive folder (%d -> %d files)", name, len(before), len(after))
+		}
 	}
-	code, res := r.doAs(tok, "POST", "/entries", invStoreEntry(map[string]any{"visibility": "private", "title": "private of user exports"}))
-	r.mustOK("create as 'exports'", code, res, 201)
-	id := res["id"].(string)
-	fresh, _ := invStoreFreshReindex(t, r.absData)
-	var n int
-	_ = fresh.QueryRow(`SELECT count(*) FROM entries WHERE id=?`, id).Scan(&n)
-	if n != 1 {
-		t.Errorf("[R3-L-exports-name] private entry of user 'exports' is invisible to reindex: lost on any DB rebuild")
+	if code, _ := r.inviteMember("exporter"); code != 201 {
+		t.Errorf("[RULE-7] ordinary username \"exporter\" refused (%d): only the reserved names are refused", code)
 	}
-	code, ex := r.doAs(tok, "POST", "/export/folder", map[string]any{"include_own_private": true})
-	if code != 200 {
-		t.Errorf("[R3-L-exports-name] private export for user 'exports' -> %d %v", code, ex)
-	} else if c, _ := ex["entry_count"].(float64); c != 1 {
-		t.Errorf("[R3-L-exports-name] private export for user 'exports' contains %v entries, want 1", ex["entry_count"])
-	}
-	r.assertLiveEqualsRebuilt("R3-L-exports-name")
+	r.assertLiveEqualsRebuilt("RULE-7")
 }
 
 // TestInvStoreExportsNeverIndexed: export bundles are copies; reindex and

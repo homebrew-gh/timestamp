@@ -96,7 +96,7 @@ Every entry writes a canonical UTF-8 `entry.json`. It contains only authored con
 - **Agents and importers propose; people approve.** An agent (over MCP) or an importer can only create drafts: a new entry, a revision, an entity, a shared event, or a link. Each one waits in its person's approval list with who drafted it and a one-line reason; **Approve** writes it with `revision.drafted_by` recording the agent or importer and `created_by_username` the person who approved. This is the defence against instructions hidden in imported material (an emailed invoice, a scanned letter) steering an agent: nothing it writes takes effect until someone reads it. Importers the owner trusts can be given the `write` scope to skip approval; agents never can.
 - **Who can edit** (the API and MCP enforce this; rule 10 still applies to what each person can see):
   - The entry's **owner** is the only one who can change its content, narrow its visibility, share it, or delete it. Being the archive owner or a server admin doesn't change that; an admin can only restore a soft-deleted entry.
-  - Any archive member with the `owner` or `contributor` role who can see a `family` entry can **correct its transcript** and **pin world headlines** to it. A transcript correction is a normal revision, so `revision.created_by_username` records who made it and the old text stays in `revisions/`.
+  - Any archive member with the `owner` or `contributor` role who can see a `family` entry can **correct its transcript** and **pin world headlines** to it. A non-owner can remove only the pins they added (another person's pin → `403`, pin unchanged in the database and `entry.state.json`); the entry's owner can remove any pin on it. A transcript correction is a normal revision, so `revision.created_by_username` records who made it and the old text stays in `revisions/`.
   - `reader` members only read.
   - When the owner can no longer edit (an `unclaimed` or `disabled` account), the entry's content stays as it is; transcript corrections and pins still work.
 - **Edits** create a new revision, in this order (rule 8):
@@ -214,7 +214,7 @@ Sharing a private entry with the family, or a legacy release, creates a **new en
 - `transcript_corrections`: `null` until someone corrects the machine transcript; then `{ "<media id>": "<corrected full text>" }`, and that text becomes the authoritative transcript.
 - `origin` other than `local` (Immich, NAS, Google Drive) means the original isn't in the archive folder yet: `original_relpath` is `null`, `external_ref` points to it, and `sha256` is the hash of the file as it was when attached. Exports copy the file in, and the hash proves it is the same file.
 - **References.** Outside TimeStamp, a record is named `timestamp:<type>:<id>`, with types `entry`, `entity`, `event` (a shared event) and `media`, e.g. `timestamp:entry:0195a8b2-…`. This is the suite-wide `<app>:<type>:<id>` format, used by cards, links, the change feed and MCP (§8, Interop).
-- `external_id` and `extensions`: optional importer deduplication ID and opaque namespaced metadata object (e.g. `extensions["org.tailwatcher.trip"]`) so bolt-on apps can store extra structured fields without altering core schema. `external_id` is always `"<system>:<id>"` (e.g. `"immich:7f3a…"`, `"org.tailwatcher:trip-412"`), so two connected apps can never collide; it is unique per archive among non-deleted entries. Sending the same `external_id` again updates nothing and returns the existing entry, so imports can safely retry. Entities carry the same two fields (§4).
+- `external_id` and `extensions`: optional importer deduplication ID and opaque namespaced metadata object (e.g. `extensions["org.tailwatcher.trip"]`) so bolt-on apps can store extra structured fields without altering core schema. `external_id` is always `"<system>:<id>"` (e.g. `"immich:7f3a…"`, `"org.tailwatcher:trip-412"`), so two connected apps can never collide; it is unique per (archive, owner) among non-deleted entries, whatever the visibility. Sending the same `external_id` again updates nothing and returns the existing entry, so imports can safely retry. The exact rules, including what a narrower token sees, are in §8, Security mechanisms, 4. Entities carry the same two fields (§4).
 - `revision.drafted_by`: `null` when the person wrote this version themselves; otherwise who drafted it for them to approve, as `"agent:<token label>"` or `"importer:<name>"` (e.g. `"agent:Hermes"`, `"importer:cypherlog"`). `created_by_username` is always the person who approved it.
 - `links`: references to records in other apps (or other TimeStamp records), each `{ "ref": "<app>:<type>:<id>", "relation" }`, e.g. `{ "ref": "cypherlog:project:0195…", "relation": "about" }` or `{ "ref": "fiatlife:budget:0195…", "relation": "budget" }`. Relations are free text, with `about`, `documents`, `budget`, `used` and `related` as the common ones. A link is a pointer, never a copy: the other app stays the owner, and the link still reads correctly in an export after that app is gone. Adding or removing a link on an entry is an ordinary revision (usually through a draft). Entities and shared events carry the same `links` array in `entities.json`, where changing one needs no revision.
 - `shared_from`: `null`, or `{ "entry_id", "sha256" }` when this entry is a shared copy of a narrower one (see Sharing). The original may later be hard-deleted; the shared copy stays valid and simply points at nothing.
@@ -409,6 +409,7 @@ CREATE TABLE auth_tokens (
   allowed_visibilities_json TEXT NOT NULL DEFAULT '["family","public"]',
   scopes_json TEXT NOT NULL DEFAULT '["read"]',
   signed_in_with_pubkey TEXT,                    -- the Nostr key that started this session, so removing the key ends it
+  trusted_device_id TEXT REFERENCES trusted_devices(id) ON DELETE SET NULL, -- sessions only: the device issued with it (§8, Security mechanisms, 2)
   expires_utc TEXT,
   last_used_utc TEXT,
   created_utc TEXT NOT NULL,
@@ -418,6 +419,21 @@ CREATE TABLE auth_tokens (
 );
 
 CREATE INDEX idx_auth_tokens_pubkey ON auth_tokens (signed_in_with_pubkey) WHERE signed_in_with_pubkey IS NOT NULL;
+
+-- [db] Trusted devices (§8, Security mechanisms, 2). Only the SHA-256 of the 32 random bytes is stored.
+-- Revoking deletes the row. Never authenticates by itself.
+CREATE TABLE trusted_devices (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  label TEXT NOT NULL,
+  failed_attempts INTEGER NOT NULL DEFAULT 0,    -- within the current per-device window
+  window_start_utc TEXT,
+  created_utc TEXT NOT NULL,
+  last_used_utc TEXT NOT NULL,
+  expires_utc TEXT NOT NULL                      -- last use + 180 days
+);
+CREATE INDEX idx_trusted_devices_user ON trusted_devices (user_id, last_used_utc);
 
 -- [db] TV/device pairing via OAuth 2.0 Device Authorization Grant (RFC 8628).
 -- The device polls with its device_code (only the hash is stored); the issued token is returned once on claim.
@@ -499,8 +515,10 @@ CREATE TABLE entities (
       OR (death_date_precision NOT IN ('before', 'after') AND death_date_start IS NOT NULL AND death_date_end IS NOT NULL))
 );
 
--- migration 0003: entities.external_id is scoped per visibility and owner/creator (Rule 10 / R3-N10).
-CREATE UNIQUE INDEX idx_entities_external_id ON entities (archive_id, visibility, COALESCE(owner_user_id, created_by_user_id, ''), external_id) WHERE external_id IS NOT NULL;
+-- Import IDs (§8, Security mechanisms, 4): archive-wide entities are unique per archive,
+-- private entities per owner. (Supersedes migration 0003's per-creator key; migration 0004 implements this.)
+CREATE UNIQUE INDEX idx_entities_external_id_archive ON entities (archive_id, external_id) WHERE external_id IS NOT NULL AND visibility = 'archive';
+CREATE UNIQUE INDEX idx_entities_external_id_private ON entities (archive_id, owner_user_id, external_id) WHERE external_id IS NOT NULL AND visibility = 'private';
 
 -- [disk: same file as the more private of its two entities]
 -- A link touching a private entity is itself private to that entity's owner.
@@ -512,7 +530,11 @@ CREATE TABLE entity_links (
   relation TEXT NOT NULL,                        -- parent_of, spouse_of, worked_at, witness_to, cited_in, ...
   start_date TEXT,
   end_date TEXT,
-  notes TEXT
+  notes TEXT,
+  -- A link created while either end was private stays in that owner's private entities.json and is
+  -- owner-only, even after both ends become archive-wide, until the owner promotes the link itself.
+  visibility TEXT NOT NULL DEFAULT 'archive' CHECK (visibility IN ('archive', 'private')),
+  owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL -- required when visibility = 'private'
 );
 
 -- [disk: entities.json] The same real person or place recorded in two archives
@@ -604,8 +626,9 @@ CREATE INDEX idx_entries_archive_timeline ON entries (archive_id, date_sort, id)
 CREATE INDEX idx_entries_visibility ON entries (archive_id, visibility, owner_user_id) WHERE deleted_utc IS NULL;
 CREATE INDEX idx_entries_shared_event ON entries (shared_event_id) WHERE shared_event_id IS NOT NULL;
 CREATE INDEX idx_entries_shared_from ON entries (shared_from_entry_id) WHERE shared_from_entry_id IS NOT NULL;
--- migration 0002 scoped external_id per (archive_id, owner_user_id); migration 0003 added visibility so scoped tokens cannot probe own private/after_death entries.
-CREATE UNIQUE INDEX idx_entries_external_id ON entries (archive_id, owner_user_id, visibility, external_id) WHERE external_id IS NOT NULL AND deleted_utc IS NULL;
+-- Import IDs (§8, Security mechanisms, 4): unique per (archive, owner) whatever the visibility.
+-- (Supersedes migration 0003, which added visibility; migration 0004 implements this.)
+CREATE UNIQUE INDEX idx_entries_external_id ON entries (archive_id, owner_user_id, external_id) WHERE external_id IS NOT NULL AND deleted_utc IS NULL;
 CREATE UNIQUE INDEX idx_entries_change_seq ON entries (archive_id, change_seq);
 
 -- [db] Tells sync clients that an entry they could see is gone for them: hard-deleted, or narrowed
@@ -1020,6 +1043,25 @@ So a release can't happen on one failed message, but a family isn't locked out o
 
 **Restoring** onto a fresh machine: copy `/data` back, start the server. If only `archives/` survived: start fresh and run `timestamp reindex`. Because `users` is `[db]`-only, `reindex` first inserts locked `'unclaimed'` placeholder rows in `users` for every username found on disk (`archive.json`, `entry.json`, `private/<username>/`, `legacy.json`) so all foreign keys and constraints hold; an admin then reclaims each account by giving it a sign-in method again (a password, or the person's Nostr key). Entries can point at each other in any direction (a shared copy that was later made private points at a private original from inside `private/`), so no folder order works. Instead, `reindex` runs in one transaction with `PRAGMA defer_foreign_keys = ON`, which checks links only at commit. Before committing, it sets `shared_from_entry_id` to `NULL` for any shared copy whose original no longer exists (hard-deleted), and logs each one; the stamped `entry.json` keeps naming it. It also numbers every entry with a fresh `change_seq`, empties `entry_removals`, and sets a new `sync_epoch`, so every app does one full listing afterwards instead of trusting a cursor from the old index.
 
+**Reading files the server doesn't fully understand (normative).** Reindex, startup reconcile, restore and export all read canonical files the same way. Canonical files here means `entry.json`, revisions, `entry.state.json`, `entities.json`, `archive.json` and `legacy.json`. Each file falls into exactly one of three cases:
+1. **Can't be parsed as JSON.** A *copy* goes to `data/quarantine/` (mode `0700`, files `0600`). The original stays where it is. The record is skipped, and the warning is logged and returned in the command's report.
+2. **Parses but doesn't fully validate.** This includes unknown enum values, a newer `schema_version`, odd date shapes, a non-UUID id, uppercase or unknown usernames, and fields of an unexpected type.
+   - **An entry with a usable identity** (non-empty `id`, archive, `owner_username`) is indexed **read-only**: stored as written, never moved by reconcile, included verbatim in exports.
+   - Every API write to it is refused with `409 {"error":"read-only: written by a newer or unknown format"}`. That covers PATCH, draft Done, share, re-share, narrowing, pins, transcript corrections and restore. The owner may still soft- or hard-delete it.
+   - An entry without a usable identity is skipped with a warning, the same as case 1, except that nothing is copied.
+   - **A catalog file** (`entities.json`, `archive.json`, `legacy.json`) that parses but doesn't decode is left in place. Its existing database rows are kept unchanged, and that file's sync is skipped. Writes that would rewrite it are refused with `409` until it is fixed.
+3. **Valid.** Indexed normally.
+
+"Unknown" means unknown to this server. Shapes written by an earlier release of TimeStamp itself (older media fields, earlier `entry.json` layouts) are upgraded on read and stay writable (§0 rule 9, old formats are read forever). A catalog record with an unknown enum value (an entity `kind` of `pet`, a precision of `decade`) is indexed read-only or skipped with a warning; the rest of that file is indexed normally. A refused write to a read-only catalog file answers `409` with an error naming the file kind, never its contents.
+
+On top of that:
+- **Fail closed on access.** Any access-relevant field that can't be understood makes the record **owner-only** wherever it appears (lists, search, wall, dial, world days, exports, links). Access-relevant means visibility, `unlock`, `encryption`, or a `schema_version` newer than the server supports. Reconcile applies this to records already in the database too: an entry whose visibility on disk becomes unknown loses its old wider row.
+- **Nothing readable ever moves or disappears.** No reader moves or deletes a file that parses. Quarantine copies.
+- **No single record can stop recovery.** Every per-record failure, constraint violations included, is a warning that skips that record. A reindex always finishes and reports what it skipped.
+- **Duplicates.** If two folders hold the same entry ID, the highest `revision.version` wins. On a tie, the narrowest visibility wins, then the latest `revision.created_utc`. If one entry ID appears in two archives, the existing row's archive keeps it (a fresh rebuild keeps the first in path order) and the other is skipped with a warning. Restarts never flip between copies.
+- **`archive.json`.** If it is missing entirely, the server keeps the existing members and writes a fresh `archive.json` from the database, with a warning. That is the one case where a canonical file is written from the database. If it is present but can't be read, case 1 or 2 applies, and members are always kept.
+- **Entry folders** are recognised only at their exact depth: `<bucket>/<YYYY>/<date>_<id>/`, where the bucket is `family/` (which holds family and public entries), `private/<username>/` or `legacy/<username>/`. Usernames that collide with layout names are reserved and refused at signup and invitation acceptance (entries already on disk under such a name at the exact depth, from an older build, are still indexed): `exports`, `revisions`, `media`, `quarantine`, `family`, `private`, `legacy`, `public`, `world`, and anything starting with `.`.
+
 **Offline backups and `age` public-key encryption.** Besides the live server, each person can turn on offline backups, whether or not they use legacy release. It is **one setting per person**, not per archive, so there is one key to print however many archives they belong to.
 1. Their browser generates an `age` (`X25519`) keypair. Only the public key (`age1…`) is ever sent to the server, as `users.backup_age_recipient`.
 2. The browser shows the Paper Recovery Kit (below) for printing. Before the setting is saved, the person types back the last 6 characters of the secret key from the printed page; that sets `backup_key_confirmed_utc`. A key nobody saved is caught here, not after a death.
@@ -1076,15 +1118,86 @@ People choose how the server reaches them across four durable channels, and can 
 - **Email reset is a trade-off, shown plainly:** whoever controls the inbox can reset the password. Someone who wants Nostr-only access turns `email_reset_allowed` off.
 - **Profile picture and name:** for Nostr users the app may show their kind 0 profile, fetched once and cached as a display preference; `display_name` is the fallback and the only name written to disk.
 
+### Security mechanisms (normative)
+
+These four mechanisms are specified here so they are built once, the same way, everywhere. [`INVARIANTS.md`](INVARIANTS.md) rules 10, 14, 15 and 17 point here. A change to anything in this section needs a written proposal first.
+
+**1. One password limiter.** Every place a password is checked goes through one function: login, step-up `current_password`, and (later) reset confirm. Invitation acceptance never checks an existing account's password (see 4 below).
+- The limiter reserves the attempt **atomically before** argon2 runs. A success refunds the reservation; a failure keeps it.
+- It keeps three kinds of failure bucket:
+  - per client address: IPv4 `/32`, IPv6 `/64`; default 20 failures per 15 minutes;
+  - per account, for attempts without a valid trusted-device token: default 50 failures per hour, after which the account answers `429` to password attempts until the window passes;
+  - per trusted device: default 5 failures per 15 minutes, after which that device token is revoked.
+- Username and email for the same account share one account bucket.
+- **Failure buckets are never evicted before they expire.** Plain request-rate keys live in a separate bounded map (default capacity 32,768 keys); when that map is full, new keys are refused with `429` (fail closed) rather than evicting anything.
+- Failed step-up passwords count in the same per-address and per-account buckets as failed logins, so they also block login from that address. `current_password` is accepted only in the JSON body; no header carries a password.
+- **Test hooks** (exported, used only by tests): `SetPasswordLimits(perAddress, perAccount, perDevice int)`, `SetRateLimiterMaxKeys(n int)`, and the existing `SetRateLimits(perAddressPerMinute, perAccount int)`.
+- The client address is the TCP peer, or, only when the peer is a configured trusted proxy, the right-most `X-Forwarded-For` address (all header lines joined) that isn't itself a trusted proxy.
+- Nostr sign-in is never subject to the per-account ceiling: a signature can't be guessed. Only the per-address request rate applies to it.
+
+**2. Trusted devices.**
+- **Issued** after a successful interactive sign-in (password login, Nostr verify, or anonymous invitation acceptance) when the request body has `"remember_device": true`. Each session records the device it was issued with; "the device making the change" below means the acting session's device.
+- **The token** is 32 random bytes, sent as cookie `timestamp_device` (`HttpOnly`, `SameSite=Strict`, `Secure` when the public URL is https, `Path=/api/v1/auth`). The cookie value is the base64url of those bytes and contains nothing else (no user ID or username). Only the SHA-256 of the 32 raw bytes is stored, in a `[db]` table `trusted_devices (id, user_id, token_hash, label, created_utc, last_used_utc, expires_utc)`.
+- **Lifetime:** `expires_utc` is 180 days after last use. At most 10 per user; issuing an eleventh removes the least recently used.
+- **What it grants:** it never authenticates anything by itself; a device cookie without a session is a `401` everywhere. Its only effect is that a password attempt for the *same* account, made with a valid token, is counted in that device's own bucket instead of the per-address and per-account buckets. A token presented for a different account is ignored.
+- **Its own limit:** after the per-device failure limit (default 5 per 15 minutes) the token is revoked.
+- **Revocation** deletes the row. Logout revokes the current device's token. Every credential change (key added or removed, password set, changed, reset or removed, email changed, `timestamp reclaim`, admin reset) revokes all of that user's trusted devices except the one making the change, if any.
+- **Management** (human callers only): `GET /api/v1/me/devices` → `{"devices":[{id, label, created_utc, last_used_utc, expires_utc}]}`, never the token or its hash; `DELETE /api/v1/me/devices/{id}` revokes one, and another user's device ID answers `404`.
+
+**3. Step-up proofs.**
+- **When required:** a fresh proof from a credential the account already had before the request is required for:
+  - adding or removing a Nostr key;
+  - setting, changing or removing a password;
+  - changing or clearing an email;
+  - changing `email_reset_allowed`.
+- **Admins** need their *own* step-up for: resetting another person's password, attaching a key to another account, changing roles. They also need it for any of the above on their own account. `timestamp reclaim` is exempt, because console access is the proof.
+- **A session alone is never a step-up.** Exactly one of these forms is required:
+  - `current_password` in the JSON body. It goes through the password limiter (1 above), in that account's buckets.
+  - A NIP-98 step-up event in the `X-TimeStamp-Step-Up: Nostr <base64 event>` header. It must:
+    - carry this request's `u` and `method`;
+    - carry a `payload` tag equal to the SHA-256 of the exact request body;
+    - carry a `challenge` tag from `POST /auth/nostr/challenge {purpose: "step_up"}`, which is issued to this user, single-use and valid for 5 minutes;
+    - be signed by a key that was on the account before this request.
+  - A per-request `Authorization: Nostr` event with a `payload` tag, signed by a key that was on the account before this request.
+- A NIP-98 step-up event's `created_at` must be within 60 seconds. A bodyless request binds `payload = sha256("")`. A per-request `Authorization: Nostr` event without a `payload` tag authenticates the request but is not a step-up.
+- A key being added can never sign its own step-up.
+- A failed step-up answers exactly `403` with one identical body whatever the reason (no proof, wrong password, wrong key, stale challenge), on admin routes too.
+- After a credential change the acting session survives; every other session that depended on the changed credential ends (INVARIANTS rule 15).
+- **No role-change route exists yet.** Any route added that changes roles or membership is an admin credential route and needs the step-up above.
+
+**4. Import IDs (`external_id`) and other client-chosen IDs.**
+- **Entries.** `external_id` is unique per (archive, owner) among non-deleted entries, **whatever the visibility**. On create (POST or draft Done), a matching `external_id`:
+  - from the same owner, when the caller can see that entry → `200` with the existing entry, unchanged;
+  - from the same owner through a narrower token that can't see it → `409 {"error":"conflict"}`. That body is identical for every such case and carries no IDs or content;
+  - from another owner → no match. Namespaces are per owner, and the request proceeds as if no match existed.
+- **Changing visibility** (PATCH, Done, share, narrow, restore) never needs an `external_id` check, because the key doesn't include visibility. Restoring an entry whose `external_id` is now taken by a live entry → `409 {"error":"conflict"}`, with disk untouched.
+- **Entities.**
+  - Archive-wide entities are unique per (archive, `external_id`). Creating an archive-wide entity whose `external_id` matches an existing archive-wide one → `200` with the existing entity, so two members importing the same GEDCOM converge on one person.
+  - Private entities are unique per (archive, owner, `external_id`), and never collide with another owner's private or archive-wide entities. Creating a private entity whose `external_id` matches one of the caller's own private entities → `200` with the existing one.
+  - Promoting a private entity whose `external_id` matches an existing archive-wide entity → `409 {"error":"conflict", "existing_id": …}`, because the archive-wide one is visible to the caller anyway.
+- **Media IDs are assigned by the server.** A client may send `client_ref` for its own correlation; any client-sent media `id` is ignored.
+- **Errors never echo** another person's identifiers, import IDs or content, and never internal detail: a body that isn't valid JSON for the route answers `400 {"error":"invalid request body"}`, never a Go type, struct or field name.
+- **Links inside a family or public entry** (entities, shared events, other entries) must point at records visible to everyone who can see the entry. A link to anything narrower is refused with the same `400` a nonexistent ID gets.
+- **`shared_from` in the API.** Only the entry's owner sees `shared_from.entry_id` and `shared_from.sha256`; other callers get `shared_from: null`. The stamped `entry.json` of the copy still names the original's ID on disk (a stamped file is never rewritten), so a family export carries it. That reveals only that the copy came from a narrower entry, which the copy itself already shows, and probing the ID answers like a nonexistent one.
+- **Admin powers need a session.** Admin-only actions (restore of others' family and public entries, credential and role routes) are never available to a minted token, whatever its scope.
+
 ### Auth, Pairing & Scoped Tokens
-- `POST /api/v1/auth/nostr/challenge` — `{ purpose: "sign_in" | "add_key" }` → `{ challenge, expires_utc }`
+- `POST /api/v1/auth/nostr/challenge` — `{ purpose: "sign_in" | "add_key" | "step_up" }` → `{ challenge, expires_utc }` (`add_key` and `step_up` need a signed-in human caller and are bound to that user)
+- `POST /api/v1/auth/logout` — ends the current session, revokes the current trusted device, and clears both `timestamp_session` and `timestamp_device`. With an expired, revoked or garbage cookie it answers `2xx` and just clears the cookies; with no credential at all it may answer `2xx` or `401`. A token caller can never end someone's sessions
+- `GET/DELETE /api/v1/me/devices` — list and revoke trusted devices (Security mechanisms, 2)
 - `POST /api/v1/auth/nostr/verify` — the signed NIP-98 event → session cookie or Bearer token. For a key with an open npub invitation and no account yet, it answers `{ status: "needs_profile", signup_ticket }` instead, so the person chooses a username and display name first (the username is written to disk for good)
 - `POST /api/v1/auth/login` — username or email + password → session cookie or Bearer token
 - `POST /api/v1/auth/password-reset` — `{ email }`; always answers `202` so it can't be used to find accounts; sends a link only if the account allows email reset
 - `POST /api/v1/auth/password-reset/confirm` — `{ token, new_password }`
 - `GET/POST/DELETE /api/v1/me/nostr-keys` — list, add (signed `add_key` challenge from the new key) or remove keys; removing one ends its sessions, and the last way in can't be removed
 - `GET/POST/DELETE /api/v1/archives/{slug}/invitations` — invite by email (sends a link) or by npub; archive owners only
-- `POST /api/v1/invitations/accept` — `{ token, username, display_name, password }` for an email invitation, or `{ signup_ticket, username, display_name }` for an npub invitation; creates the account, its first sign-in method and its archive membership in one transaction
+- `POST /api/v1/invitations/accept` — `{ token, username, display_name, password }` for an email invitation, or `{ signup_ticket, username, display_name }` for an npub invitation; creates the account, its first sign-in method and its archive membership in one transaction.
+  - **Someone who already has an account** must be signed in (a session or per-request NIP-98; never a token of another kind) and sends only `{ token }`. The server adds the membership and mints nothing.
+  - An anonymous request whose invitation email (verified) or key belongs to an existing account → `401`, and the account's password is never checked here. The body is identical whether a password was sent, right or wrong. An *unverified* email on some account doesn't count as belonging to it, so the real owner of that address can still accept.
+  - A signed-in accept answers `2xx` and creates no session or token.
+  - Accepting an invitation for an archive the caller already belongs to → `409`, whether the invitation's role is higher or lower; role changes are a separate owner action.
+  - A revoked or expired session cookie is treated as no session (anonymous).
+  - Until email verification exists (Phase 2), accepting an email invitation does **not** mark the email verified. The invitation token, not the address, is the credential.
 - `POST /api/v1/auth/device/authorize` — RFC 8628 device authorization start; returns `user_code` (`ABCD-1234`), `device_code`, `interval`, and `expires_in`
 - `POST /api/v1/auth/device/approve` — logged-in browser approves the `user_code`
 - `POST /api/v1/auth/device/token` — device polls with `{ device_code }`; returns the scoped token **once** after approval, then the pairing is `claimed` (rate-limited, locks on abuse)
@@ -1159,7 +1272,7 @@ TimeStamp is the reference implementation of the suite's interop contract (homeb
 - `GET  /api/v1/media/{mediaId}/captions.vtt` — standard WebVTT captions for Apple TV / Roku / `<track>`
 
 ### Entities, Shared Events, World Context & Exports
-- `GET/POST /api/v1/archives/{slug}/entities` & `/entity-links` & `/entity-same-as` & `/shared-events` — archive-wide entities and shared events plus the caller's own private ones; `POST .../entities/{id}/make-archive-wide` and `POST .../shared-events/{id}/make-archive-wide` turn a private one into an archive-wide one
+- `GET/POST /api/v1/archives/{slug}/entities` & `/entity-links` & `/entity-same-as` & `/shared-events` — archive-wide entities and shared events plus the caller's own private ones; `POST .../entities/{id}/make-archive-wide` and `POST .../shared-events/{id}/make-archive-wide` turn a private one into an archive-wide one. Promotion moves only that entity or event. Entity links and same-as links created while it was private stay in the owner's `private/<username>/entities.json`, visible only to the owner, until the owner promotes each one (`POST .../entity-links/{id}/make-archive-wide`)
 - `GET  /api/v1/archives/{slug}/world/{date}` — returns the world snapshot only if the caller can see at least one entry on that date; otherwise `[]`, exactly as if no snapshot existed
 - `POST /api/v1/archives/{slug}/entries/{id}/pins` & `DELETE .../pins/{worldItemId}` — pin/unpin a headline to an entry
 - `GET/PUT /api/v1/archives/{slug}/world/adapters` — list, enable/disable and configure source adapters

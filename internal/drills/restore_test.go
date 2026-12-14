@@ -3,7 +3,9 @@
 package drills
 
 import (
+	"bytes"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -81,7 +83,7 @@ func TestDrillRestore(t *testing.T) {
 		}
 		return filepath.Join(archDir, filepath.FromSlash(r))
 	}
-	trashEntry, oddEntry := rel(trashLater), rel(oddLater)
+	trashEntry, oddEntry, editEntry := rel(trashLater), rel(oddLater), rel(editLater)
 	live.Close()
 	trashDir := filepath.Join(filepath.Dir(filepath.Dir(trashEntry)), ".trash-"+trashLater)
 	if err := os.Rename(filepath.Dir(trashEntry), trashDir); err != nil {
@@ -93,6 +95,16 @@ func TestDrillRestore(t *testing.T) {
 	man["type"] = "letter"
 	raw, _ = json.MarshalIndent(man, "", "  ")
 	_ = os.WriteFile(oddEntry, raw, 0o644)
+	// A torn revision file (a crash mid-copy by an outside tool): SCHEMA §6
+	// case 1 says copy it to quarantine and leave the original in place.
+	revs, _ := filepath.Glob(filepath.Join(filepath.Dir(editEntry), "revisions", "*.json"))
+	if len(revs) == 0 {
+		t.Fatalf("[DRILL-COVERAGE] edited entry has no revision file to tear")
+	}
+	tornRev := revs[0]
+	full, _ := os.ReadFile(tornRev)
+	tornBytes := full[:len(full)/2]
+	_ = os.WriteFile(tornRev, tornBytes, 0o644)
 
 	epochBefore := metaValue(t, filepath.Join(dataDir, "timestamp.db"), "sync_epoch")
 	if code, out := runCLI(t, bin, work, "restore", backup); code != 0 {
@@ -144,13 +156,45 @@ func TestDrillRestore(t *testing.T) {
 	if code, _ := call(base, tok, "GET", A+"/entries/"+trashLater, nil); code != 200 {
 		t.Errorf("[R3-N6] entry whose hard delete never committed is unreadable after restore: GET -> %d", code)
 	}
-	if q := quarantined(dataDir); len(q) > 0 {
-		t.Errorf("[R3-N1] restore quarantined parseable files: %v", q)
+	// Only the torn revision may be in quarantine, as a copy; the original
+	// stays byte-identical in place (rule 1).
+	q := quarantined(dataDir)
+	tornCopied := false
+	for _, f := range q {
+		if !strings.Contains(f, "revisions") && !strings.Contains(f, "v1_") {
+			t.Errorf("[R3-N1] restore quarantined a parseable file: %s", f)
+		}
+	}
+	_ = filepath.WalkDir(filepath.Join(dataDir, "quarantine"), func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			if b, _ := os.ReadFile(p); bytes.Equal(b, tornBytes) {
+				tornCopied = true
+			}
+		}
+		return nil
+	})
+	if !tornCopied {
+		t.Errorf("[RULE-1] restore left no byte-identical copy of the torn revision in data/quarantine/ (quarantine=%v)", q)
+	}
+	if b, err := os.ReadFile(tornRev); err != nil || !bytes.Equal(b, tornBytes) {
+		t.Errorf("[RULE-1] restore moved or rewrote the torn revision file (err=%v); the original must stay in place", err)
 	}
 	if code, _ := call(base, tok, "GET", A+"/entries/"+oddLater, nil); code != 200 {
 		t.Errorf("[R3-N1] hand-edited (type=letter) entry unreadable after restore: GET -> %d", code)
 	}
+	// SCHEMA §6 case 2: the type=letter entry is read-only, and stays as written.
+	oddBefore, _ := os.ReadFile(oddEntry)
+	code, res = call(base, tok, "PATCH", A+"/entries/"+oddLater, map[string]any{"expected_revision": 1, "title": "edit attempt"})
+	if e, _ := res["error"].(string); code != 409 || !strings.HasPrefix(e, "read-only") {
+		t.Errorf("[R4-S1] PATCH of a read-only (type=letter) entry after restore -> %d %v, want 409 read-only", code, res)
+	}
+	if b, _ := os.ReadFile(oddEntry); !bytes.Equal(b, oddBefore) {
+		t.Errorf("[R4-S1] read-only entry was rewritten after restore")
+	}
 	srv.stop()
+	drillMinRows(t, filepath.Join(dataDir, "timestamp.db"), "restore drill", map[string]int{
+		"entries": 5, "entry_revisions": 5, "entities": 1, "shared_events": 1, "entry_entities": 1, "archive_members": 1,
+	})
 	diffs, _ := liveVsRebuilt(t, dataDir)
 	for _, d := range diffs {
 		side := "LIVE-only"

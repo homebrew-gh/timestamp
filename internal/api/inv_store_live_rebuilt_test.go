@@ -81,7 +81,10 @@ func TestInvStoreLiveEqualsRebuiltRichScenario(t *testing.T) {
 		code, res := r.do("POST", "/entity-links", l)
 		r.mustOK("create entity link", code, res, 201)
 	}
-	code, res := r.do("POST", "/entities/"+toPromote+"/make-archive-wide", nil)
+	code, res := r.do("POST", "/entity-links", map[string]any{"from_entity_id": secret, "to_entity_id": grandma, "relation": "related"})
+	r.mustOK("create private entity link", code, res, 201)
+	privLink := invStoreR4ID(res)
+	code, res = r.do("POST", "/entities/"+toPromote+"/make-archive-wide", nil)
 	r.mustOK("promote entity", code, res, 200)
 
 	evPub := func() string {
@@ -133,8 +136,12 @@ func TestInvStoreLiveEqualsRebuiltRichScenario(t *testing.T) {
 	toRestore := rich("family", "to restore", nil)
 	legacyE := rich("after_death", "for after I'm gone", map[string]any{"media": []any{}})
 	timeLocked := rich("family", "time capsule", map[string]any{"unlock": map[string]any{"at_utc": "2099-01-01T00:00:00Z"}, "media": []any{}})
-	localMedia := r.mustCreate(map[string]any{"visibility": "family", "title": "local media", "type": "audio",
-		"media": []any{map[string]any{"id": "0195a8b3-1111-7000-8000-00000000aaaa", "role": "primary", "origin": "local", "original_relpath": "media/0195a8b3-1111-7000-8000-00000000aaaa/original.m4a", "mime": "audio/mp4", "bytes": 1234, "sha256": strings.Repeat("b", 64), "duration_sec": 12.5}}})
+	// Media IDs are server-assigned (SCHEMA §8 Security mechanisms 4): read
+	// the ID back from the response instead of trusting the one we sent.
+	code, res = r.do("POST", "/entries", invStoreEntry(map[string]any{"visibility": "family", "title": "local media", "type": "audio",
+		"media": []any{map[string]any{"id": "0195a8b3-1111-7000-8000-00000000aaaa", "role": "primary", "origin": "local", "original_relpath": "media/0195a8b3-1111-7000-8000-00000000aaaa/original.m4a", "mime": "audio/mp4", "bytes": 1234, "sha256": strings.Repeat("b", 64), "duration_sec": 12.5}}}))
+	r.mustOK("create local media", code, res, 201)
+	localMedia, localMediaID := invStoreR4ID(res), invStoreR4MediaID(res)
 	shareThenOrphan := rich("private", "share then hard-delete source", map[string]any{"media": []any{}})
 	_ = timeLocked
 	_ = legacyE
@@ -204,8 +211,37 @@ func TestInvStoreLiveEqualsRebuiltRichScenario(t *testing.T) {
 	code, got := r.do("GET", "/entries/"+localMedia, nil)
 	r.mustOK("get local media", code, got, 200)
 	code, res = r.doAs(alexTok, "PATCH", "/entries/"+localMedia, map[string]any{"expected_revision": 1,
-		"transcript_corrections": map[string]any{"0195a8b3-1111-7000-8000-00000000aaaa": "corrected by alex"}})
+		"transcript_corrections": map[string]any{localMediaID: "corrected by alex"}})
 	r.mustOK("alex transcript correction", code, res, 200)
+
+	// Promote the private entity link once both ends are archive-wide
+	// (SCHEMA §8: POST .../entity-links/{id}/make-archive-wide).
+	code, res = r.do("POST", "/entities/"+secret+"/make-archive-wide", nil)
+	r.mustOK("promote secret", code, res, 200)
+	if code, res := r.do("POST", "/entity-links/"+privLink+"/make-archive-wide", nil); code != 200 {
+		t.Errorf("[RULE-2] promoting a private entity link -> %d %v, want 200", code, res)
+	}
+
+	// Read-only entries (SCHEMA §6 case 2): written by hand as if by a newer
+	// build, then picked up by a restart. They must be indexed and survive a
+	// rebuild exactly like everything else.
+	ro1 := r.mustCreate(map[string]any{"visibility": "family", "title": "newer type", "entity_ids": []string{grandpa}})
+	ro2 := r.mustCreate(map[string]any{"visibility": "private", "title": "schema v2", "entity_ids": []string{secret}})
+	invStoreEditJSON(t, filepath.Join(r.archDir(), filepath.FromSlash(r.relOf(ro1))), func(m map[string]any) { m["type"] = "letter" })
+	invStoreEditJSON(t, filepath.Join(r.archDir(), filepath.FromSlash(r.relOf(ro2))), func(m map[string]any) {
+		m["schema_version"] = 2
+		m["v2_field"] = map[string]any{"kept": true}
+	})
+	r.restart()
+	if n := r.count(`SELECT count(*) FROM entries WHERE id IN (?,?)`, ro1, ro2); n != 2 {
+		t.Errorf("[R4-S1] only %d of 2 read-only entries are indexed after restart", n)
+	}
+
+	// [RULE-23] the scenario must actually exercise every table it claims to.
+	invStoreR4MinRows(t, r, "live == rebuilt rich scenario", map[string]int{
+		"entries": 15, "entry_revisions": 22, "entities": 7, "entity_links": 4, "entity_same_as": 1, "shared_events": 3,
+		"entry_entities": 10, "entry_world_pins": 2, "media_assets": 8, "archive_members": 2, "world_items": 2,
+	})
 
 	// --- The check: live DB vs rebuilt-from-disk DB, every [disk] table.
 	n := r.assertLiveEqualsRebuilt("R2-C7")

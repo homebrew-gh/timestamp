@@ -330,8 +330,9 @@ func invAuthNostrOnlyMember(t *testing.T, r *invAuthRig, username string) (strin
 	return sk, tok
 }
 
-// invAuthEmailMember creates a password member through an email invite (which marks
-// the email verified) and returns the session token.
+// invAuthEmailMember creates a password member through an anonymous email-invite
+// accept and returns the session token. Per SCHEMA §8 (R4-A10) the email is NOT
+// verified by this; sign in by username.
 func invAuthEmailMember(t *testing.T, r *invAuthRig, slug, username, email, password string) string {
 	t.Helper()
 	code, inv := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/archives/"+slug+"/invitations", r.admin, map[string]any{"email": email, "role": "contributor"})

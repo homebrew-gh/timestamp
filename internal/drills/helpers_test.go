@@ -476,3 +476,27 @@ func mustCode(t *testing.T, what string, code int, res map[string]any, want ...i
 	}
 	t.Fatalf("setup: %s -> %d %v (want %v)", what, code, res, want)
 }
+
+// drillMinRows fails with [DRILL-COVERAGE] unless every table in the DB at
+// dbPath has at least the given number of rows: proof that the drill really
+// exercised what it claims to (INVARIANTS.md §4.23).
+func drillMinRows(t *testing.T, dbPath, label string, min map[string]int) {
+	t.Helper()
+	d := openRO(t, dbPath)
+	defer d.Close()
+	names := make([]string, 0, len(min))
+	for k := range min {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, tbl := range names {
+		var n int
+		if err := d.QueryRow(`SELECT count(*) FROM ` + tbl).Scan(&n); err != nil {
+			t.Errorf("[DRILL-COVERAGE] %s: count %s: %v", label, tbl, err)
+			continue
+		}
+		if n < min[tbl] {
+			t.Errorf("[DRILL-COVERAGE] %s exercised too little: %s has %d rows, want at least %d", label, tbl, n, min[tbl])
+		}
+	}
+}

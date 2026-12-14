@@ -114,6 +114,19 @@ func TestInvAuthCredentialChangesRequireStepUp(t *testing.T) {
 			t.Errorf("[R3-N5] attacker address recorded on sam's account after a session-only email change")
 		}
 	})
+
+	t.Run("change_email_reset_allowed", func(t *testing.T) {
+		// SCHEMA §8 SM 3: changing email_reset_allowed needs a step-up.
+		code, res := doJSON(t, r.c, "PATCH", r.ts.URL+"/api/v1/me/profile", r.admin, map[string]any{"email_reset_allowed": false})
+		if code >= 200 && code < 300 {
+			t.Errorf("[RULE-14] email_reset_allowed changed from a session with no step-up proof: %d %v", code, res["error"])
+		}
+		var allowed int
+		_ = r.db.QueryRow(`SELECT email_reset_allowed FROM users WHERE id = ?`, r.adminID).Scan(&allowed)
+		if allowed != 1 {
+			t.Errorf("[RULE-14] email_reset_allowed is %d after a session-only change", allowed)
+		}
+	})
 }
 
 // TestInvAuthStolenSessionCannotTakeOverNostrOnlyAccount replays the round-3 chain
@@ -145,8 +158,9 @@ func TestInvAuthStolenSessionCannotTakeOverNostrOnlyAccount(t *testing.T) {
 }
 
 // TestInvAuthKeyRemovalEndsItsSessionsAndMintedTokens: removing key A (with a
-// step-up: NIP-98 signed by another key already on the account) ends every session
-// A started and every token minted from those sessions, and nothing else. R1-#20.
+// step-up: per-request NIP-98 with a payload tag, signed by another key already on
+// the account; SCHEMA §8 SM 3) ends every session A started and every token minted
+// from those sessions, and nothing else. R1-#20.
 func TestInvAuthKeyRemovalEndsItsSessionsAndMintedTokens(t *testing.T) {
 	r := invAuthNewRig(t, nil)
 	skB := nostr.GeneratePrivateKey()
@@ -168,7 +182,7 @@ func TestInvAuthKeyRemovalEndsItsSessionsAndMintedTokens(t *testing.T) {
 	}
 
 	path := "/api/v1/me/nostr-keys/" + r.pkA
-	res := invAuthSend(t, r, invAuthReq{method: "DELETE", path: path, nostrAuth: invAuthNip98Header(t, skB, "DELETE", r.u(path), nil, invAuthNip98Opts{})})
+	res := invAuthSend(t, r, invAuthReq{method: "DELETE", path: path, nostrAuth: invAuthNip98Header(t, skB, "DELETE", r.u(path), nil, invAuthNip98Opts{payload: invAuthEmptySHA})})
 	if res.code != 204 && res.code != 200 {
 		t.Fatalf("[R1-#20] removing key A with a NIP-98 step-up from key B failed: %d %s", res.code, res.errText())
 	}
@@ -217,12 +231,13 @@ func TestInvAuthPasswordChangeRevokesOthersKeepsCurrent(t *testing.T) {
 		t.Errorf("[R1-#20] new password does not sign in: %d", l.code)
 	}
 
-	// Admin reset revokes everything the target had.
+	// Admin reset revokes everything the target had. It needs the acting admin's own
+	// step-up (R4-A3): sam's current password, which is now the new one.
 	r.admin = cur // the bootstrap session is (correctly) gone; continue as the surviving session
 	bob := invAuthEmailMember(t, r, "family", "bobreset", "bobreset@x.example", "bob-password-1")
 	bobTok := invAuthMint(t, r, bob, map[string]any{"kind": "api", "label": "b", "scopes": []string{"read"}})
 	bobID := invAuthUserID(t, r, "bobreset")
-	if code, res := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/admin/users/"+bobID+"/reset-password", cur, map[string]any{"password": "reset-by-admin-1"}); code != 200 {
+	if code, res := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/admin/users/"+bobID+"/reset-password", cur, map[string]any{"password": "reset-by-admin-1", "current_password": "brand-new-pass-9"}); code != 200 {
 		t.Fatalf("admin reset: %d %v", code, res)
 	}
 	for name, tok := range map[string]string{"bob session": bob, "bob minted token": bobTok} {
@@ -250,9 +265,11 @@ func TestInvAuthReclaimRevokesAccess(t *testing.T) {
 	}
 }
 
-// TestInvAuthInvitationAcceptNeverTurnsTokensIntoSessions: R3-N4. Bob's read-only
-// (or any non-session) token plus an invite to Bob's verified email must not yield a
-// session or a membership. A real session caller gets the membership but no new session.
+// TestInvAuthInvitationAcceptNeverTurnsTokensIntoSessions: R3-N4 / R4-A1. Bob's
+// read-only (or any non-session) token plus an invite to Bob's email must not yield a
+// session or a membership. A signed-in caller (session or per-request NIP-98) sends
+// only {token}: it gets the membership and nothing is minted. An anonymous accept of
+// an invitation addressed to an existing account is 401 and never checks a password.
 func TestInvAuthInvitationAcceptNeverTurnsTokensIntoSessions(t *testing.T) {
 	r := invAuthNewRig(t, nil)
 	bobSess := invAuthEmailMember(t, r, "family", "bob", "bob@x.example", "bob-password-1")
@@ -294,6 +311,7 @@ func TestInvAuthInvitationAcceptNeverTurnsTokensIntoSessions(t *testing.T) {
 		archID := invAuthCreateArchive(t, r, slug)
 		inv := invAuthEmailInvite(t, r, slug, "bob@x.example")
 		body := []byte(`{"token":"` + inv + `"}`)
+		before := invAuthTokensFor(t, r, bobID)
 		res := invAuthSend(t, r, invAuthReq{method: "POST", path: "/api/v1/invitations/accept", body: body,
 			nostrAuth: invAuthNip98Header(t, skBob, "POST", r.u("/api/v1/invitations/accept"), body, invAuthNip98Opts{})})
 		if res.code >= 400 {
@@ -302,12 +320,16 @@ func TestInvAuthInvitationAcceptNeverTurnsTokensIntoSessions(t *testing.T) {
 		if n := invAuthCount(t, r, `SELECT COUNT(*) FROM archive_members WHERE archive_id = ? AND user_id = ?`, archID, bobID); n != 1 {
 			t.Errorf("[R3-N4] NIP-98 accept did not add bob's membership")
 		}
+		if after := invAuthTokensFor(t, r, bobID); after != before || invAuthSessionToken(res.body) != "" {
+			t.Errorf("[R4-A1] a signed-in (NIP-98) accept minted something (tokens %d -> %d); it must only add the membership", before, after)
+		}
 	})
 
 	t.Run("session_caller_no_new_session", func(t *testing.T) {
 		slug := "n4-session"
 		archID := invAuthCreateArchive(t, r, slug)
 		inv := invAuthEmailInvite(t, r, slug, "bob@x.example")
+		before := invAuthTokensFor(t, r, bobID)
 		code, res := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/invitations/accept", bobSess, map[string]any{"token": inv})
 		if code >= 400 {
 			t.Fatalf("[R3-N4] over-block: bob's own session could not accept his invite: %d %v", code, res)
@@ -318,17 +340,30 @@ func TestInvAuthInvitationAcceptNeverTurnsTokensIntoSessions(t *testing.T) {
 		if tok := invAuthSessionToken(res); tok != "" && tok != bobSess {
 			t.Errorf("[R3-N4] accepting as an existing session caller minted a second session; it should only add the membership")
 		}
+		if after := invAuthTokensFor(t, r, bobID); after != before {
+			t.Errorf("[R4-A1] a signed-in accept minted %d token(s); it must only add the membership", after-before)
+		}
 	})
 
-	t.Run("anonymous_existing_user_needs_credential", func(t *testing.T) {
+	t.Run("anonymous_existing_user_is_401_without_password_check", func(t *testing.T) {
+		// bob (a contributor) creates an archive and invites sam's verified email.
 		slug := "n4-anon"
-		invAuthCreateArchive(t, r, slug)
-		inv := invAuthEmailInvite(t, r, slug, "bob@x.example")
-		if code, res := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/invitations/accept", "", map[string]any{"token": inv}); code < 400 {
-			t.Errorf("[R3-N4] anonymous accept for an existing verified user succeeded with no credential: %d %v", code, res)
+		if code, res := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/archives", bobSess, map[string]any{"slug": slug, "title": slug, "kind": "family"}); code != 201 {
+			t.Fatalf("bob creates archive: %d %v", code, res)
 		}
-		if code, _ := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/invitations/accept", "", map[string]any{"token": inv, "password": "wrong-password-1"}); code < 400 {
-			t.Errorf("[R3-N4] anonymous accept with a wrong password succeeded: %d", code)
+		code, invRes := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/archives/"+slug+"/invitations", bobSess, map[string]any{"email": invAuthAdminEmail, "role": "reader"})
+		inv, _ := invRes["token"].(string)
+		if code != 201 || inv == "" {
+			t.Fatalf("bob invites sam: %d %v", code, invRes)
+		}
+		for name, body := range map[string]map[string]any{
+			"no credential":    {"token": inv},
+			"wrong password":   {"token": inv, "password": "wrong-password-1"},
+			"correct password": {"token": inv, "password": invAuthAdminPass},
+		} {
+			if code, res := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/invitations/accept", "", body); code != 401 || invAuthSessionToken(res) != "" {
+				t.Errorf("[R4-A1] anonymous accept for an existing account (%s) -> %d (session=%v); want 401 without checking the password", name, code, invAuthSessionToken(res) != "")
+			}
 		}
 	})
 }
@@ -350,13 +385,14 @@ func TestInvAuthAcceptWhileSignedInNeverCreatesSecondAccount(t *testing.T) {
 
 // TestInvAuthLastKeyRemovalErrorIsClean: R2-C5. Removing the last way into an account
 // is refused with a clean message, not raw SQLite text. The request carries a NIP-98
-// step-up from that very key so any step-up rule is satisfied.
+// step-up from that very key (with the payload tag of the empty body) so any step-up
+// rule is satisfied.
 func TestInvAuthLastKeyRemovalErrorIsClean(t *testing.T) {
 	r := invAuthNewRig(t, nil)
 	sk, _ := invAuthNostrOnlyMember(t, r, "bob")
 	pk, _ := nostr.GetPublicKey(sk)
 	path := "/api/v1/me/nostr-keys/" + pk
-	res := invAuthSend(t, r, invAuthReq{method: "DELETE", path: path, nostrAuth: invAuthNip98Header(t, sk, "DELETE", r.u(path), nil, invAuthNip98Opts{})})
+	res := invAuthSend(t, r, invAuthReq{method: "DELETE", path: path, nostrAuth: invAuthNip98Header(t, sk, "DELETE", r.u(path), nil, invAuthNip98Opts{payload: invAuthEmptySHA})})
 	if res.code < 400 || res.code >= 500 {
 		t.Errorf("[R2-C5] removing the last key should be a clean 4xx refusal, got %d %s", res.code, res.errText())
 	}

@@ -7,42 +7,66 @@ These are the rules TimeStamp must never break, in any phase. Each one comes fro
 - If a rule has to change, change this file and its test in the same commit, and say why.
 - Never weaken a test to make it pass.
 
-Test files in the default run: `internal/api/inv_*_test.go`, `internal/archive/inv_*_test.go`, `internal/auth/inv_*_test.go`. Slow drills sit behind the `drills` build tag. Run them with `go test -tags drills ./internal/drills ./internal/api -v -timeout 30m`. A failure message starts with the finding it guards, e.g. `[R3-N1]`. Look that ID up in [PHASE1_REVIEW.md](PHASE1_REVIEW.md) (R1), [PHASE1_REREVIEW.md](PHASE1_REREVIEW.md) (R2) or [PHASE1_ROUND3_REVIEW.md](PHASE1_ROUND3_REVIEW.md) (R3).
+Test files in the default run: `internal/api/inv_*_test.go`, `internal/archive/inv_*_test.go`, `internal/auth/inv_*_test.go`. Slow drills sit behind the `drills` build tag. Run them with `go test -tags drills ./internal/drills ./internal/api -v -timeout 30m`.
+
+A failure message starts with the finding it guards, e.g. `[R3-N1]`. Look that ID up in [PHASE1_REVIEW.md](PHASE1_REVIEW.md) (R1), [PHASE1_REREVIEW.md](PHASE1_REREVIEW.md) (R2), [PHASE1_ROUND3_REVIEW.md](PHASE1_ROUND3_REVIEW.md) (R3) or [PHASE1_ROUND4_REVIEW.md](PHASE1_ROUND4_REVIEW.md) (R4).
+
+**Mechanisms are specified, not invented.** The password limiter, trusted devices, step-up proofs and import IDs are defined in SCHEMA.md §8, "Security mechanisms". How the server reads files it doesn't fully understand is defined in SCHEMA.md §6, "Reading files the server doesn't fully understand". Build them as written there. If a new security or storage mechanism is needed, propose it in writing (in SCHEMA.md and here) before coding it.
 
 ## 1. The archive is the record
 
 1. **Nothing readable ever leaves `archives/`.**
-   - Reindex, restore, reconcile and export may warn about a parseable `entry.json`, index it read-only, or skip it. They may never move or delete it.
-   - Quarantine is only for files that can't be parsed at all, and it copies rather than moves whenever the original is still useful.
-   - Unknown types, precisions, provenance values, link refs and newer `schema_version`s are read-only, not invalid (SCHEMA rule 9).
+   - This applies to every canonical file: `entry.json`, revisions, `entry.state.json`, `entities.json`, `archive.json` and `legacy.json`.
+   - No reader (reindex, startup reconcile, restore, export) moves or deletes a file that parses. Quarantine *copies*, and only files that can't be parsed at all.
+   - A file that parses but doesn't fully validate is indexed read-only (entries) or left alone with its database rows kept (catalog files), as SCHEMA §6 specifies.
+   - **No single record can stop recovery:** every per-record failure, constraint violations included, is a warning that skips that record.
 2. **Live database == rebuilt database.**
    - After any sequence of API operations, deleting the database and running `timestamp reindex` must give identical contents in every disk-derived table (apart from documented fields such as `change_seq` and `sync_epoch`).
    - So every writer must go through the shared indexer.
 3. **Disk is written only after validation, and the database never overwrites disk.**
-   - Every value is checked before the first byte reaches disk: format, enum, reference, uniqueness and path.
-   - If the database step fails after a disk write, the disk write is undone.
-   - Disk files are read, modified and written back. They are never regenerated from SQLite.
+   - Every value is checked before the first byte reaches disk: format, enum, reference, path, and every uniqueness key any migration defines.
+   - If the database step fails after a disk write, the disk write is undone. That includes moves, media links and state files.
+   - A shared copy is built completely before anything appears in a wider folder.
+   - Disk files are read, modified and written back. They are never regenerated from SQLite (the single exception, a missing `archive.json`, is in SCHEMA §6).
 4. **Unknown fields survive.** Any field the code doesn't know, at any depth including inside array items, is kept byte-for-byte in meaning through every revision, share and catalog rewrite.
 5. **Startup converges, then stays still.**
    - After a crash at any point, the next start brings the database back in line with disk: entries, `entities.json`, shared events, folder placement, `.trash-*` and temp files.
    - A second restart changes nothing: no rewrites, and `change_seq` doesn't move.
-6. **Ambiguity never picks the stale copy.**
-   - If two folders hold one entry ID, the highest `revision.version` wins, in reindex and reconcile alike, with a warning.
+6. **Ambiguity never picks the stale or the wider copy.**
+   - If two folders hold one entry ID, the highest `revision.version` wins, in reindex and reconcile alike, with a warning. On a tie, the narrowest visibility wins.
+   - One entry ID in two archives never flips between copies.
    - A missing or corrupt `archive.json` never removes members.
-7. **One server process per data folder, and paths are resolved once.** Relative and absolute `--data` behave identically. No path built from input (dates, usernames, media relpaths, slugs) can resolve outside its bucket.
+7. **One server process per data folder, and paths are resolved once.**
+   - Relative and absolute `--data` behave identically.
+   - No path built from input (dates, usernames, media relpaths, slugs) can resolve outside its bucket.
+   - Entry folders are recognised only at their exact depth, and usernames that collide with layout names are refused (SCHEMA §6).
+21. **Fail closed when a file isn't understood.**
+    - Any access-relevant field the server can't understand makes the record owner-only everywhere it appears. Access-relevant means visibility, `unlock`, `encryption`, or a `schema_version` newer than the server supports.
+    - This applies equally to records already indexed with a wider visibility.
+    - Read-only records refuse every API write except the owner's delete.
 
 ## 2. Privacy
 
 8. **Hidden is the same as missing.**
-   - For anyone who can't see a record, every route returns the byte-identical response a nonexistent ID gets. "Anyone" includes other members, readers and tokens whose allowed visibilities exclude it.
-   - This applies to entries, entities, shared events, drafts, pins and exports, and to private, after-death, time-locked and soft-deleted records.
-9. **Derived data follows its source (SCHEMA rule 10).** Counts, wall and dial cells, world days, search hits, entity mentions, pins and export contents appear only to people who can see the entry they came from.
-10. **No lookup crosses owners.** Idempotency and uniqueness lookups (`external_id` on entries, entities and shared events) are scoped per owner, so they can't be used to detect, read or squat on someone else's private record.
+   - For anyone who can't see a record, every route returns the byte-identical response a nonexistent ID gets.
+     - "Anyone" includes other members, readers, members of other archives, admins acting on someone else's private, after-death or time-locked records, and tokens whose allowed visibilities exclude the record.
+     - Being an admin never grants sight of someone else's private record.
+   - This applies to entries, entities, shared events, entity links, drafts, pins, media and exports, and to private, after-death, time-locked and soft-deleted records (family ones included).
+   - It also applies to client-chosen identifiers: no uniqueness check on a client-chosen value may reveal a hidden record. Media IDs are assigned by the server.
+   - Error messages never echo another person's identifiers, import IDs or content.
+9. **Derived data follows its source (SCHEMA rule 10).** Counts, wall and dial cells, world days, search hits, entity mentions, entity links, pins and export contents appear only to people who can see the record they came from.
+10. **Import IDs mean "never import twice", and never cross owners.** The exact rules are in SCHEMA §8, "Security mechanisms", 4:
+    - Entry `external_id`s are unique per (archive, owner) whatever the visibility, so changing visibility never creates a duplicate or a collision.
+    - Archive-wide entities are unique per archive; private entities per owner.
+    - Another owner's identical value is never a match and never an oracle.
+    - The owner's own narrower token gets a content-free `409 {"error":"conflict"}`. That deliberate trade-off reveals only that its own owner already imported that ID.
 11. **Widening copies, narrowing moves, and only the owner does either.**
-    - Every path that changes visibility (PATCH, draft Done, share, re-share, legacy release) applies the same checks.
+    - Every path that changes visibility (PATCH, draft Done, share, re-share, legacy release, restore) applies the same checks.
     - A shared copy carries none of the private history, private entities, private events or unapproved links.
-    - Re-sharing never erases what other members added to the copy.
+    - Re-sharing never erases what other members added to the copy, even when the owner's source has its own value for the same item.
     - Encrypted entries are never rewritten as plaintext.
+    - **Promotion moves only the record promoted:** links and relationships created while it was private stay owner-only until the owner promotes each one.
+22. **Only the owner changes an entry; others touch only what they added.** Contributors may correct transcripts and add pins on family entries they can see. A non-owner may remove only the pins they added. Nobody but the owner changes content, visibility or existence; an admin may restore soft-deleted family and public entries only.
 
 ## 3. Identity and access
 
@@ -50,21 +74,40 @@ Test files in the default run: `internal/api/inv_*_test.go`, `internal/archive/i
     - Only a session or a per-request NIP-98 caller reaches account, token, admin and invitation routes, including any route that authenticates inline.
     - No route turns a token into a session.
     - A minted token is never broader than its caller.
+    - Invitation acceptance by an existing account requires that account to be signed in, never checks its password, and mints nothing.
+    - Accepting an invitation for an archive you already belong to is refused; it never changes a role.
 13. **Every route is gated by its class.**
     - Scope, kind, archive and visibility checks live in middleware per route class.
     - A new route that isn't classified fails the route sweep test.
-14. **Every credential change needs a step-up.** Adding or removing a Nostr key, and setting, changing or removing a password or email, all require a fresh proof from an existing credential: `current_password`, or NIP-98 signed by a key already on the account.
-15. **Removing a credential ends what it started.** Removing a key, changing or resetting a password, or reclaiming an account revokes the sessions and minted tokens that depended on it.
+14. **Every credential change needs a step-up**, exactly as SCHEMA §8, "Security mechanisms", 3 specifies.
+    - **What needs it:**
+      - adding or removing a key;
+      - setting, changing or removing a password;
+      - changing an email or `email_reset_allowed`;
+      - every admin action on credentials or roles, on anyone's account including the admin's own. These require the acting admin's own step-up.
+    - **What counts as a step-up:**
+      - a session alone never does;
+      - a key being added can't sign its own;
+      - a NIP-98 step-up is bound to this request's URL, method and body, and to a single-use `step_up` challenge for this user;
+      - failed `current_password` attempts count in the password limiter.
+15. **Removing a credential ends what it started.**
+    - Removing a key, changing or resetting a password, or reclaiming an account revokes the sessions and minted tokens that depended on it.
+    - Every credential change also revokes all of that user's trusted devices except the one making the change.
 16. **The server decides its own URL.**
     - NIP-98 `u` must equal the configured public URL exactly.
     - Forwarded headers are trusted only from configured proxies and never override the host.
-17. **Limits can't be dodged or turned against the owner.**
-    - Failed attempts are reserved atomically before checking.
-    - Limits are keyed by trusted client address (every `X-Forwarded-For` line considered, IPv6 grouped by /64), and there is a per-account ceiling on password guesses.
-    - Someone else's failures never block the owner when they sign in with a Nostr signature (which can't be guessed) or from a device that has signed in before.
-    - A password from an unknown device is subject to the account ceiling. That's the deliberate trade-off between brute force and lockout.
-    - Limiter state and per-request cost stay bounded.
-18. **Cookie-authenticated writes, login included, require a matching `Origin` and `application/json`.**
+17. **Every password guess is limited, and the limits can't be dodged or turned against the owner**, as SCHEMA §8, "Security mechanisms", 1 and 2 specify.
+    - **One limiter, everywhere:** every place a password is checked goes through the same limiter: login, step-up, and later reset. Invitation acceptance never checks an existing account's password.
+    - **Atomic reservations:** failed attempts are reserved before checking.
+    - **Keys and ceiling:**
+      - limits are keyed by trusted client address (every `X-Forwarded-For` line considered, IPv6 grouped by /64);
+      - there is a per-account ceiling for attempts without a trusted device;
+      - failure buckets are never evicted before they expire, whatever else floods the limiter;
+      - a full request-rate map refuses new clients rather than evicting.
+    - **Trusted devices:** a trusted device is a random, server-stored, expiring, revocable token. It never authenticates by itself, and it has its own small failure limit. A device token is valid only for its own account.
+    - **What never blocks the owner:** someone else's failures, when the owner signs in with a Nostr signature or with a valid trusted device, even from the same address or /64 as the attacker.
+    - **Bounded cost:** limiter state and per-request cost stay bounded.
+18. **Cookie-authenticated writes, login included, require a matching `Origin` and `application/json`.** Logout works with an expired or revoked cookie.
 
 ## 4. Recovery
 
@@ -73,6 +116,10 @@ Test files in the default run: `internal/api/inv_*_test.go`, `internal/archive/i
     - the real-binary crash loop (at least 200 kills, default `./data`, live == rebuilt after every restart);
     - the restore drill with a stale backup;
     - the upgrade drill: data made by an older binary is reindexed, exported and edited by the new one with nothing quarantined or lost.
+23. **Every sweep and drill proves it exercised something.**
+    - A drill counts its successful operations and fails if they fall below its floor.
+    - A sweep fails if it covered fewer routes, callers or targets than its table lists.
+    - Failure injection (forcing the database step to fail after each disk write) is part of the default suite.
 
 ## Which tests enforce which rule
 
@@ -80,23 +127,26 @@ Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting
 
 | Rule | Tests |
 |---|---|
-| 1 | `TestInvStoreParseableEntriesNeverLeaveArchives` (api and archive), `TestInvStoreOnlyUnparseableIsQuarantined`, `TestInvStoreExportSurvivesOddEntries`, `TestInvStoreExportManifestHashes`, `TestDrillRestore`, `TestDrillUpgrade` |
-| 2 | `TestInvStoreLiveEqualsRebuiltRichScenario`, `TestInvStoreDBOnlyStateSurvivesReindex`, `TestDrillSIGKILLLoop` |
-| 3 | `TestInvPrivInvalidInputRejectedWithoutDiskChanges`, `TestInvPrivValidFuzzyDatesAccepted` |
+| 1 | `TestInvStoreParseableEntriesNeverLeaveArchives` (api and archive), `TestInvStoreOnlyUnparseableIsQuarantined`, `TestInvStoreExportSurvivesOddEntries`, `TestInvStoreExportManifestHashes`, `TestDrillRestore`, `TestDrillUpgrade`, `TestInvStoreUnparseableCanonicalFilesQuarantineCopies`, `TestInvStoreUndecodableCanonicalFilesLeftInPlace`, `TestInvStoreUndecodableCatalogFilesKeptAndWritesRefused`, `TestInvStoreFutureValuesNeverAbortReindex` |
+| 2 | `TestInvStoreLiveEqualsRebuiltRichScenario`, `TestInvStoreDBOnlyStateSurvivesReindex`, `TestDrillSIGKILLLoop`, `TestInvStoreFailureInjectionDiskUnchanged` |
+| 3 | `TestInvPrivInvalidInputRejectedWithoutDiskChanges`, `TestInvPrivValidFuzzyDatesAccepted`, `TestInvStoreFailureInjectionDiskUnchanged`, `TestInvStoreFailedShareLeavesFamilyTreeUnchanged` |
 | 4 | `TestInvStoreUnknownFieldsSurviveRewrites`, `TestInvStoreCatalogRewritesKeepUnknownAndLinks` |
 | 5 | `TestInvStoreReconcileConvergesEntries`, `TestInvStoreReconcileConvergesCatalog`, `TestInvStoreReconcileNoChurnOnDuplicateArrays`, `TestInvStoreUncommittedTrashSurvivesReindexAndRestore`, `TestInvStoreEmptyRevisionsLeftoverCleaned`, `TestDrillSIGKILLLoop` |
-| 6 | `TestInvStoreDuplicateFoldersHighestRevisionWins`, `TestInvStoreDuplicateFolderNextEditHitsCurrent`, `TestInvStoreArchiveJSONFallbackKeepsMembers` |
-| 7 | `TestInvStoreOneServeProcessPerDataDir`, `TestInvStoreRelativeAndAbsoluteDataDir`, `TestInvStorePathTraversalRefused`, `TestInvStoreUsernameExports`, `TestInvStorePrivateUserNamedExportsIndexed`, `TestInvStoreExportsNeverIndexed` |
-| 8 | `TestInvPrivHiddenEqualsMissingSweep`, `TestInvPrivSweepCoversEveryRoute` |
-| 9 | `TestInvPrivReadPathsNeverRevealHidden`, `TestInvStoreExportPerPersonRules` |
-| 10 | `TestInvPrivExternalIDNoCrossOwnerLeakOrOracle` |
-| 11 | `TestInvPrivEditRuleOwnerContributorReader`, `TestInvPrivDoneSameChecksAsPatch`, `TestInvPrivShareStripsPrivateMetadata`, `TestInvPrivReshareRevisesSameCopyAndKeepsCorrections`, `TestInvPrivEncryptedEntriesNeverRewrittenAsPlaintext`, `TestInvPrivRestoreOwnerOrAdminStatusOnly` |
-| 12 | `TestInvAuthInvitationAcceptNeverTurnsTokensIntoSessions`, `TestInvAuthAcceptWhileSignedInNeverCreatesSecondAccount`, `TestInvAuthTokenMintingRules` |
+| 6 | `TestInvStoreDuplicateFoldersHighestRevisionWins`, `TestInvStoreDuplicateFolderNextEditHitsCurrent`, `TestInvStoreArchiveJSONFallbackKeepsMembers`, `TestInvStoreDuplicateTieNarrowestWins`, `TestInvStoreSameEntryIDInTwoArchives` |
+| 7 | `TestInvStoreOneServeProcessPerDataDir`, `TestInvStoreRelativeAndAbsoluteDataDir`, `TestInvStorePathTraversalRefused`, `TestInvStoreUsernameExports`, `TestInvStorePrivateUserNamedExportsIndexed`, `TestInvStoreExportsNeverIndexed`, `TestInvStoreEntryFoldersOnlyAtExactDepth` |
+| 8 | `TestInvPrivHiddenEqualsMissingSweep`, `TestInvPrivSweepCoversEveryRoute`, `TestInvPrivR4MediaIDsServerAssigned`, `TestInvPrivR4HardDeleteOfOthersSoftDeletedIsMissing`, `TestInvAuthR4MalformedJSONHidesGoTypes` |
+| 9 | `TestInvPrivReadPathsNeverRevealHidden`, `TestInvStoreExportPerPersonRules`, `TestInvPrivR4FamilyEntryLinksNeverExposeHiddenRecords` |
+| 10 | `TestInvPrivExternalIDNoCrossOwnerLeakOrOracle`, `TestInvPrivR4NarrowingNeverCollidesOnImportIDs`, `TestInvPrivR4ImporterRetryAfterNarrowing`, `TestInvStoreImportIDsOneArchiveWideEntity` |
+| 11 | `TestInvPrivEditRuleOwnerContributorReader`, `TestInvPrivDoneSameChecksAsPatch`, `TestInvPrivShareStripsPrivateMetadata`, `TestInvPrivReshareRevisesSameCopyAndKeepsCorrections`, `TestInvPrivEncryptedEntriesNeverRewrittenAsPlaintext`, `TestInvPrivRestoreOwnerOrAdminStatusOnly`, `TestInvPrivR4PromotionKeepsPrivateLinksPrivate`, `TestInvPrivR4ReshareKeepsMemberCorrectionOverSourceCorrection`, `TestInvStoreFailedShareLeavesFamilyTreeUnchanged` |
+| 12 | `TestInvAuthInvitationAcceptNeverTurnsTokensIntoSessions`, `TestInvAuthAcceptWhileSignedInNeverCreatesSecondAccount`, `TestInvAuthTokenMintingRules`, `TestInvAuthR4InviteAcceptNeverChecksExistingPassword`, `TestInvAuthR4AcceptAsExistingMemberIsConflict`, `TestInvAuthR4StaleCookieLogoutAndAccept`, `TestInvAuthR4EmailInviteDoesNotVerifyEmail`, `TestInvAuthDrillInviteAcceptOracleAtDefaults` |
 | 13 | `TestInvAuthRouteTableCoversEveryRegisteredRoute`, `TestInvAuthRouteClassSweep` |
-| 14 | `TestInvAuthCredentialChangesRequireStepUp`, `TestInvAuthStolenSessionCannotTakeOverNostrOnlyAccount`, `TestInvAuthChallengesAreSingleUseAndPurposeBound`, `TestInvAuthEmailChangeIsRefusedOrVerifiable`, `TestInvAuthPendingEmailNeverActsAsEmail`, `TestInvAuthEmailCanBeCleared` |
-| 15 | `TestInvAuthKeyRemovalEndsItsSessionsAndMintedTokens`, `TestInvAuthPasswordChangeRevokesOthersKeepsCurrent`, `TestInvAuthReclaimRevokesAccess`, `TestInvAuthLastKeyRemovalErrorIsClean` |
+| 14 | `TestInvAuthCredentialChangesRequireStepUp`, `TestInvAuthStolenSessionCannotTakeOverNostrOnlyAccount`, `TestInvAuthChallengesAreSingleUseAndPurposeBound`, `TestInvAuthEmailChangeIsRefusedOrVerifiable`, `TestInvAuthPendingEmailNeverActsAsEmail`, `TestInvAuthEmailCanBeCleared`, `TestInvAuthR4StepUpProofBinding`, `TestInvAuthR4AdminCredentialRoutesNeedOwnStepUp`, `TestInvAuthR4StolenAdminSessionCannotPlantKey` |
+| 15 | `TestInvAuthKeyRemovalEndsItsSessionsAndMintedTokens`, `TestInvAuthPasswordChangeRevokesOthersKeepsCurrent`, `TestInvAuthReclaimRevokesAccess`, `TestInvAuthLastKeyRemovalErrorIsClean`, `TestInvAuthR4DeviceRevocation` |
 | 16 | `TestInvAuthNIP98SignInURLBinding`, `TestInvAuthNIP98RequestAuth` |
-| 17 | `TestInvAuthLoginFailuresReservedAtomically`, `TestInvAuthLoginUsernameAndEmailShareOneBucket`, `TestInvAuthCorrectPasswordFromOtherIPNotLockedOut`, `TestInvAuthNostrJunkNamingVictimDoesNotLockOut`, `TestInvAuthForwardedForHandling`, `TestInvAuthLimiterForgetsExpiredKeys`, `TestInvAuthNostrSignInStillRateLimitedPerIP`, `TestInvAuthDrillPerAccountCeilingAcrossManyIPs`, `TestInvAuthDrillConcurrentGuessesDefaultLimits`, `TestInvAuthDrillLimiterCostDoesNotGrowWithKeys` |
-| 18 | `TestInvAuthCookieWritesRequireOriginAndJSON`, `TestInvAuthLoginAndSignInRejectCrossSite`, `TestInvAuthSessionCookieAttributes`, `TestInvAuthLogoutAndExpiry` |
+| 17 | `TestInvAuthLoginFailuresReservedAtomically`, `TestInvAuthLoginUsernameAndEmailShareOneBucket`, `TestInvAuthCorrectPasswordFromOtherIPNotLockedOut`, `TestInvAuthNostrJunkNamingVictimDoesNotLockOut`, `TestInvAuthForwardedForHandling`, `TestInvAuthLimiterForgetsExpiredKeys`, `TestInvAuthNostrSignInStillRateLimitedPerIP`, `TestInvAuthDrillPerAccountCeilingAcrossManyIPs`, `TestInvAuthDrillConcurrentGuessesDefaultLimits`, `TestInvAuthDrillLimiterCostDoesNotGrowWithKeys`, `TestInvAuthR4FailureBucketsSurviveFlood`, `TestInvAuthR4StepUpPasswordFailuresAreLimited`, `TestInvAuthR4DeviceTokenIsRandomAndHashed`, `TestInvAuthR4DeviceExpiresServerSide`, `TestInvAuthR4DeviceCapIsTen`, `TestInvAuthR4DeviceNeverAuthenticatesAlone`, `TestInvAuthR4DeviceOnlyForItsOwnAccount`, `TestInvAuthR4DeviceOwnFailureLimit`, `TestInvAuthR4ValidDeviceNotBlockedByNeighbours`, `TestInvAuthR4DevicesRoutes`, `TestInvAuthDrillFloodAtDefaultCapacity`, `TestInvAuthDrillStepUpOracleAtDefaults` |
+| 18 | `TestInvAuthCookieWritesRequireOriginAndJSON`, `TestInvAuthLoginAndSignInRejectCrossSite`, `TestInvAuthSessionCookieAttributes`, `TestInvAuthLogoutAndExpiry`, `TestInvAuthR4StaleCookieLogoutAndAccept` |
 | 19 | `TestInvStoreCLIRefusesMissingDataDir`, `TestInvAuthReclaimRevokesAccess`, `TestInvAuthBootstrapClosedOverHTTPAndRaceSafe` |
 | 20 | `TestDrillSIGKILLLoop`, `TestDrillRestore`, `TestDrillUpgrade`, `TestInvAuthDrill*` |
+| 21 | `TestInvPrivR4FailClosedOnDiskFields`, `TestInvPrivR4ReadOnlyEntriesRefuseWrites`, `TestInvStoreReadOnlyEntriesRefuseWritesExceptOwnerDelete`, `TestInvPrivReadPathsNeverRevealHidden`, `TestInvPrivHiddenEqualsMissingSweep` |
+| 22 | `TestInvPrivR4PinsRemovedOnlyByAdderOrOwner`, `TestInvPrivR4AdminRestoreFamilyPublicOnly`, `TestInvPrivEditRuleOwnerContributorReader` |
+| 23 | `TestInvStoreFailureInjectionCoversEveryWritePath`, `TestInvStoreFailureInjectionDiskUnchanged`, `TestInvAuthRouteClassSweep`, `TestInvPrivSweepCoversEveryRoute`, `TestInvPrivHiddenEqualsMissingSweep`, `TestInvStoreLiveEqualsRebuiltRichScenario`, `TestDrillSIGKILLLoop`, `TestDrillRestore`, `TestDrillUpgrade` |
