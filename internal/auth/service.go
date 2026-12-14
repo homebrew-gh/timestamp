@@ -190,7 +190,6 @@ type StepUpProof struct {
 	TokenKind          string
 	ActorPubkey        *string
 	NIP98HasPayloadTag bool
-	CurrentPassword    *string
 	HeaderEvent        *nostr.Event
 	BodyBytes          []byte
 	ExpectedURL        string
@@ -508,30 +507,62 @@ func (s *Service) VerifyNostrSignInWithDevice(ctx context.Context, ev *nostr.Eve
 		if _, err := tx.ExecContext(ctx, `UPDATE user_nostr_keys SET last_used_utc = ? WHERE pubkey = ?`, nowStr, pubkey); err != nil {
 			return nil, err
 		}
-		// Auto-accept any pending npub invitations for this existing key so inviting
-		// an existing Nostr user to a second archive seamlessly grants membership.
+		// Auto-accept pending npub invitations only for archives this user does not already belong to (R5-A7b).
+		type pendingInv struct {
+			id        string
+			archiveID string
+			role      string
+		}
 		invRows, invErr := tx.QueryContext(ctx,
-			`SELECT id, archive_id, role FROM invitations WHERE nostr_pubkey = ? AND accepted_utc IS NULL AND expires_utc > ?`,
+			`SELECT id, archive_id, role
+			   FROM invitations
+			  WHERE nostr_pubkey = ? AND accepted_utc IS NULL AND expires_utc > ?
+			  ORDER BY created_utc ASC, id ASC`,
 			pubkey, nowStr,
 		)
-		var joined []JoinedArchive
-		if invErr == nil {
-			for invRows.Next() {
-				var iid, aid, r string
-				if invRows.Scan(&iid, &aid, &r) == nil {
-					joined = append(joined, JoinedArchive{ArchiveID: aid, Role: r})
-					_, _ = tx.ExecContext(ctx, `UPDATE invitations SET accepted_utc = ?, accepted_user_id = ? WHERE id = ?`, nowStr, uid, iid)
-				}
-			}
-			_ = invRows.Close()
+		if invErr != nil {
+			return nil, invErr
 		}
-		for _, ja := range joined {
+		var pending []pendingInv
+		for invRows.Next() {
+			var pi pendingInv
+			if err := invRows.Scan(&pi.id, &pi.archiveID, &pi.role); err != nil {
+				_ = invRows.Close()
+				return nil, err
+			}
+			pending = append(pending, pi)
+		}
+		if err := invRows.Err(); err != nil {
+			_ = invRows.Close()
+			return nil, err
+		}
+		_ = invRows.Close()
+
+		var joined []JoinedArchive
+		for _, pi := range pending {
+			var existingMem int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM archive_members WHERE archive_id = ? AND user_id = ?`,
+				pi.archiveID, uid,
+			).Scan(&existingMem); err != nil {
+				return nil, err
+			}
+			if existingMem > 0 {
+				continue
+			}
 			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO archive_members (archive_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT(archive_id, user_id) DO NOTHING`,
-				ja.ArchiveID, uid, ja.Role,
+				`INSERT INTO archive_members (archive_id, user_id, role) VALUES (?, ?, ?)`,
+				pi.archiveID, uid, pi.role,
 			); err != nil {
 				return nil, err
 			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE invitations SET accepted_utc = ?, accepted_user_id = ? WHERE id = ?`,
+				nowStr, uid, pi.id,
+			); err != nil {
+				return nil, err
+			}
+			joined = append(joined, JoinedArchive{ArchiveID: pi.archiveID, Role: pi.role})
 		}
 		u, err := loadUserViewTx(ctx, tx, uid)
 		if err != nil {
@@ -702,24 +733,6 @@ func (s *Service) verifyStepUpTx(ctx context.Context, tx *sql.Tx, userID string,
 			return err
 		}
 		if keyCount == 0 {
-			return ErrStepUpRequired
-		}
-		return nil
-	}
-	if proof.CurrentPassword != nil && *proof.CurrentPassword != "" {
-		var curHash sql.NullString
-		if err := tx.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = ?`, userID).Scan(&curHash); err != nil {
-			return err
-		}
-		if !curHash.Valid || curHash.String == "" {
-			_, _ = VerifyPasswordChecked(*proof.CurrentPassword, dummyPasswordHash)
-			return ErrStepUpRequired
-		}
-		okPW, bErr := VerifyPasswordChecked(*proof.CurrentPassword, curHash.String)
-		if bErr != nil {
-			return bErr
-		}
-		if !okPW {
 			return ErrStepUpRequired
 		}
 		return nil
@@ -1338,7 +1351,6 @@ func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID, tok
 			TokenKind:          tokenKind,
 			ActorPubkey:        actorPubkey,
 			NIP98HasPayloadTag: p.NIP98HasPayloadTag,
-			CurrentPassword:    p.CurrentPassword,
 			HeaderEvent:        p.StepUpHeaderEvent,
 			BodyBytes:          p.BodyBytes,
 			ExpectedURL:        expectedURL,

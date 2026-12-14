@@ -104,6 +104,9 @@ type CatalogSnapshot struct {
 }
 
 // CaptureCatalogSnapshot snapshots entities.json and optional private/<owner>/entities.json.
+// Callers MUST hold EntryLocker.LockArchive(archiveDir) across capture, disk write,
+// database write, and any Rollback so an undo never overwrites concurrent catalog writes
+// (INVARIANTS.md rule 3).
 func CaptureCatalogSnapshot(archiveDir, ownerUsername string, includeArchiveManifest bool) *CatalogSnapshot {
 	cs := &CatalogSnapshot{files: map[string]fileBackup{}}
 	paths := []string{filepath.Join(archiveDir, "entities.json")}

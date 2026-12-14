@@ -103,11 +103,17 @@ func (s *Server) handleNostrVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	if res.Session != nil {
 		for _, ja := range res.JoinedArchives {
-			var archSlug string
-			if err := s.db.QueryRowContext(r.Context(), `SELECT slug FROM archives WHERE id = ?`, ja.ArchiveID).Scan(&archSlug); err == nil {
+			var archSlug, dbRole string
+			if err := s.db.QueryRowContext(r.Context(),
+				`SELECT a.slug, m.role
+				   FROM archives a
+				   JOIN archive_members m ON m.archive_id = a.id
+				  WHERE a.id = ? AND m.user_id = ?`,
+				ja.ArchiveID, res.Session.User.ID,
+			).Scan(&archSlug, &dbRole); err == nil {
 				archDir := filepath.Join(s.cfg.DataDir, "archives", archSlug)
 				if _, stErr := os.Stat(archDir); !errors.Is(stErr, os.ErrNotExist) {
-					_ = archive.UpdateArchiveMemberOnDisk(s.locker, archDir, res.Session.User.Username, ja.Role)
+					_ = archive.UpdateArchiveMemberOnDisk(s.locker, archDir, res.Session.User.Username, dbRole)
 				}
 			}
 		}
