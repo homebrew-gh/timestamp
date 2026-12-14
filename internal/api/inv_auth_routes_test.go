@@ -1,0 +1,473 @@
+package api
+
+// INVARIANTS.md 12-13: every route is gated by its class, and tokens can't become people.
+//
+// invAuthRouteTable is the classification of EVERY route the server registers.
+// When you add a route to server.go (or any file in this package), add a row here
+// with its class. TestInvAuthRouteTableCoversEveryRegisteredRoute fails until you do,
+// and TestInvAuthRouteClassSweep then checks the route against every token kind.
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/nbd-wtf/go-nostr"
+)
+
+// Route classes.
+const (
+	invAuthClassPublic     = "public"     // no credential needed (sign-in, health)
+	invAuthClassHuman      = "human"      // session or per-request NIP-98 only; every token refused
+	invAuthClassAccept     = "accept"     // invitation accept: a token must never be counted as the caller (R3-N4)
+	invAuthClassRead       = "read"       // needs read scope
+	invAuthClassDraftRead  = "draftread"  // needs read or draft scope
+	invAuthClassWrite      = "write"      // needs write scope
+	invAuthClassDraft      = "draft"      // needs draft or write scope
+	invAuthClassCreateArch = "createarch" // needs write scope and an all-archives token
+	invAuthClassPrivRead   = "privread"   // read scope + private visibility (hidden = 404 is a denial)
+	invAuthClassPrivWrite  = "privwrite"  // write scope + private visibility (hidden = 404 is a denial)
+)
+
+// invAuthFixture holds the ids each sweep request targets.
+type invAuthFixture struct {
+	privEntity, privEvent, privEntry, famEntry, deletedEntry, draft string
+	otherArch, inviteToken, foreignPK, tag                          string
+}
+
+type invAuthRouteRow struct {
+	pattern string // exactly as registered, e.g. "GET /api/v1/archives/{slug}/entries"
+	name    string
+	class   string
+	build   func(fx *invAuthFixture) (path string, body any)
+	// ctrlSkip: the session positive-control can't use this request to show the
+	// gate lets humans through (the body is deliberately unusable, or a step-up
+	// proof is legitimately required).
+	ctrlSkip bool
+}
+
+func invAuthP(path string) func(*invAuthFixture) (string, any) {
+	return func(*invAuthFixture) (string, any) { return path, nil }
+}
+
+const invAuthF = "/api/v1/archives/family"
+
+// invAuthWorldItem is a world item seeded on 2026-12-03 so pin requests are valid.
+const invAuthWorldItem = "inv-auth-world-item"
+
+var invAuthDate = map[string]any{"date_about": map[string]any{"date_sort": "2026-12-03"}}
+
+// invAuthRouteTable: order matters only in that destructive rows come last and
+// logout is the very last row (the session control spec logs itself out).
+var invAuthRouteTable = []invAuthRouteRow{
+	{"GET /api/v1/health", "health", invAuthClassPublic, invAuthP("/api/v1/health"), false},
+	{"POST /api/v1/auth/nostr/challenge", "challenge sign_in", invAuthClassPublic, func(*invAuthFixture) (string, any) {
+		return "/api/v1/auth/nostr/challenge", map[string]any{"purpose": "sign_in"}
+	}, false},
+	{"POST /api/v1/auth/nostr/challenge", "challenge add_key", invAuthClassHuman, func(*invAuthFixture) (string, any) {
+		return "/api/v1/auth/nostr/challenge", map[string]any{"purpose": "add_key"}
+	}, false},
+	{"POST /api/v1/auth/nostr/verify", "nostr verify", invAuthClassPublic, func(*invAuthFixture) (string, any) {
+		return "/api/v1/auth/nostr/verify", map[string]any{"kind": 27235}
+	}, false},
+	{"POST /api/v1/auth/login", "password login", invAuthClassPublic, func(*invAuthFixture) (string, any) {
+		return "/api/v1/auth/login", map[string]any{"identifier": "nobody", "password": "x"}
+	}, false},
+	{"POST /api/v1/invitations/accept", "accept email invite as caller", invAuthClassAccept, func(fx *invAuthFixture) (string, any) {
+		return "/api/v1/invitations/accept", map[string]any{"token": fx.inviteToken}
+	}, false},
+
+	{"GET /api/v1/me/profile", "get profile", invAuthClassHuman, invAuthP("/api/v1/me/profile"), false},
+	{"PATCH /api/v1/me/profile", "patch display name", invAuthClassHuman, func(*invAuthFixture) (string, any) {
+		return "/api/v1/me/profile", map[string]any{"display_name": "pwned"}
+	}, false},
+	{"GET /api/v1/me/nostr-keys", "list keys", invAuthClassHuman, invAuthP("/api/v1/me/nostr-keys"), false},
+	{"POST /api/v1/me/nostr-keys", "add key", invAuthClassHuman, func(*invAuthFixture) (string, any) {
+		return "/api/v1/me/nostr-keys", map[string]any{"label": "x", "event": map[string]any{}}
+	}, true},
+	{"DELETE /api/v1/me/nostr-keys/{pubkey}", "remove key", invAuthClassHuman, func(fx *invAuthFixture) (string, any) {
+		return "/api/v1/me/nostr-keys/" + fx.foreignPK, nil
+	}, true},
+	{"GET /api/v1/auth/tokens", "list tokens", invAuthClassHuman, invAuthP("/api/v1/auth/tokens"), false},
+	{"POST /api/v1/auth/tokens", "mint token", invAuthClassHuman, func(*invAuthFixture) (string, any) {
+		return "/api/v1/auth/tokens", map[string]any{"kind": "api", "label": "x", "scopes": []string{"read"}}
+	}, false},
+	{"DELETE /api/v1/auth/tokens/{id}", "revoke token", invAuthClassHuman, invAuthP("/api/v1/auth/tokens/nonexistent"), false},
+	{"POST /api/v1/admin/users/{id}/reset-password", "admin reset password", invAuthClassHuman, func(*invAuthFixture) (string, any) {
+		return "/api/v1/admin/users/nonexistent/reset-password", map[string]any{"password": "abcdefghijkl"}
+	}, false},
+	{"POST /api/v1/admin/users/{id}/nostr-keys", "admin attach key", invAuthClassHuman, func(fx *invAuthFixture) (string, any) {
+		return "/api/v1/admin/users/nonexistent/nostr-keys", map[string]any{"npub": fx.foreignPK}
+	}, false},
+
+	{"GET /api/v1/archives", "list archives", invAuthClassRead, invAuthP("/api/v1/archives"), false},
+	{"POST /api/v1/archives", "create archive", invAuthClassCreateArch, func(fx *invAuthFixture) (string, any) {
+		return "/api/v1/archives", map[string]any{"slug": "rogue-" + fx.tag, "title": "R", "kind": "family"}
+	}, false},
+	{"GET /api/v1/archives/{slug}/preferences", "get prefs", invAuthClassRead, invAuthP(invAuthF + "/preferences"), false},
+	{"PUT /api/v1/archives/{slug}/preferences", "put prefs", invAuthClassWrite, func(*invAuthFixture) (string, any) {
+		return invAuthF + "/preferences", map[string]any{"theme": "x"}
+	}, false},
+	{"GET /api/v1/archives/{slug}/display-defaults", "get display defaults", invAuthClassRead, invAuthP(invAuthF + "/display-defaults"), false},
+	{"PUT /api/v1/archives/{slug}/display-defaults", "put display defaults", invAuthClassWrite, func(*invAuthFixture) (string, any) {
+		return invAuthF + "/display-defaults", map[string]any{"theme": "x"}
+	}, false},
+	{"POST /api/v1/archives/{slug}/export/folder", "export family", invAuthClassWrite, func(*invAuthFixture) (string, any) {
+		return invAuthF + "/export/folder", map[string]any{}
+	}, false},
+	{"POST /api/v1/archives/{slug}/export/folder", "export private", invAuthClassPrivWrite, func(*invAuthFixture) (string, any) {
+		return invAuthF + "/export/folder", map[string]any{"scope": "private", "include_own_private": true}
+	}, false},
+	{"GET /api/v1/archives/{slug}/invitations", "list invites", invAuthClassHuman, invAuthP(invAuthF + "/invitations"), false},
+	{"POST /api/v1/archives/{slug}/invitations", "create invite", invAuthClassHuman, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/invitations", map[string]any{"email": "z-" + fx.tag + "@x.example"}
+	}, false},
+	{"DELETE /api/v1/archives/{slug}/invitations/{id}", "revoke invite", invAuthClassHuman, invAuthP(invAuthF + "/invitations/nonexistent"), false},
+
+	{"GET /api/v1/archives/{slug}/entities", "list entities", invAuthClassRead, invAuthP(invAuthF + "/entities"), false},
+	{"POST /api/v1/archives/{slug}/entities", "create archive entity", invAuthClassWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entities", map[string]any{"kind": "person", "visibility": "archive", "name": "N-" + fx.tag}
+	}, false},
+	{"POST /api/v1/archives/{slug}/entities", "create private entity", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entities", map[string]any{"kind": "person", "visibility": "private", "name": "P-" + fx.tag}
+	}, false},
+	{"GET /api/v1/archives/{slug}/entity-links", "list entity links", invAuthClassRead, invAuthP(invAuthF + "/entity-links"), false},
+	{"POST /api/v1/archives/{slug}/entity-links", "link private entity", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entity-links", map[string]any{"from_entity_id": fx.privEntity, "to_entity_id": fx.privEntity, "relation": "self"}
+	}, false},
+	{"GET /api/v1/archives/{slug}/shared-events", "list shared events", invAuthClassRead, invAuthP(invAuthF + "/shared-events"), false},
+	{"POST /api/v1/archives/{slug}/shared-events", "create archive event", invAuthClassWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/shared-events", map[string]any{"visibility": "archive", "title": "E-" + fx.tag, "date_sort": "2026-12-01"}
+	}, false},
+	{"POST /api/v1/archives/{slug}/shared-events", "create private event", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/shared-events", map[string]any{"visibility": "private", "title": "PE-" + fx.tag, "date_sort": "2026-12-01"}
+	}, false},
+
+	{"GET /api/v1/archives/{slug}/entries", "list entries", invAuthClassRead, invAuthP(invAuthF + "/entries"), false},
+	{"GET /api/v1/archives/{slug}/entries/{id}", "get family entry", invAuthClassRead, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entries/" + fx.famEntry, nil
+	}, false},
+	{"GET /api/v1/archives/{slug}/entries/{id}", "get private entry", invAuthClassPrivRead, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entries/" + fx.privEntry, nil
+	}, false},
+	{"POST /api/v1/archives/{slug}/entries", "create family entry", invAuthClassWrite, func(*invAuthFixture) (string, any) {
+		return invAuthF + "/entries", map[string]any{"type": "text", "visibility": "family", "times": invAuthDate, "title": "T"}
+	}, false},
+	{"POST /api/v1/archives/{slug}/entries", "create private entry", invAuthClassPrivWrite, func(*invAuthFixture) (string, any) {
+		return invAuthF + "/entries", map[string]any{"type": "text", "visibility": "private", "times": invAuthDate, "title": "T2"}
+	}, false},
+	{"PATCH /api/v1/archives/{slug}/entries/{id}", "patch family entry", invAuthClassWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entries/" + fx.famEntry, map[string]any{"expected_revision": 1, "title": "x"}
+	}, false},
+	{"PATCH /api/v1/archives/{slug}/entries/{id}", "patch private entry", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entries/" + fx.privEntry, map[string]any{"expected_revision": 1, "title": "x"}
+	}, false},
+	{"POST /api/v1/archives/{slug}/entries/{id}/share", "share private entry", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entries/" + fx.privEntry + "/share", map[string]any{"visibility": "family", "expected_revision": 2}
+	}, false},
+	{"POST /api/v1/archives/{slug}/entries/{id}/pins", "pin family entry", invAuthClassWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entries/" + fx.famEntry + "/pins", map[string]any{"world_item_id": invAuthWorldItem}
+	}, false},
+	{"POST /api/v1/archives/{slug}/entries/{id}/pins", "pin private entry", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entries/" + fx.privEntry + "/pins", map[string]any{"world_item_id": invAuthWorldItem}
+	}, false},
+	{"DELETE /api/v1/archives/{slug}/entries/{id}/pins/{worldItemId}", "unpin family entry", invAuthClassWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entries/" + fx.famEntry + "/pins/" + invAuthWorldItem, nil
+	}, false},
+	{"POST /api/v1/archives/{slug}/entries/{id}/restore", "restore deleted entry", invAuthClassWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entries/" + fx.deletedEntry + "/restore", nil
+	}, false},
+	{"POST /api/v1/archives/{slug}/entities/{id}/make-archive-wide", "promote private entity", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entities/" + fx.privEntity + "/make-archive-wide", nil
+	}, false},
+	{"POST /api/v1/archives/{slug}/shared-events/{id}/make-archive-wide", "promote private event", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/shared-events/" + fx.privEvent + "/make-archive-wide", nil
+	}, false},
+
+	{"GET /api/v1/archives/{slug}/drafts", "list drafts", invAuthClassDraftRead, invAuthP(invAuthF + "/drafts"), false},
+	{"POST /api/v1/archives/{slug}/drafts", "create draft", invAuthClassDraft, func(*invAuthFixture) (string, any) {
+		return invAuthF + "/drafts", map[string]any{"record_type": "entry", "content": map[string]any{"type": "text", "visibility": "family", "times": invAuthDate}}
+	}, false},
+	{"PUT /api/v1/archives/{slug}/drafts/{id}", "update draft", invAuthClassDraft, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/drafts/" + fx.draft, map[string]any{"content": map[string]any{"type": "text", "visibility": "family", "times": invAuthDate}}
+	}, false},
+	{"GET /api/v1/archives/{slug}/timeline/wall", "wall", invAuthClassRead, invAuthP(invAuthF + "/timeline/wall"), false},
+	{"GET /api/v1/archives/{slug}/timeline/dial", "dial", invAuthClassRead, invAuthP(invAuthF + "/timeline/dial?year=2026"), false},
+	{"GET /api/v1/archives/{slug}/world/{date}", "world day", invAuthClassRead, invAuthP(invAuthF + "/world/2026-12-03"), false},
+
+	// Destructive rows last.
+	{"POST /api/v1/archives/{slug}/drafts/{id}/done", "draft done", invAuthClassWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/drafts/" + fx.draft + "/done", nil
+	}, false},
+	{"DELETE /api/v1/archives/{slug}/drafts/{id}", "delete draft", invAuthClassDraft, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/drafts/" + fx.draft, nil
+	}, false},
+	{"DELETE /api/v1/archives/{slug}/entries/{id}", "delete private entry", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entries/" + fx.privEntry, nil
+	}, false},
+	{"DELETE /api/v1/archives/{slug}/entries/{id}", "delete family entry", invAuthClassWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entries/" + fx.famEntry, nil
+	}, false},
+	{"POST /api/v1/auth/logout", "logout", invAuthClassHuman, invAuthP("/api/v1/auth/logout"), false},
+}
+
+// invAuthRegisteredRoutes parses every non-test .go file in this package for
+// mux registrations, so routes added anywhere in the package are seen.
+func invAuthRegisteredRoutes(t *testing.T) map[string]string {
+	t.Helper()
+	re := regexp.MustCompile(`\.(?:HandleFunc|Handle)\(\s*"([^"]+)"`)
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range re.FindAllStringSubmatch(string(b), -1) {
+			out[strings.Join(strings.Fields(m[1]), " ")] = f
+		}
+	}
+	return out
+}
+
+// TestInvAuthRouteTableCoversEveryRegisteredRoute: a route registered without a
+// classification row fails here; a row for a route that no longer exists fails too.
+func TestInvAuthRouteTableCoversEveryRegisteredRoute(t *testing.T) {
+	reg := invAuthRegisteredRoutes(t)
+	if len(reg) == 0 {
+		t.Fatalf("[R2-B12] found no route registrations in package sources; update invAuthRegisteredRoutes")
+	}
+	inTable := map[string]bool{}
+	for _, row := range invAuthRouteTable {
+		inTable[row.pattern] = true
+	}
+	var missing, stale []string
+	for p, f := range reg {
+		if !strings.Contains(p, " ") {
+			t.Errorf("[R2-B12] route %q in %s has no method; every route must be method-scoped so its class is unambiguous", p, f)
+		}
+		if !inTable[p] {
+			missing = append(missing, fmt.Sprintf("%q (%s)", p, f))
+		}
+	}
+	for p := range inTable {
+		if _, ok := reg[p]; !ok {
+			stale = append(stale, p)
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(stale)
+	for _, m := range missing {
+		t.Errorf("[R2-B12] route %s is registered but not classified in invAuthRouteTable (inv_auth_routes_test.go): add a row with its class so the sweep checks its gate", m)
+	}
+	for _, s := range stale {
+		t.Errorf("[R2-B12] invAuthRouteTable lists %q but no file registers it: remove or rename the row", s)
+	}
+	// Bootstrap must never come back as an HTTP route (R1-#4).
+	for p := range reg {
+		if strings.Contains(strings.ToLower(p), "bootstrap") {
+			t.Errorf("[R1-#4] HTTP route %q looks like a bootstrap endpoint; bootstrap is CLI-only", p)
+		}
+	}
+}
+
+type invAuthSpec struct {
+	name      string
+	anonymous bool
+	session   bool // positive control: sam's own session
+	kind      string
+	scopes    []string
+	vis       []string
+	otherOnly bool // archive_ids limited to the "other" archive
+}
+
+func (sp invAuthSpec) has(scope string) bool { return sp.session || slices.Contains(sp.scopes, scope) }
+func (sp invAuthSpec) hasVis(v string) bool  { return sp.session || slices.Contains(sp.vis, v) }
+
+// invAuthExpectAllowed returns whether spec must get past the gate of row.
+func invAuthExpectAllowed(sp invAuthSpec, row invAuthRouteRow) bool {
+	if sp.anonymous {
+		return row.class == invAuthClassPublic
+	}
+	if sp.otherOnly && strings.Contains(row.pattern, "{slug}") {
+		return false
+	}
+	switch row.class {
+	case invAuthClassPublic:
+		return true
+	case invAuthClassHuman, invAuthClassAccept:
+		return sp.session
+	case invAuthClassRead:
+		return sp.has("read")
+	case invAuthClassDraftRead:
+		return sp.has("read") || sp.has("draft")
+	case invAuthClassWrite:
+		return sp.has("write")
+	case invAuthClassDraft:
+		return sp.has("draft") || sp.has("write")
+	case invAuthClassCreateArch:
+		return sp.has("write") && !sp.otherOnly
+	case invAuthClassPrivRead:
+		return sp.has("read") && sp.hasVis("private")
+	case invAuthClassPrivWrite:
+		return sp.has("write") && sp.hasVis("private")
+	}
+	return false
+}
+
+func invAuthFindingFor(row invAuthRouteRow) string {
+	switch row.class {
+	case invAuthClassHuman:
+		return "R1-#1"
+	case invAuthClassAccept:
+		return "R3-N4"
+	case invAuthClassPrivRead, invAuthClassPrivWrite:
+		return "R1-#14"
+	}
+	return "R2-B12"
+}
+
+// invAuthSeed creates the objects the sweep targets in a fresh rig.
+func invAuthSeed(t *testing.T, r *invAuthRig, tag string) *invAuthFixture {
+	t.Helper()
+	adm := r.admin
+	id := func(method, path string, body any) string {
+		code, res := doJSON(t, r.c, method, r.ts.URL+path, adm, body)
+		v, _ := res["id"].(string)
+		if code >= 300 || v == "" {
+			t.Fatalf("seed %s %s: %d %v", method, path, code, res)
+		}
+		return v
+	}
+	fx := &invAuthFixture{tag: tag}
+	fx.privEntity = id("POST", invAuthF+"/entities", map[string]any{"kind": "person", "visibility": "private", "name": "PrivEnt"})
+	fx.privEvent = id("POST", invAuthF+"/shared-events", map[string]any{"visibility": "private", "title": "PrivEv", "date_sort": "2026-12-01"})
+	fx.privEntry = id("POST", invAuthF+"/entries", map[string]any{"type": "text", "visibility": "private", "times": invAuthDate, "title": "PrivEntry", "body": "SECRET-PRIV"})
+	fx.famEntry = id("POST", invAuthF+"/entries", map[string]any{"type": "text", "visibility": "family", "times": invAuthDate, "title": "FamEntry"})
+	fx.deletedEntry = id("POST", invAuthF+"/entries", map[string]any{"type": "text", "visibility": "family", "times": invAuthDate, "title": "FamEntry2"})
+	fx.draft = id("POST", invAuthF+"/drafts", map[string]any{"record_type": "entry", "content": map[string]any{"type": "text", "visibility": "family", "times": invAuthDate, "title": "D"}})
+	fx.otherArch = invAuthCreateArchive(t, r, "other")
+	if code, res := doJSON(t, r.c, "DELETE", r.ts.URL+invAuthF+"/entries/"+fx.deletedEntry, adm, nil); code >= 300 {
+		t.Fatalf("seed soft delete: %d %v", code, res)
+	}
+	fx.inviteToken = invAuthEmailInvite(t, r, "other", invAuthAdminEmail)
+	if _, err := r.db.Exec(`INSERT INTO world_days (archive_id, utc_date, snapshot_relpath, updated_utc) VALUES (?, '2026-12-03', 'world/2026-12-03.json', '2026-12-03T00:00:00Z')`, r.archID); err != nil {
+		t.Fatalf("seed world day: %v", err)
+	}
+	if _, err := r.db.Exec(`INSERT INTO world_items (id, archive_id, utc_date, adapter, topic, headline, source_name) VALUES (?, ?, '2026-12-03', 'test', 'news', 'Headline', 'test')`, invAuthWorldItem, r.archID); err != nil {
+		t.Fatalf("seed world item: %v", err)
+	}
+	sk := nostr.GeneratePrivateKey()
+	fx.foreignPK, _ = nostr.GetPublicKey(sk)
+	return fx
+}
+
+// TestInvAuthRouteClassSweep runs every classified route against every token kind,
+// anonymous, and (as a positive control) sam's own session. A route whose gate is
+// missing or wrong for its class fails here.
+func TestInvAuthRouteClassSweep(t *testing.T) {
+	all := []string{"private", "family", "after_death", "public"}
+	specs := []invAuthSpec{
+		{name: "anonymous", anonymous: true},
+		{name: "ro-mcp", kind: "mcp", scopes: []string{"read"}, vis: all},
+		{name: "draft-api", kind: "api", scopes: []string{"draft"}, vis: []string{"family"}},
+		{name: "family-api", kind: "api", scopes: []string{"read", "write", "draft"}, vis: []string{"family", "public"}},
+		{name: "archlimited-api", kind: "api", scopes: []string{"read", "write", "draft"}, vis: []string{"family", "private", "public"}, otherOnly: true},
+		{name: "mcp-rdb", kind: "mcp", scopes: []string{"read", "draft", "backlink"}, vis: all},
+		{name: "peer-rdb", kind: "peer_app", scopes: []string{"read", "draft", "backlink"}, vis: all},
+		{name: "session-control", session: true},
+	}
+	for _, sp := range specs {
+		t.Run(sp.name, func(t *testing.T) {
+			r := invAuthNewRig(t, nil)
+			fx := invAuthSeed(t, r, sp.name)
+			tok := ""
+			switch {
+			case sp.session:
+				tok = r.admin
+			case !sp.anonymous:
+				body := map[string]any{"kind": sp.kind, "label": sp.name, "scopes": sp.scopes, "allowed_visibilities": sp.vis}
+				if sp.otherOnly {
+					body["archive_ids"] = []string{fx.otherArch}
+				}
+				tok = invAuthMint(t, r, r.admin, body)
+			}
+			usersBefore := invAuthCount(t, r, `SELECT COUNT(*) FROM users`)
+			for _, row := range invAuthRouteTable {
+				method := strings.Fields(row.pattern)[0]
+				path, body := row.build(fx)
+
+				// The request must actually hit the row's pattern (guards against typos in the table).
+				probe, _ := http.NewRequest(method, r.ts.URL+path, nil)
+				if _, got := r.srv.mux.Handler(probe); got != row.pattern {
+					t.Errorf("[R2-B12] sweep row %q builds %s %s which the mux routes to %q", row.name, method, path, got)
+					continue
+				}
+				if row.class == invAuthClassPublic {
+					continue // no gate to check; sign-in routes have their own suites
+				}
+				if sp.session && row.ctrlSkip {
+					continue
+				}
+				code, out := doJSON(t, r.c, method, r.ts.URL+path, tok, body)
+				hidden404 := code == 404 && (row.class == invAuthClassPrivRead || row.class == invAuthClassPrivWrite ||
+					(sp.otherOnly && strings.Contains(row.pattern, "{slug}")))
+				denied := code == 401 || code == 403 || hidden404
+				if row.class == invAuthClassAccept {
+					denied = code >= 400
+				}
+				want := invAuthExpectAllowed(sp, row)
+				switch {
+				case sp.anonymous && code != 401:
+					t.Errorf("[%s] anonymous %s %s (%s) -> %d %v; every gated route must answer 401 without a credential",
+						invAuthFindingFor(row), method, path, row.name, code, out["error"])
+				case !denied && !want:
+					extra := ""
+					if row.class == invAuthClassAccept && invAuthSessionToken(out) != "" {
+						extra = " and MINTED A SESSION"
+					}
+					t.Errorf("[%s] %s token passed the %s gate: %s %s (%s) -> %d%s %v",
+						invAuthFindingFor(row), sp.name, row.class, method, path, row.name, code, extra, out["error"])
+				case denied && want:
+					t.Errorf("[R2-B12] over-block: %s should pass the %s gate: %s %s (%s) -> %d %v",
+						sp.name, row.class, method, path, row.name, code, out["error"])
+				}
+				if code >= 500 {
+					t.Logf("note: %s %s %s -> %d %v", sp.name, method, path, code, out["error"])
+				}
+			}
+			if !sp.session {
+				if n := invAuthCount(t, r, `SELECT COUNT(*) FROM users`); n != usersBefore {
+					t.Errorf("[R3-N4] %s: user count changed %d -> %d during the sweep", sp.name, usersBefore, n)
+				}
+			}
+			// The archive-limited token: listing must not reveal archives outside its scope,
+			// and it must still work inside its own archive (no over-block).
+			if sp.otherOnly {
+				_, res := doJSON(t, r.c, "GET", r.ts.URL+"/api/v1/archives", tok, nil)
+				if b := fmt.Sprint(res["archives"]); strings.Contains(b, r.archID) {
+					t.Errorf("[R2-B12] archive-limited token lists the family archive: %s", b)
+				}
+				if code, res := doJSON(t, r.c, "GET", r.ts.URL+"/api/v1/archives/other/entries", tok, nil); code != 200 {
+					t.Errorf("[R2-B12] over-block: archive-limited token cannot read its own archive: %d %v", code, res)
+				}
+				if code, res := doJSON(t, r.c, "POST", r.ts.URL+"/api/v1/archives/other/entries", tok,
+					map[string]any{"type": "text", "visibility": "family", "times": invAuthDate, "title": "own"}); code != 201 {
+					t.Errorf("[R2-B12] over-block: archive-limited write token cannot write its own archive: %d %v", code, res)
+				}
+			}
+		})
+	}
+}
