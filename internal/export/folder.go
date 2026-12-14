@@ -37,6 +37,13 @@ type ManifestFile struct {
 	Bytes  int64  `json:"bytes"`
 }
 
+// SkippedEntry records an unreadable or unsafe entry folder skipped during export (R3-N14).
+type SkippedEntry struct {
+	Path    string `json:"path"`
+	EntryID string `json:"entry_id,omitempty"`
+	Reason  string `json:"reason"`
+}
+
 // ExportManifest describes a self-contained export folder and provides hash verification.
 type ExportManifest struct {
 	SchemaVersion int            `json:"schema_version"`
@@ -46,14 +53,16 @@ type ExportManifest struct {
 	ExportedUTC   string         `json:"exported_utc"`
 	EntryCount    int            `json:"entry_count"`
 	WorldDayCount int            `json:"world_day_count"`
+	Skipped       []SkippedEntry `json:"skipped,omitempty"`
 	Files         []ManifestFile `json:"files"`
 }
 
 // Result reports what was written to an export bundle folder (ExportDir is dataDir-relative).
 type Result struct {
-	ExportDir     string `json:"export_dir"`
-	EntryCount    int    `json:"entry_count"`
-	WorldDayCount int    `json:"world_day_count"`
+	ExportDir     string   `json:"export_dir"`
+	EntryCount    int      `json:"entry_count"`
+	WorldDayCount int      `json:"world_day_count"`
+	Warnings      []string `json:"warnings,omitempty"`
 }
 
 // ExportFolder atomically writes a self-contained plain-folder archive with
@@ -177,6 +186,22 @@ func ExportFolder(
 	entryCount := 0
 	worldDayCount := 0
 	referencedDates := map[string]bool{}
+	var skipped []SkippedEntry
+	var warnings []string
+	exportsRoot := filepath.Join(archiveDir, "exports")
+
+	recordSkip := func(entryPath, eid, reason string) {
+		rel, rErr := archive.RelSlash(archiveDir, entryPath)
+		if rErr != nil {
+			rel = filepath.Base(entryPath)
+		}
+		skipped = append(skipped, SkippedEntry{
+			Path:    rel,
+			EntryID: eid,
+			Reason:  reason,
+		})
+		warnings = append(warnings, fmt.Sprintf("skipped entry %s: %s", rel, reason))
+	}
 
 	for _, root := range roots {
 		if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
@@ -186,8 +211,8 @@ func ExportFolder(
 			if err != nil || !d.IsDir() {
 				return err
 			}
-			// Defense-in-depth: never walk into exports trees.
-			if d.Name() == "exports" {
+			// Defense-in-depth: never walk into <archive>/exports (allow private user named "exports").
+			if filepath.Clean(path) == filepath.Clean(exportsRoot) {
 				return filepath.SkipDir
 			}
 			manifestPath := filepath.Join(path, "entry.json")
@@ -197,10 +222,15 @@ func ExportFolder(
 			}
 			var m archive.EntryManifest
 			if jErr := json.Unmarshal(rawM, &m); jErr != nil {
-				return fmt.Errorf("%w: invalid entry manifest JSON", archive.ErrInvalid)
+				recordSkip(path, m.ID, fmt.Sprintf("invalid entry manifest JSON: %v", jErr))
+				return filepath.SkipDir
 			}
-			if err := archive.ValidateEntryManifest(&m); err != nil {
-				return fmt.Errorf("invalid entry manifest: %w", err)
+			if vErr := archive.ValidateEntryManifestForIndex(&m); vErr != nil {
+				if errors.Is(vErr, archive.ErrUnknownVisibility) {
+					return filepath.SkipDir
+				}
+				recordSkip(path, m.ID, vErr.Error())
+				return filepath.SkipDir
 			}
 			// Never export another user's private/after_death, disallowed token visibility, OR future time-locked entries (Rule 10).
 			if !allowsVis(m.Visibility) {
@@ -227,7 +257,9 @@ func ExportFolder(
 			}
 			dstEntryDir := filepath.Join(stagingDir, filepath.FromSlash(relEntryDir))
 			if err := copyEntryBundle(ctx, path, dstEntryDir, m, st); err != nil {
-				return err
+				_ = os.RemoveAll(dstEntryDir)
+				recordSkip(path, m.ID, err.Error())
+				return filepath.SkipDir
 			}
 			entryCount++
 			if len(m.Times.DateAbout.DateSort) >= 10 {
@@ -300,6 +332,7 @@ func ExportFolder(
 		ExportedUTC:   nowRFC,
 		EntryCount:    entryCount,
 		WorldDayCount: worldDayCount,
+		Skipped:       skipped,
 		Files:         files,
 	}
 	manRaw, err := archive.MarshalCanonical(man)
@@ -324,6 +357,7 @@ func ExportFolder(
 		ExportDir:     relExportDir,
 		EntryCount:    entryCount,
 		WorldDayCount: worldDayCount,
+		Warnings:      warnings,
 	}, nil
 }
 
@@ -371,7 +405,7 @@ func copyEntryBundle(ctx context.Context, srcDir, dstDir string, m archive.Entry
 
 	// Copy local original media & verify SHA-256 integrity.
 	for _, med := range m.Media {
-		if med.Origin != "local" || med.OriginalRelpath == nil {
+		if med.Origin != "local" || med.OriginalRelpath == nil || strings.TrimSpace(*med.OriginalRelpath) == "" {
 			continue
 		}
 		srcMed, err := archive.SafeJoinInside(srcDir, *med.OriginalRelpath)

@@ -72,12 +72,12 @@ func TestExportFolder_ManifestHashesEncryptedPrivateAndFutureLocked(t *testing.T
 
 	// 1. Unlocked family entry by Sam + world snapshot for that date.
 	_, _, err := archive.WriteNewEntry(archDir, archive.EntryManifest{
-		ID:         uuid.Must(uuid.NewV7()).String(),
-		ArchiveID:  archID,
-		Type:       "text",
-		Provenance: "typed",
+		ID:            uuid.Must(uuid.NewV7()).String(),
+		ArchiveID:     archID,
+		Type:          "text",
+		Provenance:    "typed",
 		OwnerUsername: "sam",
-		Visibility: "family",
+		Visibility:    "family",
 		Times: archive.TimesInfo{
 			RecordedUTC:      "2026-05-01T10:00:00Z",
 			RecordedTimezone: "UTC",
@@ -93,13 +93,13 @@ func TestExportFolder_ManifestHashesEncryptedPrivateAndFutureLocked(t *testing.T
 
 	// 2. Alex's future-locked entry inside family/ (MUST be skipped by Sam's owner export).
 	_, _, err = archive.WriteNewEntry(archDir, archive.EntryManifest{
-		ID:         uuid.Must(uuid.NewV7()).String(),
-		ArchiveID:  archID,
-		Type:       "text",
-		Provenance: "typed",
+		ID:            uuid.Must(uuid.NewV7()).String(),
+		ArchiveID:     archID,
+		Type:          "text",
+		Provenance:    "typed",
 		OwnerUsername: "alex",
-		Visibility: "family",
-		Unlock:     archive.UnlockInfo{AtUTC: strPtrExp("2099-01-01T00:00:00Z")},
+		Visibility:    "family",
+		Unlock:        archive.UnlockInfo{AtUTC: strPtrExp("2099-01-01T00:00:00Z")},
 		Times: archive.TimesInfo{
 			RecordedUTC:      "2026-05-02T10:00:00Z",
 			RecordedTimezone: "UTC",
@@ -114,13 +114,13 @@ func TestExportFolder_ManifestHashesEncryptedPrivateAndFutureLocked(t *testing.T
 
 	// 3. Sam's encrypted private entry with payload.json.age + attachment.age.
 	encDir, _, err := archive.WriteNewEntry(archDir, archive.EntryManifest{
-		ID:         uuid.Must(uuid.NewV7()).String(),
-		ArchiveID:  archID,
-		Type:       "text",
-		Provenance: "typed",
+		ID:            uuid.Must(uuid.NewV7()).String(),
+		ArchiveID:     archID,
+		Type:          "text",
+		Provenance:    "typed",
 		OwnerUsername: "sam",
-		Visibility: "private",
-		Encryption: &archive.EncryptionInfo{Mode: "age-scrypt-v1", PayloadRelpath: "payload.json.age"},
+		Visibility:    "private",
+		Encryption:    &archive.EncryptionInfo{Mode: "age-scrypt-v1", PayloadRelpath: "payload.json.age"},
 		Times: archive.TimesInfo{
 			RecordedUTC:      "2026-05-03T10:00:00Z",
 			RecordedTimezone: "UTC",
@@ -136,12 +136,12 @@ func TestExportFolder_ManifestHashesEncryptedPrivateAndFutureLocked(t *testing.T
 
 	// 4. Alex's private entry.
 	_, _, err = archive.WriteNewEntry(archDir, archive.EntryManifest{
-		ID:         uuid.Must(uuid.NewV7()).String(),
-		ArchiveID:  archID,
-		Type:       "text",
-		Provenance: "typed",
+		ID:            uuid.Must(uuid.NewV7()).String(),
+		ArchiveID:     archID,
+		Type:          "text",
+		Provenance:    "typed",
 		OwnerUsername: "alex",
-		Visibility: "private",
+		Visibility:    "private",
 		Times: archive.TimesInfo{
 			RecordedUTC:      "2026-05-04T10:00:00Z",
 			RecordedTimezone: "UTC",
@@ -236,16 +236,18 @@ func TestExportFolder_FailureLeavesNoPartialDir(t *testing.T) {
 	dataDir, archDir, archID := setupExportArchive(t)
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 
-	// Entry referencing a missing local media file triggers an export error.
+	// Entry referencing a missing local media file is skipped and recorded in
+	// export.manifest.json without aborting the archive export (R3-N14), leaving
+	// zero temporary staging directories behind.
 	medID := uuid.Must(uuid.NewV7()).String()
 	rel := "media/" + medID + "/missing.jpg"
-	_, _, err := archive.WriteNewEntry(archDir, archive.EntryManifest{
-		ID:         uuid.Must(uuid.NewV7()).String(),
-		ArchiveID:  archID,
-		Type:       "photo",
-		Provenance: "typed",
+	brokenDir, _, err := archive.WriteNewEntry(archDir, archive.EntryManifest{
+		ID:            uuid.Must(uuid.NewV7()).String(),
+		ArchiveID:     archID,
+		Type:          "photo",
+		Provenance:    "typed",
 		OwnerUsername: "sam",
-		Visibility: "family",
+		Visibility:    "family",
 		Times: archive.TimesInfo{
 			RecordedUTC:      "2026-06-01T10:00:00Z",
 			RecordedTimezone: "UTC",
@@ -265,11 +267,44 @@ func TestExportFolder_FailureLeavesNoPartialDir(t *testing.T) {
 		t.Fatalf("write broken media entry: %v", err)
 	}
 
-	if _, err := ExportFolder(context.Background(), dataDir, nil, "family", "sam", true, Options{Now: now}); err == nil {
-		t.Fatalf("expected export to fail on missing local media")
+	res, err := ExportFolder(context.Background(), dataDir, nil, "family", "sam", true, Options{Now: now})
+	if err != nil {
+		t.Fatalf("expected export to skip missing local media cleanly (R3-N14), got error: %v", err)
 	}
+	if res.EntryCount != 0 {
+		t.Fatalf("expected 0 exported entries when only broken entry existed, got %d", res.EntryCount)
+	}
+	manRaw, err := os.ReadFile(filepath.Join(dataDir, filepath.FromSlash(res.ExportDir), "export.manifest.json"))
+	if err != nil {
+		t.Fatalf("read export.manifest.json: %v", err)
+	}
+	var man ExportManifest
+	if err := json.Unmarshal(manRaw, &man); err != nil {
+		t.Fatalf("unmarshal export.manifest.json: %v", err)
+	}
+	if len(man.Skipped) != 1 || !strings.Contains(man.Skipped[0].Reason, "missing local media") {
+		t.Fatalf("expected 1 skipped missing-media entry in manifest, got %+v", man.Skipped)
+	}
+	_ = brokenDir
 	entries, _ := os.ReadDir(filepath.Join(archDir, "exports"))
-	if len(entries) != 0 {
-		t.Fatalf("failed export left partial/staging folders behind: %v", entries)
+	for _, de := range entries {
+		if strings.HasPrefix(de.Name(), ".export-") {
+			t.Fatalf("staging folder left behind: %s", de.Name())
+		}
+	}
+
+	// Verify an archive-level fatal failure (e.g. non-regular directory replacing entities.json) leaves no new staging dir.
+	_ = os.RemoveAll(filepath.Join(archDir, "entities.json"))
+	if err := os.MkdirAll(filepath.Join(archDir, "entities.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ExportFolder(context.Background(), dataDir, nil, "family", "sam", true, Options{Now: now}); err == nil {
+		t.Fatalf("expected fatal copy error on directory entities.json")
+	}
+	entriesAfter, _ := os.ReadDir(filepath.Join(archDir, "exports"))
+	for _, de := range entriesAfter {
+		if strings.HasPrefix(de.Name(), ".export-") {
+			t.Fatalf("failed export left staging folder behind: %s", de.Name())
+		}
 	}
 }

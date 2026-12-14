@@ -229,7 +229,7 @@ func ReviseEntry(entryDir string, next EntryManifest, expectedRevision int) (str
 	if err := validateEntryBasics(&next); err != nil {
 		return "", err
 	}
-	if err := ValidateEntryManifest(&next); err != nil {
+	if err := ValidateEntryManifestForRevise(&next, cur.Media); err != nil {
 		return "", err
 	}
 
@@ -550,6 +550,9 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 	if err := DecodeJSONUseNumber(srcBytes, &src); err != nil {
 		return EntryManifest{}, "", fmt.Errorf("parse source entry.json: %w", err)
 	}
+	if src.Encryption != nil && src.Encryption.Mode != "" && src.Encryption.Mode != "none" {
+		return EntryManifest{}, "", fmt.Errorf("%w: encrypted entries cannot be shared in Phase 1", ErrInvalid)
+	}
 	srcSHA := SHA256Bytes(srcBytes)
 
 	dstBytes, err := os.ReadFile(filepath.Join(sharedDir, "entry.json"))
@@ -559,6 +562,9 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 	var next EntryManifest
 	if err := DecodeJSONUseNumber(dstBytes, &next); err != nil {
 		return EntryManifest{}, "", fmt.Errorf("parse existing shared entry.json: %w", err)
+	}
+	if next.Encryption != nil && next.Encryption.Mode != "" && next.Encryption.Mode != "none" {
+		return EntryManifest{}, "", fmt.Errorf("%w: cannot overwrite an encrypted shared copy", ErrInvalid)
 	}
 
 	createdUTC := opts.CreatedUTC
@@ -593,6 +599,7 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 
 	newMedia := make([]MediaManifest, 0, len(src.Media))
 	newCorrections := map[string]string{}
+	existingCorrections := next.TranscriptCorrections
 	newDestMediaState := map[string]MediaState{}
 	for _, m := range src.Media {
 		key := m.Origin + "|" + m.Role + "|" + m.SHA256
@@ -609,6 +616,9 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 		}
 		if corr, ok := src.TranscriptCorrections[m.ID]; ok {
 			newCorrections[newMID] = corr
+		} else if existingCorr, ok := existingCorrections[newMID]; ok {
+			// R3-N11: keep existing corrections added on the shared copy for retained media.
+			newCorrections[newMID] = existingCorr
 		}
 
 		nm := m
@@ -823,6 +833,26 @@ func mergeStructOverRaw(
 	return MarshalCanonical(merged)
 }
 
+func compositeArrayKey(m map[string]any, keySpec string) (string, bool) {
+	if !strings.Contains(keySpec, "+") {
+		val, exists := m[keySpec]
+		if !exists || val == nil {
+			return "", false
+		}
+		return fmt.Sprintf("%s=%v", keySpec, val), true
+	}
+	parts := strings.Split(keySpec, "+")
+	vals := make([]string, len(parts))
+	for i, p := range parts {
+		v, exists := m[p]
+		if !exists || v == nil {
+			return "", false
+		}
+		vals[i] = fmt.Sprint(v)
+	}
+	return keySpec + "=" + strings.Join(vals, "|"), true
+}
+
 func mergeArrayByKeyPreservingUnknown(oldArr, newArr []any, idKeys []string) []any {
 	byKey := map[string]map[string]any{}
 	for _, item := range oldArr {
@@ -831,8 +861,8 @@ func mergeArrayByKeyPreservingUnknown(oldArr, newArr []any, idKeys []string) []a
 			continue
 		}
 		for _, k := range idKeys {
-			if val, exists := m[k]; exists && val != nil {
-				byKey[fmt.Sprintf("%s=%v", k, val)] = m
+			if ck, ok := compositeArrayKey(m, k); ok {
+				byKey[ck] = m
 				break
 			}
 		}
@@ -846,8 +876,8 @@ func mergeArrayByKeyPreservingUnknown(oldArr, newArr []any, idKeys []string) []a
 		}
 		var matched map[string]any
 		for _, k := range idKeys {
-			if val, exists := newItem[k]; exists && val != nil {
-				if m, found := byKey[fmt.Sprintf("%s=%v", k, val)]; found {
+			if ck, ok := compositeArrayKey(newItem, k); ok {
+				if m, found := byKey[ck]; found {
 					matched = m
 					break
 				}

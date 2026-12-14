@@ -19,30 +19,30 @@ import (
 
 // ReindexReport summarizes everything restored or reconciled during a full disk reindex.
 type ReindexReport struct {
-	Archives              int
-	Entries               int
-	Revisions             int
-	Entities              int
-	SharedEvents          int
-	MediaAssets           int
-	WorldDays             int
-	WorldItems            int
-	WorldPins             int
-	UnclaimedUsersCreated int
-	TempFilesCleaned      int
+	Archives               int
+	Entries                int
+	Revisions              int
+	Entities               int
+	SharedEvents           int
+	MediaAssets            int
+	WorldDays              int
+	WorldItems             int
+	WorldPins              int
+	UnclaimedUsersCreated  int
+	TempFilesCleaned       int
 	OrphanSharedFromNulled int
-	ReconciledMoves       int
-	Warnings              []string
+	ReconciledMoves        int
+	Warnings               []string
 }
 
 type loadedArchive struct {
-	dir           string
-	manifest      ArchiveManifest
-	archiveEnts   EntitiesFile
-	privateEnts   map[string]EntitiesFile // username -> EntitiesFile
-	legacy        LegacyFile
-	worldDays     []loadedWorldDay
-	entries       []loadedEntry
+	dir         string
+	manifest    ArchiveManifest
+	archiveEnts EntitiesFile
+	privateEnts map[string]EntitiesFile // username -> EntitiesFile
+	legacy      LegacyFile
+	worldDays   []loadedWorldDay
+	entries     []loadedEntry
 }
 
 type loadedWorldDay struct {
@@ -82,7 +82,7 @@ func Reindex(ctx context.Context, dataDir string, sqlDB *sql.DB) (*ReindexReport
 		return nil, fmt.Errorf("stat archives root: %w", err)
 	}
 
-	cleaned, err := cleanTempFiles(archivesRoot)
+	cleaned, err := cleanTempFilesWithDB(ctx, archivesRoot, sqlDB, &report.Warnings)
 	if err != nil {
 		return nil, fmt.Errorf("clean temp files: %w", err)
 	}
@@ -106,20 +106,51 @@ func Reindex(ctx context.Context, dataDir string, sqlDB *sql.DB) (*ReindexReport
 		}
 		_ = rows.Close()
 	}
+	for slug, am := range existingArchBySlug {
+		if mRows, mErr := sqlDB.QueryContext(ctx,
+			`SELECT u.username, m.role
+			   FROM archive_members m
+			   JOIN users u ON u.id = m.user_id
+			  WHERE m.archive_id = ?
+			  ORDER BY u.username ASC`,
+			am.ID,
+		); mErr == nil {
+			for mRows.Next() {
+				var mem ArchiveMember
+				if mRows.Scan(&mem.Username, &mem.Role) == nil {
+					am.Members = append(am.Members, mem)
+				}
+			}
+			_ = mRows.Close()
+			existingArchBySlug[slug] = am
+		}
+	}
+
+	// Build known DB relpaths per entry ID so duplicate-folder tie-breaking matches reconcile.
+	dbEntryRel := map[string]string{}
+	if rRows, rErr := sqlDB.QueryContext(ctx, `SELECT id, manifest_relpath FROM entries`); rErr == nil {
+		for rRows.Next() {
+			var id, rel string
+			if rRows.Scan(&id, &rel) == nil {
+				dbEntryRel[id] = rel
+			}
+		}
+		_ = rRows.Close()
+	}
 
 	var archives []loadedArchive
 	for _, de := range dirEntries {
 		if !de.IsDir() {
 			continue
 		}
-	archDir := filepath.Join(archivesRoot, de.Name())
+		archDir := filepath.Join(archivesRoot, de.Name())
 		if catWarns, cErr := DeduplicatePromotedCatalogOnDisk(NewEntryLocker(), archDir); cErr != nil {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("dedup catalog %s: %v", de.Name(), cErr))
 		} else {
 			report.Warnings = append(report.Warnings, catWarns...)
 		}
 		existingArch, hasExisting := existingArchBySlug[de.Name()]
-		loaded, err := loadArchiveFromDisk(absDataDir, archDir, de.Name(), existingArch, hasExisting, report)
+		loaded, err := loadArchiveFromDisk(absDataDir, archDir, de.Name(), existingArch, hasExisting, dbEntryRel, report)
 		if err != nil {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped archive %s: %v", de.Name(), err))
 			continue
@@ -131,31 +162,6 @@ func Reindex(ctx context.Context, dataDir string, sqlDB *sql.DB) (*ReindexReport
 		return nil, err
 	}
 	return report, nil
-}
-
-func cleanTempFiles(root string) (int, error) {
-	count := 0
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			if strings.HasPrefix(d.Name(), ".trash-") {
-				if rmErr := os.RemoveAll(path); rmErr == nil {
-					count++
-				}
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if isExactTempFile(d.Name()) {
-			if rmErr := os.Remove(path); rmErr == nil {
-				count++
-			}
-		}
-		return nil
-	})
-	return count, err
 }
 
 func isExactTempFile(name string) bool {
@@ -176,7 +182,58 @@ func isExactTempFile(name string) bool {
 	return true
 }
 
-func loadArchiveFromDisk(dataDir, archDir, slug string, existingDB ArchiveManifest, hasExisting bool, report *ReindexReport) (loadedArchive, error) {
+func cleanIfEmptyRevisionsLeftover(dir string) bool {
+	hasFiles := false
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			hasFiles = true
+			return filepath.SkipAll
+		}
+		if !d.IsDir() {
+			hasFiles = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if hasFiles {
+		return false
+	}
+	return os.RemoveAll(dir) == nil
+}
+
+type entryCandidate struct {
+	dir      string
+	manifest EntryManifest
+	raw      []byte
+}
+
+func chooseWinningEntryCandidate(cands []entryCandidate, archDir, dbRel string, warnings *[]string) entryCandidate {
+	if len(cands) == 1 {
+		return cands[0]
+	}
+	best := cands[0]
+	for _, c := range cands[1:] {
+		if c.manifest.Revision.Version > best.manifest.Revision.Version {
+			best = c
+		} else if c.manifest.Revision.Version == best.manifest.Revision.Version && dbRel != "" {
+			relC, _ := RelSlash(archDir, filepath.Join(c.dir, "entry.json"))
+			relB, _ := RelSlash(archDir, filepath.Join(best.dir, "entry.json"))
+			if relC == dbRel && relB != dbRel {
+				best = c
+			}
+		}
+	}
+	if warnings != nil {
+		for _, c := range cands {
+			if c.dir != best.dir {
+				*warnings = append(*warnings, fmt.Sprintf("duplicate folder for entry %s skipped: %s (keeping v%d at %s)", best.manifest.ID, c.dir, best.manifest.Revision.Version, best.dir))
+			}
+		}
+	}
+	return best
+}
+
+func loadArchiveFromDisk(dataDir, archDir, slug string, existingDB ArchiveManifest, hasExisting bool, dbEntryRel map[string]string, report *ReindexReport) (loadedArchive, error) {
 	archJSONPath := filepath.Join(archDir, "archive.json")
 	var archManifest ArchiveManifest
 	rawArch, err := os.ReadFile(archJSONPath)
@@ -208,6 +265,15 @@ func loadArchiveFromDisk(dataDir, archDir, slug string, existingDB ArchiveManife
 				WorldContextEnabled: true,
 				CreatedUTC:          time.Now().UTC().Format(time.RFC3339),
 			}
+		}
+		if archManifest.Members == nil {
+			archManifest.Members = []ArchiveMember{}
+		}
+		if archManifest.WorldAdapters == nil {
+			archManifest.WorldAdapters = []WorldAdapterManifest{}
+		}
+		if rawRecovered, mErr := MarshalCanonical(archManifest); mErr == nil {
+			_ = WriteFileAtomic(archJSONPath, rawRecovered, 0o644)
 		}
 	}
 
@@ -287,6 +353,7 @@ func loadArchiveFromDisk(dataDir, archDir, slug string, existingDB ArchiveManife
 	})
 
 	// Discover entry directories across family/, private/*/, and legacy/*/.
+	exportsRoot := filepath.Join(archDir, "exports")
 	var candidateDirs []string
 	for _, top := range []string{"family", "private", "legacy"} {
 		topPath := filepath.Join(archDir, top)
@@ -294,7 +361,8 @@ func loadArchiveFromDisk(dataDir, archDir, slug string, existingDB ArchiveManife
 			if err != nil || !d.IsDir() {
 				return nil
 			}
-			if d.Name() == "exports" {
+			// Skip only <archive>/exports, never <archive>/private/exports (a user named "exports").
+			if filepath.Clean(path) == filepath.Clean(exportsRoot) {
 				return filepath.SkipDir
 			}
 			// An entry folder has entry.json, revisions/, or media/.
@@ -303,6 +371,10 @@ func loadArchiveFromDisk(dataDir, archDir, slug string, existingDB ArchiveManife
 				return filepath.SkipDir
 			}
 			if _, e2 := os.Stat(filepath.Join(path, "revisions")); e2 == nil {
+				if cleanIfEmptyRevisionsLeftover(path) {
+					report.TempFilesCleaned++
+					return filepath.SkipDir
+				}
 				report.Warnings = append(report.Warnings, fmt.Sprintf("entry folder missing entry.json: %s", path))
 				return filepath.SkipDir
 			}
@@ -311,44 +383,58 @@ func loadArchiveFromDisk(dataDir, archDir, slug string, existingDB ArchiveManife
 	}
 	sort.Strings(candidateDirs)
 
-	seenIDs := map[string]bool{}
+	// Parse all candidates and resolve duplicate entry IDs by highest revision.version (R3-N3).
+	byID := map[string][]entryCandidate{}
+	var orderedIDs []string
 	for _, entryDir := range candidateDirs {
-		le, reconciled, err := loadSingleEntry(dataDir, archDir, entryDir, worldTextByDate, report)
+		manifestPath := filepath.Join(entryDir, "entry.json")
+		rawM, err := os.ReadFile(manifestPath)
 		if err != nil {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped corrupt/invalid entry %s: %v", entryDir, err))
+			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped unreadable entry %s: %v", entryDir, err))
+			continue
+		}
+		var m EntryManifest
+		if err := json.Unmarshal(rawM, &m); err != nil {
+			_, _ = QuarantineFile(dataDir, manifestPath)
+			report.Warnings = append(report.Warnings, fmt.Sprintf("quarantined unparseable entry %s: %v", manifestPath, err))
+			continue
+		}
+		normalizeEntryManifest(&m)
+		if err := ValidateEntryManifestForIndex(&m); err != nil {
+			if errors.Is(err, ErrCorruptIdentity) {
+				_, _ = QuarantineFile(dataDir, manifestPath)
+				report.Warnings = append(report.Warnings, fmt.Sprintf("quarantined entry lacking identity %s: %v", manifestPath, err))
+			} else {
+				// Rule 1 / R3-N1: parseable entries with unknown visibility or warnings NEVER leave archives/.
+				report.Warnings = append(report.Warnings, fmt.Sprintf("skipped indexing parseable entry %s: %v", manifestPath, err))
+			}
+			continue
+		}
+		if _, seen := byID[m.ID]; !seen {
+			orderedIDs = append(orderedIDs, m.ID)
+		}
+		byID[m.ID] = append(byID[m.ID], entryCandidate{dir: entryDir, manifest: m, raw: rawM})
+	}
+
+	for _, eid := range orderedIDs {
+		winner := chooseWinningEntryCandidate(byID[eid], archDir, dbEntryRel[eid], &report.Warnings)
+		le, reconciled, err := loadSingleEntry(dataDir, archDir, winner.dir, winner.manifest, winner.raw, worldTextByDate, report)
+		if err != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped entry %s: %v", winner.dir, err))
 			continue
 		}
 		if reconciled {
 			report.ReconciledMoves++
 			report.Warnings = append(report.Warnings, fmt.Sprintf("reconciled entry visibility folder for %s", le.manifest.ID))
 		}
-		if seenIDs[le.manifest.ID] {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped duplicate entry ID %s in %s", le.manifest.ID, entryDir))
-			continue
-		}
-		seenIDs[le.manifest.ID] = true
 		loaded.entries = append(loaded.entries, le)
 	}
 
 	return loaded, nil
 }
 
-func loadSingleEntry(dataDir, archDir, entryDir string, worldTextByDate map[string]string, report *ReindexReport) (loadedEntry, bool, error) {
+func loadSingleEntry(dataDir, archDir, entryDir string, m EntryManifest, rawM []byte, worldTextByDate map[string]string, report *ReindexReport) (loadedEntry, bool, error) {
 	manifestPath := filepath.Join(entryDir, "entry.json")
-	rawM, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return loadedEntry{}, false, err
-	}
-	var m EntryManifest
-	if err := json.Unmarshal(rawM, &m); err != nil {
-		_, _ = QuarantineFile(dataDir, manifestPath)
-		return loadedEntry{}, false, err
-	}
-	normalizeEntryManifest(&m)
-	if err := ValidateEntryManifestForIndex(&m); err != nil {
-		_, _ = QuarantineFile(dataDir, manifestPath)
-		return loadedEntry{}, false, err
-	}
 	mSHA := SHA256Bytes(rawM)
 
 	// Rule 4: manifest visibility wins over folder path.
@@ -619,16 +705,6 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped duplicate entity %s in %s", ent.ID, a.manifest.Slug))
 					continue
 				}
-				if ent.ExternalID != nil && *ent.ExternalID != "" {
-					if seenExternalEntIDs[*ent.ExternalID] {
-						report.Warnings = append(report.Warnings, fmt.Sprintf("nulled duplicate entity external_id %q on %s", *ent.ExternalID, ent.ID))
-						ent.ExternalID = nil
-					} else {
-						seenExternalEntIDs[*ent.ExternalID] = true
-					}
-				}
-				seenEntityIDs[ent.ID] = true
-				report.Entities++
 				vis := ent.Visibility
 				if vis == "" {
 					vis = "archive"
@@ -638,6 +714,21 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 					vis = "private"
 					ownerName = &ef.ownerOverride
 				}
+				if ent.ExternalID != nil && *ent.ExternalID != "" {
+					ownerOrCreator := deref(ownerName)
+					if ownerOrCreator == "" {
+						ownerOrCreator = deref(ent.CreatedByUsername)
+					}
+					extKey := vis + ":" + ownerOrCreator + ":" + *ent.ExternalID
+					if seenExternalEntIDs[extKey] {
+						report.Warnings = append(report.Warnings, fmt.Sprintf("nulled duplicate entity external_id %q on %s", *ent.ExternalID, ent.ID))
+						ent.ExternalID = nil
+					} else {
+						seenExternalEntIDs[extKey] = true
+					}
+				}
+				seenEntityIDs[ent.ID] = true
+				report.Entities++
 				if err := insertEntityRow(ctx, tx, a.manifest.ID, ent, vis, ownerName, userIDs); err != nil {
 					return err
 				}
@@ -799,15 +890,9 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 			report.Entries++
 			changeSeq++
 			m := le.manifest
-			if m.SharedFrom != nil && !allEntryIDs[m.SharedFrom.EntryID] {
-				report.OrphanSharedFromNulled++
-				report.Warnings = append(report.Warnings, fmt.Sprintf("nulled orphan shared_from_entry_id %s on %s", m.SharedFrom.EntryID, m.ID))
-				sh := m.SharedFrom.SHA256
-				m.SharedFrom = &SharedFrom{EntryID: "", SHA256: sh}
-			}
 			ownerUID := userIDs[m.OwnerUsername]
 			if m.ExternalID != nil && *m.ExternalID != "" {
-				extKey := ownerUID + ":" + *m.ExternalID
+				extKey := ownerUID + ":" + m.Visibility + ":" + *m.ExternalID
 				if seenExternalEntryIDs[extKey] {
 					report.Warnings = append(report.Warnings, fmt.Sprintf("nulled duplicate entry external_id %q on %s", *m.ExternalID, m.ID))
 					m.ExternalID = nil
@@ -821,25 +906,27 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 			}
 			wt := le.worldText
 			if err := IndexEntryInTx(ctx, tx, IndexEntryOptions{
-				ArchiveID:          a.manifest.ID,
-				ArchDir:            a.dir,
-				EntryDir:           le.dir,
-				Manifest:           m,
-				State:              le.state,
-				ManifestSHA:        le.manifestSHA,
-				OwnerUserID:        ownerUID,
-				ActorUserID:        actorUID,
-				UserIDsByUsername:  userIDs,
-				KnownEntityIDs:     validEntityIDs,
-				KnownEventIDs:      validEventIDs,
-				KnownWorldItemIDs:  worldItemIDs,
-				KnownMediaIDs:      seenMediaIDs,
-				ChangeSeqOverride:  changeSeq,
-				FTSWorldText:       &wt,
-				Warnings:           &report.Warnings,
-				RevisionsIndexed:   &report.Revisions,
-				MediaAssetsIndexed: &report.MediaAssets,
-				WorldPinsIndexed:   &report.WorldPins,
+				ArchiveID:              a.manifest.ID,
+				ArchDir:                a.dir,
+				EntryDir:               le.dir,
+				Manifest:               m,
+				State:                  le.state,
+				ManifestSHA:            le.manifestSHA,
+				OwnerUserID:            ownerUID,
+				ActorUserID:            actorUID,
+				UserIDsByUsername:      userIDs,
+				KnownEntryIDs:          allEntryIDs,
+				KnownEntityIDs:         validEntityIDs,
+				KnownEventIDs:          validEventIDs,
+				KnownWorldItemIDs:      worldItemIDs,
+				KnownMediaIDs:          seenMediaIDs,
+				ChangeSeqOverride:      changeSeq,
+				FTSWorldText:           &wt,
+				Warnings:               &report.Warnings,
+				OrphanSharedFromNulled: &report.OrphanSharedFromNulled,
+				RevisionsIndexed:       &report.Revisions,
+				MediaAssetsIndexed:     &report.MediaAssets,
+				WorldPinsIndexed:       &report.WorldPins,
 			}); err != nil {
 				return fmt.Errorf("index entry %s: %w", m.ID, err)
 			}
@@ -1008,7 +1095,30 @@ func insertEntityRow(ctx context.Context, tx *sql.Tx, archiveID string, ent Enti
 			death_date_sort, death_date_start, death_date_end, death_date_precision, death_date_label,
 			linked_user_id, nostr_pubkey, notes, external_id, extensions_json,
 			created_by_user_id, drafted_by, created_utc
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET
+			kind = excluded.kind,
+			visibility = excluded.visibility,
+			owner_user_id = excluded.owner_user_id,
+			name = excluded.name,
+			short_name = excluded.short_name,
+			birth_date_sort = excluded.birth_date_sort,
+			birth_date_start = excluded.birth_date_start,
+			birth_date_end = excluded.birth_date_end,
+			birth_date_precision = excluded.birth_date_precision,
+			birth_date_label = excluded.birth_date_label,
+			death_date_sort = excluded.death_date_sort,
+			death_date_start = excluded.death_date_start,
+			death_date_end = excluded.death_date_end,
+			death_date_precision = excluded.death_date_precision,
+			death_date_label = excluded.death_date_label,
+			linked_user_id = excluded.linked_user_id,
+			nostr_pubkey = excluded.nostr_pubkey,
+			notes = excluded.notes,
+			external_id = excluded.external_id,
+			extensions_json = excluded.extensions_json,
+			created_by_user_id = excluded.created_by_user_id,
+			drafted_by = excluded.drafted_by`,
 		ent.ID, archiveID, ent.Kind, vis, ownerUID, ent.Name, ent.ShortName,
 		bSort, bStart, bEnd, bPrec, bLabel,
 		dSort, dStart, dEnd, dPrec, dLabel,
@@ -1038,7 +1148,18 @@ func insertSharedEventRow(ctx context.Context, tx *sql.Tx, archiveID string, ev 
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO shared_events (id, archive_id, visibility, owner_user_id, title, date_sort, date_start, date_end, date_precision, summary, created_by_user_id, drafted_by)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+			visibility = excluded.visibility,
+			owner_user_id = excluded.owner_user_id,
+			title = excluded.title,
+			date_sort = excluded.date_sort,
+			date_start = excluded.date_start,
+			date_end = excluded.date_end,
+			date_precision = excluded.date_precision,
+			summary = excluded.summary,
+			created_by_user_id = excluded.created_by_user_id,
+			drafted_by = excluded.drafted_by`,
 		ev.ID, archiveID, vis, ownerUID, ev.Title, ev.DateSort, ev.DateStart, ev.DateEnd, prec, ev.Summary, createdByUID, ev.DraftedBy,
 	); err != nil {
 		return fmt.Errorf("insert shared_event %s: %w", ev.ID, err)

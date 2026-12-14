@@ -316,7 +316,9 @@ func TestMustFix20_KeyRevocationAndPasswordChangeRevokeAccess(t *testing.T) {
 		t.Fatalf("add_key challenge: %d", code)
 	}
 	evAdd := signEventForURL(t, sk2, ts.URL+"/api/v1/me/nostr-keys", "POST", chRes["challenge"].(string))
-	code, addRes := doJSON(t, client, "POST", ts.URL+"/api/v1/me/nostr-keys", sess.Token, map[string]any{"event": evAdd, "label": "k2"})
+	code, addRes := doJSON(t, client, "POST", ts.URL+"/api/v1/me/nostr-keys", sess.Token, map[string]any{
+		"event": evAdd, "label": "k2", "current_password": "sam-password-123",
+	})
 	if code != 201 {
 		t.Fatalf("add k2 (%d): %+v", code, addRes)
 	}
@@ -342,9 +344,11 @@ func TestMustFix20_KeyRevocationAndPasswordChangeRevokeAccess(t *testing.T) {
 	}
 	k1MintedTok := mintRes["token"].(string)
 
-	// 3. Remove key K1 (using K2/password session). BOTH K1 session and K1's minted API token must stop working!
+	// 3. Remove key K1 (using current_password step-up). BOTH K1 session and K1's minted API token must stop working!
 	k1Pub, _ := nostr.GetPublicKey(h.adminSK)
-	code, _ = doJSON(t, client, "DELETE", ts.URL+"/api/v1/me/nostr-keys/"+k1Pub, sess.Token, nil)
+	code, _ = doJSON(t, client, "DELETE", ts.URL+"/api/v1/me/nostr-keys/"+k1Pub, sess.Token, map[string]any{
+		"current_password": "sam-password-123",
+	})
 	if code != 204 {
 		t.Fatalf("remove K1 failed: %d", code)
 	}

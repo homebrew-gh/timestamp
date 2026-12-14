@@ -129,22 +129,27 @@ func TestPhase1ExitDrillsHTTP(t *testing.T) {
 	}
 	samAmberSess := verAmber["session"].(map[string]any)["token"].(string)
 
-	// Cannot remove Sam's only Nostr key yet.
-	code, _ = doJSON(t, client, "DELETE", ts.URL+"/api/v1/me/nostr-keys/"+pkAmber, samAmberSess, nil)
+	// Cannot remove Sam's only Nostr key yet (with NIP-98 step-up from existing key).
+	stepUpDelLast := signEventForURL(t, skAmber, ts.URL+"/api/v1/me/nostr-keys/"+pkAmber, "DELETE", "")
+	code, _ = doJSON(t, client, "DELETE", ts.URL+"/api/v1/me/nostr-keys/"+pkAmber, samAmberSess, map[string]any{
+		"auth_event": stepUpDelLast,
+	})
 	if code != 400 {
 		t.Fatalf("expected 400 removing last way in, got %d", code)
 	}
 
-	// Add browser extension key #2, sign in with it, remove Amber key #1 -> Amber session ends!
+	// Add browser extension key #2 (with NIP-98 step-up from existing Amber key), sign in with it, remove Amber key #1 -> Amber session ends!
 	skExt := nostr.GeneratePrivateKey()
 	code, chAdd := doJSON(t, client, "POST", ts.URL+"/api/v1/auth/nostr/challenge", samTokenBoot, map[string]any{"purpose": "add_key"})
 	if code != 200 {
 		t.Fatalf("add_key challenge failed: %d", code)
 	}
 	evAdd := signEventForURL(t, skExt, ts.URL+"/api/v1/me/nostr-keys", "POST", chAdd["challenge"].(string))
+	stepUpAdd := signEventForURL(t, skAmber, ts.URL+"/api/v1/me/nostr-keys", "POST", "")
 	code, _ = doJSON(t, client, "POST", ts.URL+"/api/v1/me/nostr-keys", samTokenBoot, map[string]any{
-		"label": "Browser Extension",
-		"event": evAdd,
+		"label":      "Browser Extension",
+		"event":      evAdd,
+		"auth_event": stepUpAdd,
 	})
 	if code != 201 {
 		t.Fatalf("add_key failed: %d", code)
@@ -158,8 +163,11 @@ func TestPhase1ExitDrillsHTTP(t *testing.T) {
 	}
 	samExtSess := verExt["session"].(map[string]any)["token"].(string)
 
-	// Remove Amber key -> Amber session is immediately rejected (401), Ext session works!
-	code, _ = doJSON(t, client, "DELETE", ts.URL+"/api/v1/me/nostr-keys/"+pkAmber, samExtSess, nil)
+	// Remove Amber key (with NIP-98 step-up from Ext key) -> Amber session is immediately rejected (401), Ext session works!
+	stepUpDelAmber := signEventForURL(t, skExt, ts.URL+"/api/v1/me/nostr-keys/"+pkAmber, "DELETE", "")
+	code, _ = doJSON(t, client, "DELETE", ts.URL+"/api/v1/me/nostr-keys/"+pkAmber, samExtSess, map[string]any{
+		"auth_event": stepUpDelAmber,
+	})
 	if code != 204 {
 		t.Fatalf("remove Amber key failed: %d", code)
 	}

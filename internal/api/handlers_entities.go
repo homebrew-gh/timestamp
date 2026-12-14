@@ -143,15 +143,15 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		ext := strings.TrimSpace(*req.ExternalID)
 		req.ExternalID = &ext
 		var dup int
-		if err := s.db.QueryRowContext(r.Context(),
-			`SELECT COUNT(*) FROM entities WHERE archive_id = ? AND external_id = ?`,
-			acc.ArchiveID, ext,
-		).Scan(&dup); err != nil {
-			s.writeError(w, err)
+		if dupErr := s.db.QueryRowContext(r.Context(),
+			`SELECT COUNT(*) FROM entities
+			  WHERE archive_id = ? AND visibility = ? AND COALESCE(owner_user_id, created_by_user_id, '') = ? AND external_id = ?`,
+			acc.ArchiveID, req.Visibility, p.UserID, ext,
+		).Scan(&dup); dupErr != nil {
+			s.writeError(w, dupErr)
 			return
-		}
-		if dup > 0 {
-			s.writeError(w, fmt.Errorf("%w: entity external_id already exists in archive", archive.ErrConflict))
+		} else if dup > 0 {
+			s.writeError(w, fmt.Errorf("%w: entity external_id already exists", auth.ErrConflict))
 			return
 		}
 	} else {
@@ -294,6 +294,21 @@ func (s *Server) handleMakeEntityArchiveWide(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if vis == "private" {
+		var extID sql.NullString
+		if qErr := s.db.QueryRowContext(r.Context(), `SELECT external_id FROM entities WHERE id = ? AND archive_id = ?`, entID, acc.ArchiveID).Scan(&extID); qErr == nil && extID.Valid && extID.String != "" {
+			var dup int
+			if dErr := s.db.QueryRowContext(r.Context(),
+				`SELECT COUNT(*) FROM entities
+				  WHERE archive_id = ? AND visibility = 'archive' AND COALESCE(owner_user_id, created_by_user_id, '') = ? AND external_id = ? AND id != ?`,
+				acc.ArchiveID, p.UserID, extID.String, entID,
+			).Scan(&dup); dErr != nil {
+				s.writeError(w, dErr)
+				return
+			} else if dup > 0 {
+				s.writeError(w, fmt.Errorf("%w: entity external_id already exists in archive", auth.ErrConflict))
+				return
+			}
+		}
 		archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
 		if err := archive.PromoteEntityOnDisk(s.locker, archDir, p.Username, entID); err != nil {
 			s.writeError(w, err)
@@ -550,6 +565,10 @@ func (s *Server) handleCreateSharedEvent(w http.ResponseWriter, r *http.Request,
 			s.writeError(w, err)
 			return
 		}
+	}
+	if req.DateStart > req.DateEnd || req.DateSort < req.DateStart || req.DateSort > req.DateEnd {
+		s.writeError(w, fmt.Errorf("%w: shared_event requires date_start <= date_sort <= date_end", auth.ErrValidation))
+		return
 	}
 	switch req.DatePrecision {
 	case "exact", "month", "season", "year", "range", "approx":

@@ -2,7 +2,11 @@ package api
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +15,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/homebrew-gh/timestamp/internal/archive"
@@ -20,26 +26,44 @@ import (
 	"github.com/homebrew-gh/timestamp/internal/export"
 )
 
-const maxJSONBodyBytes = 4 << 20 // 4 MiB
+const (
+	maxJSONBodyBytes   = 4 << 20 // 4 MiB
+	deviceCookieName   = "timestamp_device"
+	deviceCookieMaxAge = 365 * 24 * time.Hour
+)
 
 // Server implements the TimeStamp /api/v1 HTTP surface.
 type Server struct {
-	cfg              config.Config
-	db               *sql.DB
-	auth             *auth.Service
-	mux              *http.ServeMux
-	locker           *archive.EntryLocker
-	limiter          *rateLimiter
-	rateLimitPerIP   int
-	rateLimitPerAcct int
-	now              func() time.Time
-	StartupWarnings  []string
+	cfg                 config.Config
+	db                  *sql.DB
+	auth                *auth.Service
+	mux                 *http.ServeMux
+	locker              *archive.EntryLocker
+	limiter             *rateLimiter
+	deviceSecret        []byte
+	loopbackXFFWarnOnce sync.Once
+	rateLimitPerIP      int
+	rateLimitPerAcct    int
+	now                 func() time.Time
+	StartupWarnings     []string
 }
 
 // NewServer constructs an HTTP handler wired to all Phase 1 routes.
 func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server {
 	if absDir, err := config.ResolveDataDir(cfg.DataDir); err == nil {
 		cfg.DataDir = absDir
+	}
+	devSecret := make([]byte, 32)
+	if cfg.DataDir != "" {
+		if rawKey, err := os.ReadFile(filepath.Join(cfg.DataDir, "secrets", "server.key")); err == nil && len(rawKey) > 0 {
+			mac := hmac.New(sha256.New, rawKey)
+			mac.Write([]byte("timestamp_device_cookie_v1"))
+			copy(devSecret, mac.Sum(nil))
+		} else {
+			_, _ = rand.Read(devSecret)
+		}
+	} else {
+		_, _ = rand.Read(devSecret)
 	}
 	s := &Server{
 		cfg:              cfg,
@@ -48,6 +72,7 @@ func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server 
 		mux:              http.NewServeMux(),
 		locker:           archive.NewEntryLocker(),
 		limiter:          newRateLimiter(),
+		deviceSecret:     devSecret,
 		rateLimitPerIP:   120,
 		rateLimitPerAcct: 30,
 		now:              func() time.Time { return time.Now().UTC() },
@@ -72,42 +97,129 @@ func (s *Server) SetRateLimits(perIP, perAccount int) {
 	s.rateLimitPerAcct = perAccount
 }
 
+func (s *Server) clientIPForRequest(r *http.Request) string {
+	if !s.cfg.TrustProxy && len(r.Header.Values("X-Forwarded-For")) > 0 {
+		if peerIP := parsePeerIP(r); peerIP != nil && peerIP.IsLoopback() {
+			s.loopbackXFFWarnOnce.Do(func() {
+				msg := "warning: X-Forwarded-For received from loopback peer while --trust-proxy is disabled; set --trust-proxy if behind a reverse proxy"
+				s.StartupWarnings = append(s.StartupWarnings, msg)
+				fmt.Fprintln(os.Stderr, msg)
+			})
+		}
+	}
+	trusted := parseTrustedProxyCIDRs(s.cfg.TrustedProxies, s.cfg.TrustProxy)
+	return clientIPFromRequest(r, s.cfg.TrustProxy, trusted)
+}
+
 func (s *Server) checkAuthRateLimit(r *http.Request, _ string) error {
 	return s.checkAuthIPRateLimit(r)
 }
 
 func (s *Server) checkAuthIPRateLimit(r *http.Request) error {
 	now := s.now()
-	trusted := parseTrustedProxyCIDRs(s.cfg.TrustedProxies, s.cfg.TrustProxy)
-	ip := clientIPFromRequest(r, s.cfg.TrustProxy, trusted)
+	ip := s.clientIPForRequest(r)
 	if !s.limiter.Allow("ip:"+ip, now, s.rateLimitPerIP, time.Minute) {
 		return ErrRateLimited
 	}
 	return nil
 }
 
-func (s *Server) checkPasswordLoginRateLimit(r *http.Request, accountKey string) error {
-	now := s.now()
-	trusted := parseTrustedProxyCIDRs(s.cfg.TrustedProxies, s.cfg.TrustProxy)
-	ip := clientIPFromRequest(r, s.cfg.TrustProxy, trusted)
-	if !s.limiter.Allow("ip:"+ip, now, s.rateLimitPerIP, time.Minute) {
-		return ErrRateLimited
+func (s *Server) resolveCanonicalLoginAccount(ctx context.Context, ident string) (bucketKey, userID string) {
+	trimmed := strings.TrimSpace(ident)
+	if trimmed == "" {
+		return "", ""
 	}
-	if acct := strings.ToLower(strings.TrimSpace(accountKey)); acct != "" {
-		if !s.limiter.Check("fail:"+acct+"|"+ip, now, s.rateLimitPerAcct, time.Minute) {
-			return ErrRateLimited
+	var uid string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT id FROM users WHERE username = ? OR (email = ? AND email_verified_utc IS NOT NULL)`,
+		trimmed, strings.ToLower(trimmed),
+	).Scan(&uid); err == nil && uid != "" {
+		return "uid:" + uid, uid
+	}
+	return "raw:" + strings.ToLower(trimmed), ""
+}
+
+func (s *Server) signDeviceToken(userID string) string {
+	mac := hmac.New(sha256.New, s.deviceSecret)
+	mac.Write([]byte(userID))
+	return userID + "." + hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) setKnownDeviceCookie(w http.ResponseWriter, r *http.Request, userID string) {
+	if userID == "" {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     deviceCookieName,
+		Value:    s.signDeviceToken(userID),
+		Path:     "/",
+		MaxAge:   int(deviceCookieMaxAge.Seconds()),
+		HttpOnly: true,
+		Secure:   s.isHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *Server) isKnownDeviceForUser(r *http.Request, userID string) bool {
+	if userID == "" {
+		return false
+	}
+	c, err := r.Cookie(deviceCookieName)
+	if err != nil || c.Value == "" {
+		return false
+	}
+	dot := strings.IndexByte(c.Value, '.')
+	if dot <= 0 || c.Value[:dot] != userID {
+		return false
+	}
+	want := s.signDeviceToken(userID)
+	return hmac.Equal([]byte(c.Value), []byte(want))
+}
+
+// reservePasswordLoginAttempt atomically checks and reserves rate-limit slots BEFORE
+// Argon2 password hashing (Rule 17 / R3-N12). Call release(true) if authentication
+// succeeds or fails transiently with 503 ErrServiceBusy.
+func (s *Server) reservePasswordLoginAttempt(r *http.Request, ident string) (release func(refund bool), err error) {
+	now := s.now()
+	ip := s.clientIPForRequest(r)
+	if !s.limiter.Allow("ip:"+ip, now, s.rateLimitPerIP, time.Minute) {
+		return nil, ErrRateLimited
+	}
+	bucket, uid := s.resolveCanonicalLoginAccount(r.Context(), ident)
+	if bucket == "" {
+		return func(bool) {}, nil
+	}
+	keyIPAcct := "fail:" + bucket + "|" + ip
+	tokIPAcct, ok := s.limiter.Reserve(keyIPAcct, now, s.rateLimitPerAcct, time.Minute)
+	if !ok {
+		return nil, ErrRateLimited
+	}
+
+	var keyGlobal string
+	var tokGlobal time.Time
+	knownDevice := s.isKnownDeviceForUser(r, uid)
+	if !knownDevice && s.rateLimitPerAcct > 0 {
+		globalCeiling := s.rateLimitPerAcct * 2
+		if globalCeiling < 20 {
+			globalCeiling = 20
+		}
+		keyGlobal = "failacct:" + bucket
+		var okGlobal bool
+		tokGlobal, okGlobal = s.limiter.Reserve(keyGlobal, now, globalCeiling, time.Minute)
+		if !okGlobal {
+			s.limiter.Release(keyIPAcct, tokIPAcct)
+			return nil, ErrRateLimited
 		}
 	}
-	return nil
-}
-
-func (s *Server) recordPasswordLoginFailure(r *http.Request, accountKey string) {
-	now := s.now()
-	trusted := parseTrustedProxyCIDRs(s.cfg.TrustedProxies, s.cfg.TrustProxy)
-	ip := clientIPFromRequest(r, s.cfg.TrustProxy, trusted)
-	if acct := strings.ToLower(strings.TrimSpace(accountKey)); acct != "" {
-		s.limiter.Record("fail:"+acct+"|"+ip, now, time.Minute)
-	}
+	return func(refund bool) {
+		if !refund {
+			return
+		}
+		s.limiter.Release(keyIPAcct, tokIPAcct)
+		if keyGlobal != "" {
+			s.limiter.Release(keyGlobal, tokGlobal)
+		}
+	}, nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -259,6 +371,34 @@ func (s *Server) isHTTPS(r *http.Request) bool {
 	return isTrustedProxyRequest(r, s.cfg.TrustProxy, trusted) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
+func isLoopbackHostname(h string) bool {
+	low := strings.ToLower(strings.Trim(h, "[]"))
+	return low == "localhost" || low == "127.0.0.1" || low == "::1"
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+// originsMatchForCSRF allows exact scheme+host matches and loopback synonyms
+// (e.g. localhost:8765 vs 127.0.0.1:8765 on the same port). Never used for NIP-98.
+func originsMatchForCSRF(origU, expU *url.URL) bool {
+	if origU == nil || expU == nil || !strings.EqualFold(origU.Scheme, expU.Scheme) {
+		return false
+	}
+	if strings.EqualFold(origU.Host, expU.Host) {
+		return true
+	}
+	return isLoopbackHostname(origU.Hostname()) && isLoopbackHostname(expU.Hostname()) &&
+		effectivePort(origU) == effectivePort(expU)
+}
+
 func (s *Server) verifyJSONOriginCSRF(r *http.Request, body []byte) error {
 	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" && !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
 		return fmt.Errorf("%w: cross-site request rejected", auth.ErrForbidden)
@@ -270,7 +410,7 @@ func (s *Server) verifyJSONOriginCSRF(r *http.Request, body []byte) error {
 			return auth.ErrForbidden
 		}
 		origU, err := url.Parse(origin)
-		if err != nil || !strings.EqualFold(origU.Scheme, expU.Scheme) || !strings.EqualFold(origU.Host, expU.Host) {
+		if err != nil || !originsMatchForCSRF(origU, expU) {
 			return fmt.Errorf("%w: Origin mismatch", auth.ErrForbidden)
 		}
 	}
@@ -294,7 +434,7 @@ func (s *Server) verifyCookieCSRF(r *http.Request, body []byte) error {
 		return auth.ErrForbidden
 	}
 	origU, err := url.Parse(origin)
-	if err != nil || !strings.EqualFold(origU.Scheme, expU.Scheme) || !strings.EqualFold(origU.Host, expU.Host) {
+	if err != nil || !originsMatchForCSRF(origU, expU) {
 		return fmt.Errorf("%w: Origin mismatch", auth.ErrForbidden)
 	}
 	ct := strings.TrimSpace(r.Header.Get("Content-Type"))

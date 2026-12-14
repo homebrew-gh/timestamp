@@ -72,18 +72,39 @@ Commands:
   version    Print version`)
 }
 
+func requireExistingDataDir(absData string) error {
+	fi, err := os.Stat(absData)
+	if err != nil {
+		return fmt.Errorf("data directory %q does not exist (run 'timestamp bootstrap' first): %w", absData, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("data path %q is not a directory", absData)
+	}
+	return nil
+}
+
 func runServe(args []string) int {
+	reordered := reorderFlagsFirst(args, map[string]bool{
+		"data":            true,
+		"listen":          true,
+		"public-url":      true,
+		"trusted-proxies": true,
+	})
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
 	listen := fs.String("listen", config.Default().ListenAddr, "HTTP listen address")
 	publicURL := fs.String("public-url", config.Default().PublicURL, "canonical public base URL for NIP-98 verification and cookies")
 	trustProxy := fs.Bool("trust-proxy", false, "trust X-Forwarded-For and X-Forwarded-Proto from --trusted-proxies")
 	trustedProxiesCSV := fs.String("trusted-proxies", "127.0.0.1/32,::1/128", "comma-separated proxy IPs/CIDRs trusted when --trust-proxy is enabled")
-	_ = fs.Parse(args)
+	_ = fs.Parse(reordered)
 
 	absData, err := config.ResolveDataDir(*dataDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "data dir error: %v\n", err)
+		return 1
+	}
+	if err := requireExistingDataDir(absData); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
 	var trustedList []string
@@ -242,13 +263,18 @@ func runBootstrap(args []string) int {
 }
 
 func runCheck(args []string) int {
+	reordered := reorderFlagsFirst(args, map[string]bool{"data": true})
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
 	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
-	_ = fs.Parse(args)
+	_ = fs.Parse(reordered)
 
 	absData, err := config.ResolveDataDir(*dataDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "data dir error: %v\n", err)
+		return 1
+	}
+	if err := requireExistingDataDir(absData); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
 	*dataDir = absData
@@ -277,13 +303,18 @@ func runCheck(args []string) int {
 }
 
 func runReindex(args []string) int {
+	reordered := reorderFlagsFirst(args, map[string]bool{"data": true})
 	fs := flag.NewFlagSet("reindex", flag.ExitOnError)
 	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
-	_ = fs.Parse(args)
+	_ = fs.Parse(reordered)
 
 	absData, err := config.ResolveDataDir(*dataDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "data dir error: %v\n", err)
+		return 1
+	}
+	if err := requireExistingDataDir(absData); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
 	*dataDir = absData
@@ -325,13 +356,18 @@ func runReindex(args []string) int {
 }
 
 func runBackup(args []string) int {
+	reordered := reorderFlagsFirst(args, map[string]bool{"data": true})
 	fs := flag.NewFlagSet("backup", flag.ExitOnError)
 	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
-	_ = fs.Parse(args)
+	_ = fs.Parse(reordered)
 
 	absData, err := config.ResolveDataDir(*dataDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "data dir error: %v\n", err)
+		return 1
+	}
+	if err := requireExistingDataDir(absData); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
 	cfg := config.Config{DataDir: absData}
@@ -421,6 +457,12 @@ func runReclaim(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: timestamp reclaim <username> [--data ...] [--password-prompt | --password ...] [--npub ...] [--admin] [--enable]")
 		return 2
 	}
+	passwordFlagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "password" {
+			passwordFlagSet = true
+		}
+	})
 	if *passwordPrompt && *password == "" {
 		fmt.Fprint(os.Stderr, "New password: ")
 		pw, err := readPasswordNoEcho()
@@ -430,10 +472,18 @@ func runReclaim(args []string) int {
 		}
 		*password = pw
 	}
+	if (passwordFlagSet || *passwordPrompt) && *password == "" {
+		fmt.Fprintln(os.Stderr, "reclaim failed: password cannot be empty")
+		return 1
+	}
 
 	absData, err := config.ResolveDataDir(*dataDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "data dir error: %v\n", err)
+		return 1
+	}
+	if err := requireExistingDataDir(absData); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
 	cfg := config.Config{DataDir: absData}
@@ -476,6 +526,10 @@ func runRestore(args []string) int {
 	absData, err := config.ResolveDataDir(*dataDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "data dir error: %v\n", err)
+		return 1
+	}
+	if err := requireExistingDataDir(absData); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
 	*dataDir = absData

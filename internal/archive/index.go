@@ -17,26 +17,28 @@ import (
 // IndexEntryOptions controls shared disk -> SQLite entry indexing across live API
 // handlers, startup reconciliation, and full reindex (Must-Fix B6, B7, C7).
 type IndexEntryOptions struct {
-	DataDir            string
-	ArchiveID          string
-	ArchDir            string
-	EntryDir           string
-	Manifest           EntryManifest
-	State              EntryState
-	ManifestSHA        string
-	OwnerUserID        string
-	ActorUserID        string
-	UserIDsByUsername  map[string]string
-	KnownEntityIDs     map[string]bool
-	KnownEventIDs      map[string]bool
-	KnownWorldItemIDs  map[string]bool
-	KnownMediaIDs      map[string]bool
-	ChangeSeqOverride  int64
-	FTSWorldText       *string
-	Warnings           *[]string
-	RevisionsIndexed   *int
-	MediaAssetsIndexed *int
-	WorldPinsIndexed   *int
+	DataDir                string
+	ArchiveID              string
+	ArchDir                string
+	EntryDir               string
+	Manifest               EntryManifest
+	State                  EntryState
+	ManifestSHA            string
+	OwnerUserID            string
+	ActorUserID            string
+	UserIDsByUsername      map[string]string
+	KnownEntryIDs          map[string]bool
+	KnownEntityIDs         map[string]bool
+	KnownEventIDs          map[string]bool
+	KnownWorldItemIDs      map[string]bool
+	KnownMediaIDs          map[string]bool
+	ChangeSeqOverride      int64
+	FTSWorldText           *string
+	Warnings               *[]string
+	OrphanSharedFromNulled *int
+	RevisionsIndexed       *int
+	MediaAssetsIndexed     *int
+	WorldPinsIndexed       *int
 }
 
 type indexedRevision struct {
@@ -72,7 +74,25 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 	if m.SharedFrom != nil {
 		if m.SharedFrom.EntryID != "" {
 			s := m.SharedFrom.EntryID
-			sharedFromID = &s
+			hasSrc := false
+			if opts.KnownEntryIDs != nil {
+				hasSrc = opts.KnownEntryIDs[s]
+			} else {
+				var cnt int
+				if tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM entries WHERE id = ?`, s).Scan(&cnt) == nil && cnt > 0 {
+					hasSrc = true
+				}
+			}
+			if hasSrc {
+				sharedFromID = &s
+			} else {
+				if opts.OrphanSharedFromNulled != nil {
+					*opts.OrphanSharedFromNulled++
+				}
+				if opts.Warnings != nil {
+					*opts.Warnings = append(*opts.Warnings, fmt.Sprintf("nulled orphan shared_from_entry_id %s on %s", s, m.ID))
+				}
+			}
 		}
 		if m.SharedFrom.SHA256 != "" {
 			sh := m.SharedFrom.SHA256
@@ -126,15 +146,30 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 		otsStat = "none"
 	}
 
+	entityExists := func(eid string) bool {
+		if opts.KnownEntityIDs != nil {
+			return opts.KnownEntityIDs[eid]
+		}
+		var cnt int
+		return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM entities WHERE id = ? AND archive_id = ?`, eid, opts.ArchiveID).Scan(&cnt) == nil && cnt > 0
+	}
+	eventExists := func(evID string) bool {
+		if opts.KnownEventIDs != nil {
+			return opts.KnownEventIDs[evID]
+		}
+		var cnt int
+		return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM shared_events WHERE id = ? AND archive_id = ?`, evID, opts.ArchiveID).Scan(&cnt) == nil && cnt > 0
+	}
+
 	authorEntID := m.AuthorEntityID
-	if authorEntID != nil && opts.KnownEntityIDs != nil && !opts.KnownEntityIDs[*authorEntID] {
+	if authorEntID != nil && !entityExists(*authorEntID) {
 		if opts.Warnings != nil {
 			*opts.Warnings = append(*opts.Warnings, fmt.Sprintf("nulled dangling author_entity_id %s on %s", *authorEntID, m.ID))
 		}
 		authorEntID = nil
 	}
 	sharedEvID := m.SharedEventID
-	if sharedEvID != nil && opts.KnownEventIDs != nil && !opts.KnownEventIDs[*sharedEvID] {
+	if sharedEvID != nil && !eventExists(*sharedEvID) {
 		if opts.Warnings != nil {
 			*opts.Warnings = append(*opts.Warnings, fmt.Sprintf("nulled dangling shared_event_id %s on %s", *sharedEvID, m.ID))
 		}
@@ -318,7 +353,7 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 		return err
 	}
 	for _, eid := range m.EntityIDs {
-		if opts.KnownEntityIDs != nil && !opts.KnownEntityIDs[eid] {
+		if !entityExists(eid) {
 			if opts.Warnings != nil {
 				*opts.Warnings = append(*opts.Warnings, fmt.Sprintf("skipped dangling entry_entity %s on %s", eid, m.ID))
 			}
@@ -367,6 +402,17 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 	}
 	var transcriptsSB strings.Builder
 	for _, med := range m.Media {
+		if med.ID == "" {
+			continue
+		}
+		if med.OriginalRelpath != nil && strings.TrimSpace(*med.OriginalRelpath) != "" {
+			if _, rErr := SafeJoinInside("/__entry__", *med.OriginalRelpath); rErr != nil {
+				if opts.Warnings != nil {
+					*opts.Warnings = append(*opts.Warnings, fmt.Sprintf("skipped media %s with unsafe relpath on %s: %v", med.ID, m.ID, rErr))
+				}
+				continue
+			}
+		}
 		if opts.KnownMediaIDs != nil {
 			if opts.KnownMediaIDs[med.ID] {
 				if opts.Warnings != nil {
@@ -375,6 +421,14 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 				continue
 			}
 			opts.KnownMediaIDs[med.ID] = true
+		}
+		medRole := med.Role
+		if medRole == "" {
+			medRole = "primary"
+		}
+		medOrigin := med.Origin
+		if medOrigin == "" {
+			medOrigin = "local"
 		}
 		mst := st.Media[med.ID]
 		trStatus := mst.Transcript.Status
@@ -401,7 +455,7 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 				transcript_status, transcript_model, transcript_text, mime, bytes, sha256,
 				duration_sec, width, height, capture_note
 			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			med.ID, m.ID, med.Role, med.Origin, med.ExternalRef, med.OriginalRelpath,
+			med.ID, m.ID, medRole, medOrigin, med.ExternalRef, med.OriginalRelpath,
 			mst.ProxyRelpath, mst.Thumb400Relpath, mst.Thumb1080Relpath, mst.Transcript.WordsRelpath, mst.Transcript.VTTRelpath,
 			trStatus, mst.Transcript.Model, trText, med.Mime, med.Bytes, med.SHA256,
 			med.DurationSec, med.Width, med.Height, med.CaptureNote,

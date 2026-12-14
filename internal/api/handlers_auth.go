@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/homebrew-gh/timestamp/internal/archive"
@@ -96,6 +97,7 @@ func (s *Server) handleNostrVerify(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.setSessionCookie(w, r, res.Session.Token)
+		s.setKnownDeviceCookie(w, r, res.Session.User.ID)
 	}
 	s.writeJSON(w, http.StatusOK, res)
 }
@@ -146,17 +148,21 @@ func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 	if ident == "" {
 		ident = req.Email
 	}
-	if err := s.checkPasswordLoginRateLimit(r, ident); err != nil {
+	release, err := s.reservePasswordLoginAttempt(r, ident)
+	if err != nil {
 		s.writeError(w, err)
 		return
 	}
 	sess, err := s.auth.LoginPassword(r.Context(), ident, req.Password)
 	if err != nil {
-		s.recordPasswordLoginFailure(r, ident)
+		// Do not count transient 503 ErrServiceBusy from argon2 timeout as a login failure (Lower item).
+		release(errors.Is(err, auth.ErrServiceBusy))
 		s.writeError(w, err)
 		return
 	}
+	release(true)
 	s.setSessionCookie(w, r, sess.Token)
+	s.setKnownDeviceCookie(w, r, sess.User.ID)
 	s.writeJSON(w, http.StatusOK, sess)
 }
 
@@ -170,10 +176,37 @@ func (s *Server) handleAcceptInvitation(w http.ResponseWriter, r *http.Request) 
 		s.writeError(w, err)
 		return
 	}
-	if err := s.verifyJSONOriginCSRF(r, body); err != nil {
+	if s.isCookieAuthRequest(r) {
+		if err := s.verifyCookieCSRF(r, body); err != nil {
+			s.writeError(w, err)
+			return
+		}
+	} else if err := s.verifyJSONOriginCSRF(r, body); err != nil {
 		s.writeError(w, err)
 		return
 	}
+
+	callerUID := ""
+	hasAuthCred := strings.TrimSpace(r.Header.Get("Authorization")) != ""
+	if !hasAuthCred {
+		if c, cErr := r.Cookie(auth.SessionCookieName); cErr == nil && strings.TrimSpace(c.Value) != "" {
+			hasAuthCred = true
+		}
+	}
+	if hasAuthCred {
+		p, aErr := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), body)
+		if aErr != nil {
+			s.writeError(w, aErr)
+			return
+		}
+		// Rule 12 / R3-N4: non-human tokens (api, mcp, peer_app, device_tv) NEVER act on /invitations/accept.
+		if p.TokenKind != "session" && p.TokenKind != "nip98" {
+			s.writeError(w, auth.ErrForbidden)
+			return
+		}
+		callerUID = p.UserID
+	}
+
 	var req struct {
 		Token        string       `json:"token"`
 		SignupTicket string       `json:"signup_ticket"`
@@ -187,13 +220,12 @@ func (s *Server) handleAcceptInvitation(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	callerUID := ""
-	if p, aErr := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), body); aErr == nil && p != nil {
-		callerUID = p.UserID
-	}
-
 	var res *auth.AcceptInviteResult
 	if req.SignupTicket != "" {
+		if callerUID != "" {
+			s.writeError(w, fmt.Errorf("%w: already signed in", auth.ErrForbidden))
+			return
+		}
 		res, err = s.auth.AcceptNpubInvite(r.Context(), req.SignupTicket, req.Username, req.DisplayName)
 	} else {
 		res, err = s.auth.AcceptEmailInviteWithProof(r.Context(), req.Token, req.Username, req.DisplayName, req.Password, req.AuthEvent, s.ExpectedRequestURL(r), r.Method, callerUID)
@@ -209,13 +241,19 @@ func (s *Server) handleAcceptInvitation(w http.ResponseWriter, r *http.Request) 
 	}
 	archDir := filepath.Join(s.cfg.DataDir, "archives", archSlug)
 	if _, statErr := os.Stat(archDir); !errors.Is(statErr, os.ErrNotExist) {
-		if err := archive.UpdateArchiveMemberOnDisk(s.locker, archDir, res.Session.User.Username, res.Role); err != nil {
+		if err := archive.UpdateArchiveMemberOnDisk(s.locker, archDir, res.User.Username, res.Role); err != nil {
 			s.writeError(w, err)
 			return
 		}
 	}
-	s.setSessionCookie(w, r, res.Session.Token)
-	s.writeJSON(w, http.StatusCreated, res)
+	status := http.StatusCreated
+	if res.Session != nil {
+		s.setSessionCookie(w, r, res.Session.Token)
+		s.setKnownDeviceCookie(w, r, res.Session.User.ID)
+	} else {
+		status = http.StatusOK
+	}
+	s.writeJSON(w, status, res)
 }
 
 func (s *Server) handleGetProfile(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
@@ -233,7 +271,7 @@ func (s *Server) handlePatchProfile(w http.ResponseWriter, r *http.Request, p *a
 		s.writeError(w, err)
 		return
 	}
-	u, err := s.auth.UpdateProfile(r.Context(), p.UserID, p.TokenID, p.TokenKind, s.ExpectedRequestURL(r), r.Method, patch)
+	u, err := s.auth.UpdateProfile(r.Context(), p.UserID, p.TokenID, p.TokenKind, p.SignedInWithPubkey, s.ExpectedRequestURL(r), r.Method, patch)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -252,14 +290,24 @@ func (s *Server) handleListNostrKeys(w http.ResponseWriter, r *http.Request, p *
 
 func (s *Server) handleAddNostrKey(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
 	var req struct {
-		Label string      `json:"label"`
-		Event nostr.Event `json:"event"`
+		Label           string       `json:"label"`
+		Event           nostr.Event  `json:"event"`
+		CurrentPassword *string      `json:"current_password"`
+		AuthEvent       *nostr.Event `json:"auth_event"`
 	}
 	if err := decodeJSON(body, &req); err != nil {
 		s.writeError(w, err)
 		return
 	}
-	k, err := s.auth.AddNostrKey(r.Context(), p.UserID, &req.Event, s.ExpectedRequestURL(r), r.Method, req.Label)
+	stepUp := auth.StepUpProof{
+		TokenKind:       p.TokenKind,
+		ActorPubkey:     p.SignedInWithPubkey,
+		CurrentPassword: req.CurrentPassword,
+		AuthEvent:       req.AuthEvent,
+		ExpectedURL:     s.ExpectedRequestURL(r),
+		ExpectedMethod:  r.Method,
+	}
+	k, err := s.auth.AddNostrKeyWithStepUp(r.Context(), p.UserID, &req.Event, s.ExpectedRequestURL(r), r.Method, req.Label, stepUp)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -267,9 +315,32 @@ func (s *Server) handleAddNostrKey(w http.ResponseWriter, r *http.Request, p *au
 	s.writeJSON(w, http.StatusCreated, k)
 }
 
-func (s *Server) handleRemoveNostrKey(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
+func (s *Server) handleRemoveNostrKey(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
 	pk := r.PathValue("pubkey")
-	if err := s.auth.RemoveNostrKey(r.Context(), p.UserID, pk); err != nil {
+	var req struct {
+		CurrentPassword *string      `json:"current_password"`
+		AuthEvent       *nostr.Event `json:"auth_event"`
+	}
+	if len(strings.TrimSpace(string(body))) > 0 {
+		if err := decodeJSON(body, &req); err != nil {
+			s.writeError(w, err)
+			return
+		}
+	}
+	if req.CurrentPassword == nil {
+		if hdrPW := r.Header.Get("X-Current-Password"); hdrPW != "" {
+			req.CurrentPassword = &hdrPW
+		}
+	}
+	stepUp := auth.StepUpProof{
+		TokenKind:       p.TokenKind,
+		ActorPubkey:     p.SignedInWithPubkey,
+		CurrentPassword: req.CurrentPassword,
+		AuthEvent:       req.AuthEvent,
+		ExpectedURL:     s.ExpectedRequestURL(r),
+		ExpectedMethod:  r.Method,
+	}
+	if err := s.auth.RemoveNostrKeyWithStepUp(r.Context(), p.UserID, pk, stepUp); err != nil {
 		s.writeError(w, err)
 		return
 	}

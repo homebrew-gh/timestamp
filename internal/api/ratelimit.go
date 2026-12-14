@@ -11,10 +11,15 @@ import (
 
 var ErrRateLimited = errors.New("rate limit exceeded")
 
+const (
+	rateLimiterMaxKeys       = 32768
+	rateLimiterSweepInterval = 10 * time.Second
+)
+
 type rateLimiter struct {
-	mu      sync.Mutex
-	buckets map[string][]time.Time
-	ops     int
+	mu        sync.Mutex
+	buckets   map[string][]time.Time
+	lastSweep time.Time
 }
 
 func newRateLimiter() *rateLimiter {
@@ -23,8 +28,15 @@ func newRateLimiter() *rateLimiter {
 
 // Allow checks and records an event under key within window using a sliding window.
 func (rl *rateLimiter) Allow(key string, now time.Time, limit int, window time.Duration) bool {
+	_, ok := rl.Reserve(key, now, limit, window)
+	return ok
+}
+
+// Reserve atomically checks limit and records a reservation timestamp in one critical
+// section so concurrent callers cannot overshoot limit (INVARIANTS.md Rule 17 / R3-N12).
+func (rl *rateLimiter) Reserve(key string, now time.Time, limit int, window time.Duration) (time.Time, bool) {
 	if limit <= 0 {
-		return true
+		return time.Time{}, true
 	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
@@ -33,11 +45,37 @@ func (rl *rateLimiter) Allow(key string, now time.Time, limit int, window time.D
 	kept := rl.pruneKeyLocked(key, now.Add(-window))
 	if len(kept) >= limit {
 		rl.buckets[key] = kept
-		return false
+		return time.Time{}, false
 	}
 	kept = append(kept, now)
 	rl.buckets[key] = kept
-	return true
+	rl.capBucketsLocked(key)
+	return now, true
+}
+
+// Release removes a single matching reservation timestamp previously returned by Reserve
+// (used when a credential check succeeds or aborts with 503 ErrServiceBusy).
+func (rl *rateLimiter) Release(key string, token time.Time) {
+	if token.IsZero() {
+		return
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	arr := rl.buckets[key]
+	if len(arr) == 0 {
+		return
+	}
+	for i := len(arr) - 1; i >= 0; i-- {
+		if arr[i].Equal(token) {
+			arr = append(arr[:i], arr[i+1:]...)
+			break
+		}
+	}
+	if len(arr) == 0 {
+		delete(rl.buckets, key)
+	} else {
+		rl.buckets[key] = arr
+	}
 }
 
 // Check returns true if key currently has fewer than limit events inside window,
@@ -68,6 +106,7 @@ func (rl *rateLimiter) Record(key string, now time.Time, window time.Duration) {
 	kept := rl.pruneKeyLocked(key, now.Add(-window))
 	kept = append(kept, now)
 	rl.buckets[key] = kept
+	rl.capBucketsLocked(key)
 }
 
 // Sweep removes all empty/expired buckets relative to now-window.
@@ -99,14 +138,35 @@ func (rl *rateLimiter) pruneKeyLocked(key string, cutoff time.Time) []time.Time 
 }
 
 func (rl *rateLimiter) maybeSweepLocked(now time.Time, window time.Duration) {
-	rl.ops++
-	if rl.ops >= 256 || len(rl.buckets) > 1024 {
-		rl.ops = 0
+	if rl.lastSweep.IsZero() {
+		rl.lastSweep = now
+		return
+	}
+	// Sweep only on a timer (never scanning large maps on every request: R3-N13).
+	if now.Sub(rl.lastSweep) >= rateLimiterSweepInterval {
 		rl.sweepLocked(now, window)
 	}
 }
 
+func (rl *rateLimiter) capBucketsLocked(keepKey string) {
+	if len(rl.buckets) <= rateLimiterMaxKeys {
+		return
+	}
+	removed := 0
+	for k := range rl.buckets {
+		if k == keepKey {
+			continue
+		}
+		delete(rl.buckets, k)
+		removed++
+		if len(rl.buckets) <= rateLimiterMaxKeys || removed >= 8 {
+			break
+		}
+	}
+}
+
 func (rl *rateLimiter) sweepLocked(now time.Time, window time.Duration) {
+	rl.lastSweep = now
 	cutoff := now.Add(-window)
 	for k := range rl.buckets {
 		kept := rl.pruneKeyLocked(k, cutoff)
@@ -168,6 +228,21 @@ func parsePeerIP(r *http.Request) net.IP {
 	return net.ParseIP(host)
 }
 
+func normalizeClientIP(ip net.IP) string {
+	if ip == nil {
+		return "unknown"
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	// Group IPv6 addresses by /64 prefix to prevent single-host /64 rotation (R3-N12).
+	v6 := ip.To16()
+	if v6 == nil {
+		return ip.String()
+	}
+	return v6.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
 // isTrustedProxyRequest returns true only when trustProxy is set and r.RemoteAddr
 // matches a configured trusted proxy CIDR.
 func isTrustedProxyRequest(r *http.Request, trustProxy bool, trusted []*net.IPNet) bool {
@@ -178,25 +253,29 @@ func isTrustedProxyRequest(r *http.Request, trustProxy bool, trusted []*net.IPNe
 }
 
 // clientIPFromRequest extracts the real client IP cleanly: forwarded headers are
-// ignored unless r.RemoteAddr is inside trusted, and X-Forwarded-For is scanned
-// from RIGHT to LEFT returning the right-most IP not in trusted (Must-Fix B10).
+// ignored unless r.RemoteAddr is inside trusted, ALL X-Forwarded-For header lines
+// are joined and scanned right-to-left (R3-N13), and IPv6 addresses are grouped by /64 (R3-N12).
 func clientIPFromRequest(r *http.Request, trustProxy bool, trusted []*net.IPNet) string {
 	peerIP := parsePeerIP(r)
 	if isTrustedProxyRequest(r, trustProxy, trusted) {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			parts := strings.Split(xff, ",")
-			for i := len(parts) - 1; i >= 0; i-- {
-				cand := strings.TrimSpace(parts[i])
-				if ip := net.ParseIP(cand); ip != nil {
-					if !ipInNets(ip, trusted) {
-						return ip.String()
-					}
+		var parts []string
+		for _, line := range r.Header.Values("X-Forwarded-For") {
+			for _, p := range strings.Split(line, ",") {
+				if trimmed := strings.TrimSpace(p); trimmed != "" {
+					parts = append(parts, trimmed)
+				}
+			}
+		}
+		for i := len(parts) - 1; i >= 0; i-- {
+			if ip := net.ParseIP(parts[i]); ip != nil {
+				if !ipInNets(ip, trusted) {
+					return normalizeClientIP(ip)
 				}
 			}
 		}
 	}
 	if peerIP != nil {
-		return peerIP.String()
+		return normalizeClientIP(peerIP)
 	}
 	if r.RemoteAddr != "" {
 		return r.RemoteAddr

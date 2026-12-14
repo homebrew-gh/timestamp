@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,16 @@ import (
 )
 
 const MaxSupportedSchemaVersion = 1
+
+var (
+	// ErrUnknownVisibility indicates an entry.json is parseable and has valid identity
+	// but uses an unrecognized visibility value; callers must leave it on disk and
+	// skip indexing/exporting it for privacy safety (Rule 9 / R3-N1).
+	ErrUnknownVisibility = errors.New("unknown visibility")
+	// ErrCorruptIdentity indicates an entry.json lacks required core identity fields
+	// (id, archive_id, owner_username, date_about.date_sort) and may be quarantined.
+	ErrCorruptIdentity = errors.New("missing or invalid entry identity")
+)
 
 var (
 	validEntryTypes = map[string]bool{"text": true, "audio": true, "video": true, "photo": true}
@@ -120,11 +131,13 @@ func RelSlash(baseDir, targetPath string) (string, error) {
 
 // QuarantineFile moves a corrupt or malformed file into <dataDir>/quarantine/
 // preserving its archive-relative structure so bad files are never silently lost.
+// Directory mode is 0700 and quarantined files are 0600 (R3-L-quarantine-perms).
 func QuarantineFile(dataDir, badPath string) (string, error) {
 	qDir := filepath.Join(dataDir, "quarantine")
-	if err := os.MkdirAll(qDir, 0o755); err != nil {
+	if err := os.MkdirAll(qDir, 0o700); err != nil {
 		return "", err
 	}
+	_ = os.Chmod(qDir, 0o700)
 	rel, err := RelSlash(dataDir, badPath)
 	if err != nil || strings.HasPrefix(rel, "../") {
 		rel = filepath.Base(badPath)
@@ -134,47 +147,91 @@ func QuarantineFile(dataDir, badPath string) (string, error) {
 	if err := os.Rename(badPath, dest); err != nil {
 		return "", err
 	}
+	_ = os.Chmod(dest, 0o600)
 	return dest, nil
 }
 
 // ValidateEntryManifest checks all structural invariants, enums, dates, paths,
 // and suite refs BEFORE anything is written to disk or SQLite.
 func ValidateEntryManifest(m *EntryManifest) error {
-	return validateEntryManifest(m, false)
+	return validateEntryManifest(m, false, nil)
+}
+
+// ValidateEntryManifestForRevise validates a revised entry manifest while
+// tolerating pre-existing legacy media shapes already present on disk (e.g.,
+// 1ce2e91 manifests with nil external_ref or nil original_relpath).
+func ValidateEntryManifestForRevise(m *EntryManifest, legacyMedia []MediaManifest) error {
+	allowed := make(map[string]bool, len(legacyMedia))
+	for _, med := range legacyMedia {
+		if med.ID != "" {
+			allowed[med.ID] = true
+		}
+	}
+	return validateEntryManifest(m, false, allowed)
 }
 
 // ValidateEntryManifestForIndex validates an entry manifest for read-only indexing
-// (Rule 9: allows schema_version > MaxSupportedSchemaVersion and defaults missing
-// timezones to "UTC").
+// or export (Rule 9 / R3-N1): requires core identity and safe relative paths,
+// allows unknown schema versions, types, provenance, precisions, link refs,
+// missing timezones, and legacy media shapes, and flags unknown visibility with
+// ErrUnknownVisibility without rejecting the file as corrupt.
 func ValidateEntryManifestForIndex(m *EntryManifest) error {
-	return validateEntryManifest(m, true)
+	return validateEntryManifest(m, true, nil)
 }
 
-func validateEntryManifest(m *EntryManifest, forIndex bool) error {
+func validateEntryManifest(m *EntryManifest, forIndex bool, legacyMediaIDs map[string]bool) error {
 	if m.SchemaVersion == 0 {
 		m.SchemaVersion = 1
 	}
 	if m.SchemaVersion < 1 || (!forIndex && m.SchemaVersion > MaxSupportedSchemaVersion) {
 		return fmt.Errorf("%w: unsupported schema_version %d", ErrInvalid, m.SchemaVersion)
 	}
-	if m.ID != "" {
+	if forIndex || m.ID != "" {
 		if err := ValidateUUID(m.ID); err != nil {
+			if forIndex {
+				return fmt.Errorf("%w: id: %v", ErrCorruptIdentity, err)
+			}
 			return err
 		}
 	}
 	if err := ValidateUUID(m.ArchiveID); err != nil {
+		if forIndex {
+			return fmt.Errorf("%w: archive_id: %v", ErrCorruptIdentity, err)
+		}
 		return fmt.Errorf("%w: archive_id: %v", ErrInvalid, err)
 	}
 	if err := ValidateUsernameSafe(m.OwnerUsername); err != nil {
+		if forIndex {
+			return fmt.Errorf("%w: %v", ErrCorruptIdentity, err)
+		}
 		return err
 	}
-	if !validEntryTypes[m.Type] {
-		return fmt.Errorf("%w: invalid type %q", ErrInvalid, m.Type)
+	if err := ValidateDateYYYYMMDD(m.Times.DateAbout.DateSort); err != nil {
+		if forIndex {
+			return fmt.Errorf("%w: %v", ErrCorruptIdentity, err)
+		}
+		return err
 	}
-	if !validProvenance[m.Provenance] {
-		return fmt.Errorf("%w: invalid provenance %q", ErrInvalid, m.Provenance)
+
+	if !forIndex {
+		if !validEntryTypes[m.Type] {
+			return fmt.Errorf("%w: invalid type %q", ErrInvalid, m.Type)
+		}
+		if !validProvenance[m.Provenance] {
+			return fmt.Errorf("%w: invalid provenance %q", ErrInvalid, m.Provenance)
+		}
+	} else {
+		if strings.TrimSpace(m.Type) == "" {
+			m.Type = "text"
+		}
+		if strings.TrimSpace(m.Provenance) == "" {
+			m.Provenance = "typed"
+		}
 	}
 	if !validVisibility[m.Visibility] {
+		if forIndex {
+			return fmt.Errorf("%w: %q", ErrUnknownVisibility, m.Visibility)
+		}
 		return fmt.Errorf("%w: invalid visibility %q", ErrInvalid, m.Visibility)
 	}
 
@@ -191,30 +248,51 @@ func validateEntryManifest(m *EntryManifest, forIndex bool) error {
 		if _, err := time.LoadLocation(m.Times.RecordedTimezone); err != nil {
 			return fmt.Errorf("%w: invalid recorded_timezone %q", ErrInvalid, m.Times.RecordedTimezone)
 		}
-	} else if strings.TrimSpace(m.Times.RecordedTimezone) == "" {
-		m.Times.RecordedTimezone = "UTC"
+	} else {
+		if normRec, err := ValidateTimestampUTC(m.Times.RecordedUTC); err == nil {
+			m.Times.RecordedUTC = normRec
+		} else if strings.TrimSpace(m.Times.RecordedUTC) == "" {
+			if normRev, rErr := ValidateTimestampUTC(m.Revision.CreatedUTC); rErr == nil {
+				m.Times.RecordedUTC = normRev
+			} else {
+				m.Times.RecordedUTC = da.DateSort + "T00:00:00Z"
+			}
+		}
+		if strings.TrimSpace(m.Times.RecordedTimezone) == "" {
+			m.Times.RecordedTimezone = "UTC"
+		}
 	}
-	if err := ValidateDateYYYYMMDD(da.DateSort); err != nil {
-		return err
-	}
+
 	if da.DateStart == "" {
 		da.DateStart = da.DateSort
 	}
 	if da.DateEnd == "" {
 		da.DateEnd = da.DateSort
 	}
-	if err := ValidateDateYYYYMMDD(da.DateStart); err != nil {
-		return err
+	if !forIndex {
+		if err := ValidateDateYYYYMMDD(da.DateStart); err != nil {
+			return err
+		}
+		if err := ValidateDateYYYYMMDD(da.DateEnd); err != nil {
+			return err
+		}
+		if da.DateStart > da.DateEnd || da.DateSort < da.DateStart || da.DateSort > da.DateEnd {
+			return fmt.Errorf("%w: date_about requires date_start <= date_sort <= date_end", ErrInvalid)
+		}
+		if !validPrecisions[da.Precision] {
+			return fmt.Errorf("%w: invalid date precision %q", ErrInvalid, da.Precision)
+		}
+	} else {
+		if ValidateDateYYYYMMDD(da.DateStart) != nil || ValidateDateYYYYMMDD(da.DateEnd) != nil ||
+			da.DateStart > da.DateEnd || da.DateSort < da.DateStart || da.DateSort > da.DateEnd {
+			da.DateStart = da.DateSort
+			da.DateEnd = da.DateSort
+		}
+		if strings.TrimSpace(da.Precision) == "" {
+			da.Precision = "exact"
+		}
 	}
-	if err := ValidateDateYYYYMMDD(da.DateEnd); err != nil {
-		return err
-	}
-	if da.DateStart > da.DateEnd || da.DateSort < da.DateStart || da.DateSort > da.DateEnd {
-		return fmt.Errorf("%w: date_about requires date_start <= date_sort <= date_end", ErrInvalid)
-	}
-	if !validPrecisions[da.Precision] {
-		return fmt.Errorf("%w: invalid date precision %q", ErrInvalid, da.Precision)
-	}
+
 	if strings.TrimSpace(da.Timezone) == "" {
 		if forIndex {
 			da.Timezone = "UTC"
@@ -230,30 +308,57 @@ func validateEntryManifest(m *EntryManifest, forIndex bool) error {
 	if m.Unlock.AtUTC != nil {
 		if strings.TrimSpace(*m.Unlock.AtUTC) == "" {
 			m.Unlock.AtUTC = nil
-		} else {
-			norm, err := ValidateTimestampUTC(*m.Unlock.AtUTC)
-			if err != nil {
-				return fmt.Errorf("%w: unlock.at_utc: %v", ErrInvalid, err)
-			}
+		} else if norm, err := ValidateTimestampUTC(*m.Unlock.AtUTC); err == nil {
 			m.Unlock.AtUTC = &norm
+		} else if !forIndex {
+			return fmt.Errorf("%w: unlock.at_utc: %v", ErrInvalid, err)
 		}
 	}
 
 	if m.Encryption != nil {
-		if m.Encryption.Mode != "age-scrypt-v1" {
+		if !forIndex && m.Encryption.Mode != "age-scrypt-v1" {
 			return fmt.Errorf("%w: unsupported encryption mode %q", ErrInvalid, m.Encryption.Mode)
 		}
-		if _, err := SafeJoinInside("/__entry__", m.Encryption.PayloadRelpath); err != nil {
-			return err
+		if m.Encryption.PayloadRelpath != "" {
+			if _, err := SafeJoinInside("/__entry__", m.Encryption.PayloadRelpath); err != nil {
+				return err
+			}
 		}
 	}
 
-	for _, ln := range m.Links {
-		if err := ValidateSuiteRef(ln.Ref); err != nil {
-			return err
+	if !forIndex {
+		seenEnts := make(map[string]bool, len(m.EntityIDs))
+		for _, eid := range m.EntityIDs {
+			if seenEnts[eid] {
+				return fmt.Errorf("%w: duplicate entity_id %s", ErrInvalid, eid)
+			}
+			seenEnts[eid] = true
+		}
+		seenLinks := make(map[string]bool, len(m.Links))
+		for _, ln := range m.Links {
+			if err := ValidateSuiteRef(ln.Ref); err != nil {
+				return err
+			}
+			rel := ln.Relation
+			if rel == "" {
+				rel = "related"
+			}
+			k := ln.Ref + "\x00" + rel
+			if seenLinks[k] {
+				return fmt.Errorf("%w: duplicate link (%s, %s)", ErrInvalid, ln.Ref, rel)
+			}
+			seenLinks[k] = true
 		}
 	}
 	for _, med := range m.Media {
+		if med.OriginalRelpath != nil && strings.TrimSpace(*med.OriginalRelpath) != "" {
+			if _, err := SafeJoinInside("/__entry__", *med.OriginalRelpath); err != nil {
+				return err
+			}
+		}
+		if forIndex || legacyMediaIDs[med.ID] {
+			continue
+		}
 		if err := ValidateUUID(med.ID); err != nil {
 			return err
 		}
@@ -264,11 +369,6 @@ func validateEntryManifest(m *EntryManifest, forIndex bool) error {
 		case "local", "immich", "nas", "gdrive":
 		default:
 			return fmt.Errorf("%w: invalid media origin %q", ErrInvalid, med.Origin)
-		}
-		if med.OriginalRelpath != nil {
-			if _, err := SafeJoinInside("/__entry__", *med.OriginalRelpath); err != nil {
-				return err
-			}
 		}
 		if med.Origin == "local" {
 			if med.OriginalRelpath == nil || strings.TrimSpace(*med.OriginalRelpath) == "" {
@@ -319,12 +419,18 @@ func ValidateEntityInput(kind, visibility string, birth, death *FuzzyDate, links
 			if err := ValidateDateYYYYMMDD(*fd.End); err != nil {
 				return err
 			}
+			if *fd.Sort > *fd.End {
+				return fmt.Errorf("%w: 'before' precision requires date_sort <= date_end", ErrInvalid)
+			}
 		case "after":
 			if fd.Start == nil || fd.End != nil {
 				return fmt.Errorf("%w: 'after' precision requires only date_start", ErrInvalid)
 			}
 			if err := ValidateDateYYYYMMDD(*fd.Start); err != nil {
 				return err
+			}
+			if *fd.Sort < *fd.Start {
+				return fmt.Errorf("%w: 'after' precision requires date_sort >= date_start", ErrInvalid)
 			}
 		default:
 			if fd.Start == nil || fd.End == nil {
@@ -335,6 +441,9 @@ func ValidateEntityInput(kind, visibility string, birth, death *FuzzyDate, links
 			}
 			if err := ValidateDateYYYYMMDD(*fd.End); err != nil {
 				return err
+			}
+			if *fd.Start > *fd.End || *fd.Sort < *fd.Start || *fd.Sort > *fd.End {
+				return fmt.Errorf("%w: fuzzy date requires date_start <= date_sort <= date_end", ErrInvalid)
 			}
 		}
 	}

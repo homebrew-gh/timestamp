@@ -110,9 +110,10 @@ func readEntitiesFileWithRaw(path string) (EntitiesFile, map[string]any, error) 
 
 func writeEntitiesFilePreservingUnknown(path string, curRaw map[string]any, ef EntitiesFile) error {
 	out, err := mergeStructOverRaw(curRaw, ef, nil, nil, map[string][]string{
-		"entities":      {"id"},
-		"entity_links":  {"id"},
-		"shared_events": {"id"},
+		"entities":       {"id"},
+		"entity_links":   {"id"},
+		"entity_same_as": {"entity_id+same_as_entity_id"},
+		"shared_events":  {"id"},
 	})
 	if err != nil {
 		return err

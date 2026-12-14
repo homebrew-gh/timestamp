@@ -19,19 +19,19 @@ import (
 )
 
 type createEntryPayload struct {
-	Type           string                `json:"type"`
-	Provenance     string                `json:"provenance"`
-	AuthorEntityID *string               `json:"author_entity_id"`
-	Visibility     string                `json:"visibility"`
-	Unlock         archive.UnlockInfo    `json:"unlock"`
-	Times          archive.TimesInfo     `json:"times"`
-	Title          *string               `json:"title"`
-	Body           *string               `json:"body"`
-	Caption        *string               `json:"caption"`
-	Location       archive.LocationInfo  `json:"location"`
-	Tags           []string              `json:"tags"`
-	EntityIDs      []string              `json:"entity_ids"`
-	SharedEventID  *string               `json:"shared_event_id"`
+	Type           string                  `json:"type"`
+	Provenance     string                  `json:"provenance"`
+	AuthorEntityID *string                 `json:"author_entity_id"`
+	Visibility     string                  `json:"visibility"`
+	Unlock         archive.UnlockInfo      `json:"unlock"`
+	Times          archive.TimesInfo       `json:"times"`
+	Title          *string                 `json:"title"`
+	Body           *string                 `json:"body"`
+	Caption        *string                 `json:"caption"`
+	Location       archive.LocationInfo    `json:"location"`
+	Tags           []string                `json:"tags"`
+	EntityIDs      []string                `json:"entity_ids"`
+	SharedEventID  *string                 `json:"shared_event_id"`
 	Links          []archive.RecordLink    `json:"links"`
 	Sources        []archive.SourceRef     `json:"sources"`
 	Media          []archive.MediaManifest `json:"media"`
@@ -240,11 +240,14 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 	if req.Times.DateAbout.Precision == "" {
 		req.Times.DateAbout.Precision = "exact"
 	}
+	if !isValidEntryVisibility(req.Visibility) {
+		return archive.EntryManifest{}, archive.EntryState{}, "", fmt.Errorf("%w: invalid visibility %q", auth.ErrValidation, req.Visibility)
+	}
 	if !p.AllowsVisibility(req.Visibility) {
 		return archive.EntryManifest{}, archive.EntryState{}, "", auth.ErrForbidden
 	}
 
-	if err := s.validateEntryRefs(ctx, acc.ArchiveID, p.UserID, req.Visibility, req.AuthorEntityID, req.EntityIDs, req.SharedEventID); err != nil {
+	if err := s.validateEntryRefs(ctx, acc.ArchiveID, p.UserID, p.AllowsVisibility("private"), req.Visibility, req.AuthorEntityID, req.EntityIDs, req.SharedEventID); err != nil {
 		return archive.EntryManifest{}, archive.EntryState{}, "", err
 	}
 
@@ -285,14 +288,14 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 		Extensions:     req.Extensions,
 	}
 
-	// Idempotent external_id retry check per SCHEMA.md §2 scoped strictly to caller (Must-Fix A4).
+	// Idempotent external_id retry check per SCHEMA.md §2 scoped strictly to caller & visibility (A4 / N10).
 	if m.ExternalID != nil && *m.ExternalID != "" {
 		var existingRelpath, existingVis string
 		err := s.db.QueryRowContext(ctx,
 			`SELECT manifest_relpath, visibility
 			   FROM entries
-			  WHERE archive_id = ? AND owner_user_id = ? AND external_id = ? AND deleted_utc IS NULL`,
-			acc.ArchiveID, p.UserID, *m.ExternalID,
+			  WHERE archive_id = ? AND owner_user_id = ? AND visibility = ? AND external_id = ? AND deleted_utc IS NULL`,
+			acc.ArchiveID, p.UserID, m.Visibility, *m.ExternalID,
 		).Scan(&existingRelpath, &existingVis)
 		if err == nil {
 			if !p.AllowsVisibility(existingVis) {
@@ -312,7 +315,7 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 	seenMedia := make(map[string]bool, len(req.Media))
 	for _, med := range req.Media {
 		if seenMedia[med.ID] {
-			return archive.EntryManifest{}, archive.EntryState{}, "", fmt.Errorf("%w: duplicate media ID %s in entry", archive.ErrConflict, med.ID)
+			return archive.EntryManifest{}, archive.EntryState{}, "", fmt.Errorf("%w: duplicate media ID %s in entry", auth.ErrConflict, med.ID)
 		}
 		seenMedia[med.ID] = true
 		var cnt int
@@ -320,7 +323,7 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 			return archive.EntryManifest{}, archive.EntryState{}, "", err
 		}
 		if cnt > 0 {
-			return archive.EntryManifest{}, archive.EntryState{}, "", fmt.Errorf("%w: media ID %s already exists", archive.ErrConflict, med.ID)
+			return archive.EntryManifest{}, archive.EntryState{}, "", fmt.Errorf("%w: media ID %s already exists", auth.ErrConflict, med.ID)
 		}
 	}
 
@@ -471,6 +474,10 @@ func (s *Server) loadVisibleEntry(ctx context.Context, archiveID, entryID string
 	if deletedOnly {
 		mode = "deleted"
 	}
+	return s.loadVisibleEntryMode(ctx, archiveID, entryID, p, mode)
+}
+
+func (s *Server) loadVisibleEntryMode(ctx context.Context, archiveID, entryID string, p *auth.Principal, mode string) (visibleEntryMeta, error) {
 	nowStr := s.now().Format(time.RFC3339)
 	visCond, visArgs := visibleEntryAccessWhere("e", p, nowStr, "all", mode)
 	var meta visibleEntryMeta
@@ -558,6 +565,9 @@ func (s *Server) reviseEntryCore(
 			}
 		}
 	}
+	if !isValidEntryVisibility(next.Visibility) {
+		return archive.EntryManifest{}, fmt.Errorf("%w: invalid visibility %q", auth.ErrValidation, next.Visibility)
+	}
 	if !p.AllowsVisibility(next.Visibility) {
 		return archive.EntryManifest{}, auth.ErrForbidden
 	}
@@ -565,7 +575,7 @@ func (s *Server) reviseEntryCore(
 	if !isNarrowerOrSameVisibility(meta.Visibility, next.Visibility) {
 		return archive.EntryManifest{}, fmt.Errorf("%w: widening visibility requires POST /share", auth.ErrValidation)
 	}
-	if err := s.validateEntryRefs(ctx, acc.ArchiveID, p.UserID, next.Visibility, next.AuthorEntityID, next.EntityIDs, next.SharedEventID); err != nil {
+	if err := s.validateEntryRefs(ctx, acc.ArchiveID, p.UserID, p.AllowsVisibility("private"), next.Visibility, next.AuthorEntityID, next.EntityIDs, next.SharedEventID); err != nil {
 		return archive.EntryManifest{}, err
 	}
 	nowStr := s.now().Format(time.RFC3339)
@@ -670,9 +680,14 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, auth.ErrForbidden)
 		return
 	}
+	hard := r.URL.Query().Get("hard") == "true"
+	lookupMode := "active"
+	if hard {
+		lookupMode = "any"
+	}
 	entryID := r.PathValue("id")
 	defer s.locker.Lock(entryID)()
-	meta, err := s.loadVisibleEntry(r.Context(), acc.ArchiveID, entryID, p, false)
+	meta, err := s.loadVisibleEntryMode(r.Context(), acc.ArchiveID, entryID, p, lookupMode)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -686,7 +701,6 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request, p *au
 	entryDir := filepath.Dir(absManifest)
 	nowStr := s.now().Format(time.RFC3339)
 
-	hard := r.URL.Query().Get("hard") == "true"
 	if hard {
 		// Atomic hard delete: move out of indexed tree to .trash-<id> before DB commit,
 		// remove any drafts targeting this entry, commit, then delete trashDir.
@@ -752,7 +766,15 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request, p *au
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Soft delete: mark deleted_utc in entry.state.json + SQLite, remove from FTS5.
+	// Soft delete: mark deleted_utc in entry.state.json + SQLite, remove from FTS5,
+	// rolling back entry.state.json if the DB commit fails (R3-N9 sibling).
+	var origDeletedUTC *string
+	if rawSt, rErr := os.ReadFile(filepath.Join(entryDir, "entry.state.json")); rErr == nil {
+		var curSt archive.EntryState
+		if json.Unmarshal(rawSt, &curSt) == nil {
+			origDeletedUTC = curSt.DeletedUTC
+		}
+	}
 	if err := archive.UpdateEntryStateAtomic(nil, entryDir, entryID, func(st *archive.EntryState) error {
 		st.DeletedUTC = &nowStr
 		return nil
@@ -760,6 +782,15 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, err)
 		return
 	}
+	softCommitted := false
+	defer func() {
+		if !softCommitted {
+			_ = archive.UpdateEntryStateAtomic(nil, entryDir, entryID, func(st *archive.EntryState) error {
+				st.DeletedUTC = origDeletedUTC
+				return nil
+			})
+		}
+	}()
 	seq, err := db.NextChangeSeq(r.Context(), tx)
 	if err != nil {
 		s.writeError(w, err)
@@ -780,6 +811,7 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, err)
 		return
 	}
+	softCommitted = true
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -796,12 +828,13 @@ func (s *Server) handleRestoreEntry(w http.ResponseWriter, r *http.Request, p *a
 	entryID := r.PathValue("id")
 	defer s.locker.Lock(entryID)()
 	var meta visibleEntryMeta
+	var dbDeletedUTC sql.NullString
 	err = s.db.QueryRowContext(r.Context(),
-		`SELECT manifest_relpath, owner_user_id, visibility, current_revision, manifest_sha256
+		`SELECT manifest_relpath, owner_user_id, visibility, current_revision, manifest_sha256, deleted_utc
 		   FROM entries
 		  WHERE archive_id = ? AND id = ? AND deleted_utc IS NOT NULL`,
 		acc.ArchiveID, entryID,
-	).Scan(&meta.Relpath, &meta.OwnerUID, &meta.Visibility, &meta.CurrentRev, &meta.SHA256)
+	).Scan(&meta.Relpath, &meta.OwnerUID, &meta.Visibility, &meta.CurrentRev, &meta.SHA256, &dbDeletedUTC)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, auth.ErrNotFound)
 		return
@@ -825,7 +858,39 @@ func (s *Server) handleRestoreEntry(w http.ResponseWriter, r *http.Request, p *a
 		return
 	}
 	var m archive.EntryManifest
-	_ = archive.DecodeJSONUseNumber(rawM, &m)
+	if err := archive.DecodeJSONUseNumber(rawM, &m); err != nil {
+		s.writeError(w, err)
+		return
+	}
+
+	// R3-N9: pre-check external_id uniqueness BEFORE modifying entry.state.json on disk.
+	if m.ExternalID != nil && *m.ExternalID != "" {
+		var dup int
+		if qErr := s.db.QueryRowContext(r.Context(),
+			`SELECT COUNT(*) FROM entries
+			  WHERE archive_id = ? AND owner_user_id = ? AND visibility = ? AND external_id = ? AND deleted_utc IS NULL AND id != ?`,
+			acc.ArchiveID, meta.OwnerUID, meta.Visibility, *m.ExternalID, entryID,
+		).Scan(&dup); qErr != nil {
+			s.writeError(w, qErr)
+			return
+		} else if dup > 0 {
+			s.writeError(w, fmt.Errorf("%w: active entry with external_id %q already exists", auth.ErrConflict, *m.ExternalID))
+			return
+		}
+	}
+
+	var origDeletedUTC *string
+	if dbDeletedUTC.Valid {
+		v := dbDeletedUTC.String
+		origDeletedUTC = &v
+	}
+	if rawSt, rErr := os.ReadFile(filepath.Join(entryDir, "entry.state.json")); rErr == nil {
+		var curSt archive.EntryState
+		if json.Unmarshal(rawSt, &curSt) == nil && curSt.DeletedUTC != nil {
+			origDeletedUTC = curSt.DeletedUTC
+		}
+	}
+
 	if err := archive.UpdateEntryStateAtomic(nil, entryDir, entryID, func(st *archive.EntryState) error {
 		st.DeletedUTC = nil
 		return nil
@@ -833,6 +898,16 @@ func (s *Server) handleRestoreEntry(w http.ResponseWriter, r *http.Request, p *a
 		s.writeError(w, err)
 		return
 	}
+	restoreCommitted := false
+	defer func() {
+		if !restoreCommitted {
+			_ = archive.UpdateEntryStateAtomic(nil, entryDir, entryID, func(st *archive.EntryState) error {
+				st.DeletedUTC = origDeletedUTC
+				return nil
+			})
+		}
+	}()
+
 	var st archive.EntryState
 	if rawSt, err := os.ReadFile(filepath.Join(entryDir, "entry.state.json")); err == nil {
 		_ = json.Unmarshal(rawSt, &st)
@@ -852,6 +927,7 @@ func (s *Server) handleRestoreEntry(w http.ResponseWriter, r *http.Request, p *a
 		s.writeError(w, err)
 		return
 	}
+	restoreCommitted = true
 	s.writeJSON(w, http.StatusOK, map[string]any{"status": "restored", "id": entryID})
 }
 
@@ -876,6 +952,10 @@ func (s *Server) handleShareEntry(w http.ResponseWriter, r *http.Request, p *aut
 	}
 	if req.Visibility == "" {
 		req.Visibility = "family"
+	}
+	if req.Visibility != "family" && req.Visibility != "public" {
+		s.writeError(w, fmt.Errorf("%w: share visibility must be family or public", auth.ErrValidation))
+		return
 	}
 	if !p.AllowsVisibility(req.Visibility) {
 		s.writeError(w, auth.ErrForbidden)
@@ -1048,11 +1128,11 @@ func (s *Server) indexEntryInTx(
 
 func (s *Server) applyEntryPatch(next *archive.EntryManifest, body []byte, rawFields map[string]json.RawMessage) error {
 	var p struct {
-		Type           *string               `json:"type"`
-		Provenance     *string               `json:"provenance"`
-		AuthorEntityID *string               `json:"author_entity_id"`
-		Visibility     *string               `json:"visibility"`
-		Unlock         *archive.UnlockInfo   `json:"unlock"`
+		Type           *string             `json:"type"`
+		Provenance     *string             `json:"provenance"`
+		AuthorEntityID *string             `json:"author_entity_id"`
+		Visibility     *string             `json:"visibility"`
+		Unlock         *archive.UnlockInfo `json:"unlock"`
 		Times          *struct {
 			RecordedUTC      *string `json:"recorded_utc"`
 			RecordedTimezone *string `json:"recorded_timezone"`
@@ -1171,7 +1251,7 @@ func (s *Server) applyEntryPatch(next *archive.EntryManifest, body []byte, rawFi
 	return nil
 }
 
-func (s *Server) validateEntryRefs(ctx context.Context, archiveID, userID, entryVis string, authorEntID *string, entityIDs []string, sharedEventID *string) error {
+func (s *Server) validateEntryRefs(ctx context.Context, archiveID, userID string, allowPriv bool, entryVis string, authorEntID *string, entityIDs []string, sharedEventID *string) error {
 	allEnts := make([]string, 0, len(entityIDs)+1)
 	if authorEntID != nil && *authorEntID != "" {
 		allEnts = append(allEnts, *authorEntID)
@@ -1188,7 +1268,7 @@ func (s *Server) validateEntryRefs(ctx context.Context, archiveID, userID, entry
 			return err
 		}
 		if vis == "private" {
-			if owner.String != userID {
+			if !allowPriv || owner.String != userID {
 				return fmt.Errorf("%w: unknown entity %s", auth.ErrValidation, eid)
 			}
 			if entryVis == "family" || entryVis == "public" {
@@ -1207,7 +1287,7 @@ func (s *Server) validateEntryRefs(ctx context.Context, archiveID, userID, entry
 			return err
 		}
 		if vis == "private" {
-			if owner.String != userID {
+			if !allowPriv || owner.String != userID {
 				return fmt.Errorf("%w: unknown shared_event %s", auth.ErrValidation, *sharedEventID)
 			}
 			if entryVis == "family" || entryVis == "public" {
@@ -1216,6 +1296,10 @@ func (s *Server) validateEntryRefs(ctx context.Context, archiveID, userID, entry
 		}
 	}
 	return nil
+}
+
+func isValidEntryVisibility(v string) bool {
+	return v == "private" || v == "family" || v == "after_death" || v == "public"
 }
 
 func (s *Server) isRefArchiveVisible(ctx context.Context, archiveID, ref string) bool {

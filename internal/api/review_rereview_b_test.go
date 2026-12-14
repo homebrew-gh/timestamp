@@ -59,22 +59,31 @@ func TestRereviewB1_NostrOnlyRequiresFreshNIP98ToSetPassword(t *testing.T) {
 }
 
 func TestRereviewB2_EmailChangePendingNoSquatting(t *testing.T) {
-	_, _, ts, sess := setupReviewServer(t)
+	_, h, ts, sess := setupReviewServer(t)
 	client := ts.Client()
 	alexTok := inviteAlexToFamily(t, client, ts.URL, sess.Token)
 
-	// Invite bob@example.com; before Bob accepts, Mallory (Alex) changes email to bob@example.com.
+	// Invite bob@example.com; Mallory (Alex) attempts to change email to bob@example.com:
+	// refused without step-up (403) and refused until SMTP verification exists (400).
 	cInv, invRes := doJSON(t, client, "POST", ts.URL+"/api/v1/archives/family/invitations", sess.Token, map[string]any{
 		"role": "contributor", "email": "bob@example.com",
 	})
 	if cInv != 201 {
 		t.Fatalf("invite bob: %d", cInv)
 	}
-	cPatch, _ := doJSON(t, client, "PATCH", ts.URL+"/api/v1/me/profile", alexTok, map[string]any{
+	if cNoStep, _ := doJSON(t, client, "PATCH", ts.URL+"/api/v1/me/profile", alexTok, map[string]any{
 		"email": "bob@example.com",
-	})
-	if cPatch != 200 {
-		t.Fatalf("alex email update: %d", cPatch)
+	}); cNoStep != 403 {
+		t.Fatalf("expected 403 without step-up, got %d", cNoStep)
+	}
+	if cPatch, _ := doJSON(t, client, "PATCH", ts.URL+"/api/v1/me/profile", alexTok, map[string]any{
+		"email": "bob@example.com", "current_password": "alex-secret-pass",
+	}); cPatch != 400 {
+		t.Fatalf("expected 400 refusing unverifiable email change (R3-N15), got %d", cPatch)
+	}
+	// Even if an unverified users.email row exists from pre-upgrade state, it must never block Bob!
+	if _, err := h.db.(*sql.DB).Exec(`UPDATE users SET email = 'bob@example.com', email_verified_utc = NULL WHERE username = 'alex'`); err != nil {
+		t.Fatalf("seed unverified email row: %v", err)
 	}
 
 	// Bob MUST still be able to accept his invitation with his own password cleanly (201)!
@@ -82,7 +91,7 @@ func TestRereviewB2_EmailChangePendingNoSquatting(t *testing.T) {
 		"token": invRes["token"].(string), "username": "bob", "display_name": "Bob", "password": "bobs-password-999",
 	})
 	if cAcc != 201 {
-		t.Fatalf("Bob blocked by Alex email squatting! got %d (%+v)", cAcc, accRes)
+		t.Fatalf("Bob blocked by Alex unverified email! got %d (%+v)", cAcc, accRes)
 	}
 }
 

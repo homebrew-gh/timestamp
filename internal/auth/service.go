@@ -83,9 +83,9 @@ func (s *Service) WithClock(fn func() time.Time) {
 
 // SessionResult is returned after a successful login or account acceptance.
 type SessionResult struct {
-	Token     string     `json:"token"`
-	ExpiresAt *string    `json:"expires_utc,omitempty"`
-	User      UserView   `json:"user"`
+	Token     string   `json:"token"`
+	ExpiresAt *string  `json:"expires_utc,omitempty"`
+	User      UserView `json:"user"`
 }
 
 // JoinedArchive reports an archive membership auto-accepted during sign-in.
@@ -153,11 +153,25 @@ type TokenView struct {
 	Token               string   `json:"token,omitempty"`
 }
 
-// AcceptInviteResult includes account/session info plus archive membership to sync to archive.json.
+// AcceptInviteResult includes account/user info, optional session info (only when
+// authenticating anonymously, never when accepting as an already signed-in caller),
+// plus archive membership to sync to archive.json.
 type AcceptInviteResult struct {
-	Session   SessionResult `json:"session"`
-	ArchiveID string        `json:"archive_id"`
-	Role      string        `json:"role"`
+	Session   *SessionResult `json:"session,omitempty"`
+	User      UserView       `json:"user"`
+	ArchiveID string         `json:"archive_id"`
+	Role      string         `json:"role"`
+}
+
+// StepUpProof carries fresh proof from an existing credential required for
+// credential-mutating operations (INVARIANTS.md Rule 14 / R3-N5).
+type StepUpProof struct {
+	TokenKind       string
+	ActorPubkey     *string
+	CurrentPassword *string
+	AuthEvent       *nostr.Event
+	ExpectedURL     string
+	ExpectedMethod  string
 }
 
 // ValidateUsername enforces safe plain-folder usernames ([a-z0-9][a-z0-9._-]{0,31}).
@@ -314,7 +328,7 @@ func (s *Service) LoginPassword(ctx context.Context, identifier, password string
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, username, display_name, email, email_reset_allowed, status, role, password_hash
 		   FROM users
-		  WHERE (username = ? OR email = ?)`,
+		  WHERE (username = ? OR (email = ? AND email_verified_utc IS NOT NULL))`,
 		ident, strings.ToLower(ident),
 	).Scan(&u.ID, &u.Username, &u.DisplayName, &email, &resetAllowed, &u.Status, &u.Role, &pwHash)
 	if errors.Is(err, sql.ErrNoRows) || u.Status != "active" || !pwHash.Valid {
@@ -503,8 +517,61 @@ func (s *Service) VerifyNostrSignIn(ctx context.Context, ev *nostr.Event, expect
 	}, nil
 }
 
+func (s *Service) verifyStepUpTx(ctx context.Context, tx *sql.Tx, userID string, proof StepUpProof) error {
+	// Per-request NIP-98 caller already proved possession of an existing attached key.
+	if proof.TokenKind == "nip98" && proof.ActorPubkey != nil && *proof.ActorPubkey != "" {
+		return nil
+	}
+	if proof.AuthEvent != nil {
+		pk, verErr := VerifyNIP98Event(proof.AuthEvent, proof.ExpectedURL, proof.ExpectedMethod, nil, "", s.now(), s.replay)
+		if verErr != nil {
+			return fmt.Errorf("%w: invalid NIP-98 step-up proof", ErrForbidden)
+		}
+		var keyCount int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM user_nostr_keys WHERE user_id = ? AND pubkey = ?`,
+			userID, pk,
+		).Scan(&keyCount); err != nil {
+			return err
+		}
+		if keyCount == 0 {
+			return fmt.Errorf("%w: NIP-98 step-up key does not belong to this account", ErrForbidden)
+		}
+		return nil
+	}
+	if proof.CurrentPassword != nil && *proof.CurrentPassword != "" {
+		var curHash sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = ?`, userID).Scan(&curHash); err != nil {
+			return err
+		}
+		if !curHash.Valid || curHash.String == "" {
+			return fmt.Errorf("%w: account has no password; NIP-98 step-up from an existing key is required", ErrForbidden)
+		}
+		okPW, bErr := VerifyPasswordChecked(*proof.CurrentPassword, curHash.String)
+		if bErr != nil {
+			return bErr
+		}
+		if !okPW {
+			return fmt.Errorf("%w: valid current_password is required", ErrForbidden)
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: step-up proof required (current_password or NIP-98 from an existing key)", ErrForbidden)
+}
+
 // AddNostrKey verifies an 'add_key' NIP-98 event and attaches the new pubkey to userID.
+// HTTP callers MUST use AddNostrKeyWithStepUp so an existing credential is verified first (R3-N5).
 func (s *Service) AddNostrKey(ctx context.Context, userID string, ev *nostr.Event, expectedURL, expectedMethod, label string) (*NostrKeyView, error) {
+	return s.addNostrKey(ctx, userID, ev, expectedURL, expectedMethod, label, nil)
+}
+
+// AddNostrKeyWithStepUp enforces Rule 14 / R3-N5 step-up from an existing credential
+// before attaching a new Nostr key to userID.
+func (s *Service) AddNostrKeyWithStepUp(ctx context.Context, userID string, ev *nostr.Event, expectedURL, expectedMethod, label string, stepUp StepUpProof) (*NostrKeyView, error) {
+	return s.addNostrKey(ctx, userID, ev, expectedURL, expectedMethod, label, &stepUp)
+}
+
+func (s *Service) addNostrKey(ctx context.Context, userID string, ev *nostr.Event, expectedURL, expectedMethod, label string, stepUp *StepUpProof) (*NostrKeyView, error) {
 	ch := extractTag(ev, "challenge")
 	if ch == "" {
 		return nil, fmt.Errorf("%w: missing challenge tag", ErrUnauthorized)
@@ -524,6 +591,11 @@ func (s *Service) AddNostrKey(ctx context.Context, userID string, ev *nostr.Even
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if stepUp != nil {
+		if err := s.verifyStepUpTx(ctx, tx, userID, *stepUp); err != nil {
+			return nil, err
+		}
+	}
 	if err := consumeChallengeTx(ctx, tx, ch, "add_key", &userID, nowStr); err != nil {
 		return nil, err
 	}
@@ -570,8 +642,19 @@ func (s *Service) ListNostrKeys(ctx context.Context, userID string) ([]NostrKeyV
 }
 
 // RemoveNostrKey deletes pubkeyOrNpub from userID and revokes all sessions it started.
-// SQLite trigger trg_keep_one_signin_key rejects removing the last way into an active account.
+// HTTP callers MUST use RemoveNostrKeyWithStepUp (R3-N5).
 func (s *Service) RemoveNostrKey(ctx context.Context, userID, pubkeyOrNpub string) error {
+	return s.removeNostrKey(ctx, userID, pubkeyOrNpub, nil)
+}
+
+// RemoveNostrKeyWithStepUp enforces Rule 14 / R3-N5 step-up from an existing credential
+// before removing pubkeyOrNpub from userID, returning clean validation errors if it
+// is the account's last sign-in method (R2-C5).
+func (s *Service) RemoveNostrKeyWithStepUp(ctx context.Context, userID, pubkeyOrNpub string, stepUp StepUpProof) error {
+	return s.removeNostrKey(ctx, userID, pubkeyOrNpub, &stepUp)
+}
+
+func (s *Service) removeNostrKey(ctx context.Context, userID, pubkeyOrNpub string, stepUp *StepUpProof) error {
 	pubkey, err := NormalizePubkey(pubkeyOrNpub)
 	if err != nil {
 		return err
@@ -582,12 +665,37 @@ func (s *Service) RemoveNostrKey(ctx context.Context, userID, pubkeyOrNpub strin
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if stepUp != nil {
+		if err := s.verifyStepUpTx(ctx, tx, userID, *stepUp); err != nil {
+			return err
+		}
+	}
+
+	// Pre-check target existence and last-credential rule cleanly in Go before DELETE
+	// so raw SQLite trigger/constraint text never surfaces to callers (R2-C5).
+	var hasKey int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_nostr_keys WHERE user_id = ? AND pubkey = ?`, userID, pubkey).Scan(&hasKey); err != nil {
+		return err
+	}
+	if hasKey == 0 {
+		return ErrNotFound
+	}
+	var status string
+	var pwHash sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT status, password_hash FROM users WHERE id = ?`, userID).Scan(&status, &pwHash); err != nil {
+		return err
+	}
+	var keyCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_nostr_keys WHERE user_id = ?`, userID).Scan(&keyCount); err != nil {
+		return err
+	}
+	if status == "active" && !pwHash.Valid && keyCount <= 1 {
+		return fmt.Errorf("%w: cannot remove the last sign-in method from an active account", ErrValidation)
+	}
+
 	res, err := tx.ExecContext(ctx, `DELETE FROM user_nostr_keys WHERE user_id = ? AND pubkey = ?`, userID, pubkey)
 	if err != nil {
-		if strings.Contains(err.Error(), "last way") || strings.Contains(err.Error(), "at least one Nostr key") {
-			return fmt.Errorf("%w: %s", ErrValidation, err.Error())
-		}
-		return err
+		return fmt.Errorf("%w: cannot remove the last sign-in method from an active account", ErrValidation)
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
@@ -762,68 +870,81 @@ func (s *Service) AcceptEmailInviteWithProof(ctx context.Context, token, usernam
 		return nil, err
 	}
 
-	// If an active verified-email user already exists with this invited email, authenticate
-	// either by password, active matching session/NIP-98 caller, or fresh NIP-98 auth_event proof (C10).
-	var existingUID, existingStatus string
-	var existingHash sql.NullString
-	err = tx.QueryRowContext(ctx,
-		`SELECT id, status, password_hash FROM users WHERE email = ? AND email_verified_utc IS NOT NULL`,
-		email,
-	).Scan(&existingUID, &existingStatus, &existingHash)
+	// If the caller is already authenticated via a human session or per-request NIP-98
+	// (R3-N4, R2-C10), NEVER create a second account and NEVER mint a new session token;
+	// add membership directly to the authenticated caller.
 	var uidStr string
-	if err == nil {
-		if existingStatus != "active" {
+	if authenticatedUserID != "" {
+		var authStatus string
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM users WHERE id = ?`, authenticatedUserID).Scan(&authStatus); err != nil || authStatus != "active" {
 			return nil, ErrUnauthorized
 		}
-		authenticatedExisting := false
-		if authenticatedUserID != "" && authenticatedUserID == existingUID {
-			authenticatedExisting = true
-		} else if existingHash.Valid && password != "" {
-			okPW, bErr := VerifyPasswordChecked(password, existingHash.String)
-			if bErr != nil {
-				return nil, bErr
+		var ownerUID string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE email = ? AND email_verified_utc IS NOT NULL`, email).Scan(&ownerUID); err == nil && ownerUID != authenticatedUserID {
+			return nil, ErrForbidden
+		}
+		uidStr = authenticatedUserID
+	} else {
+		// If an active verified-email user already exists with this invited email, authenticate
+		// either by password or fresh NIP-98 auth_event proof (C10).
+		var existingUID, existingStatus string
+		var existingHash sql.NullString
+		err = tx.QueryRowContext(ctx,
+			`SELECT id, status, password_hash FROM users WHERE email = ? AND email_verified_utc IS NOT NULL`,
+			email,
+		).Scan(&existingUID, &existingStatus, &existingHash)
+		if err == nil {
+			if existingStatus != "active" {
+				return nil, ErrUnauthorized
 			}
-			authenticatedExisting = okPW
-		} else if authEvent != nil {
-			if pk, vErr := VerifyNIP98Event(authEvent, expectedURL, expectedMethod, nil, "", s.now(), s.replay); vErr == nil {
-				var kCnt int
-				if tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_nostr_keys WHERE user_id = ? AND pubkey = ?`, existingUID, pk).Scan(&kCnt) == nil && kCnt > 0 {
-					authenticatedExisting = true
+			authenticatedExisting := false
+			if existingHash.Valid && password != "" {
+				okPW, bErr := VerifyPasswordChecked(password, existingHash.String)
+				if bErr != nil {
+					return nil, bErr
+				}
+				authenticatedExisting = okPW
+			} else if authEvent != nil {
+				if pk, vErr := VerifyNIP98Event(authEvent, expectedURL, expectedMethod, nil, "", s.now(), s.replay); vErr == nil {
+					var kCnt int
+					if tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_nostr_keys WHERE user_id = ? AND pubkey = ?`, existingUID, pk).Scan(&kCnt) == nil && kCnt > 0 {
+						authenticatedExisting = true
+					}
 				}
 			}
-		}
-		if !authenticatedExisting {
-			return nil, ErrUnauthorized
-		}
-		uidStr = existingUID
-	} else if errors.Is(err, sql.ErrNoRows) {
-		if err := ValidateUsername(username); err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(displayName) == "" {
-			displayName = username
-		}
-		pwHash, err := HashPassword(password)
-		if err != nil {
-			return nil, err
-		}
-		uid, err := uuid.NewV7()
-		if err != nil {
-			return nil, err
-		}
-		uidStr = uid.String()
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO users (id, username, display_name, email, email_verified_utc, password_hash, status, role, created_utc)
-			 VALUES (?, ?, ?, ?, ?, ?, 'active', 'member', ?)`,
-			uidStr, username, displayName, email, nowStr, pwHash, nowStr,
-		); err != nil {
-			if strings.Contains(err.Error(), "UNIQUE") {
-				return nil, fmt.Errorf("%w: username or email already taken", ErrConflict)
+			if !authenticatedExisting {
+				return nil, ErrUnauthorized
 			}
+			uidStr = existingUID
+		} else if errors.Is(err, sql.ErrNoRows) {
+			if err := ValidateUsername(username); err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(displayName) == "" {
+				displayName = username
+			}
+			pwHash, err := HashPassword(password)
+			if err != nil {
+				return nil, err
+			}
+			uid, err := uuid.NewV7()
+			if err != nil {
+				return nil, err
+			}
+			uidStr = uid.String()
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO users (id, username, display_name, email, email_verified_utc, password_hash, status, role, created_utc)
+				 VALUES (?, ?, ?, ?, ?, ?, 'active', 'member', ?)`,
+				uidStr, username, displayName, email, nowStr, pwHash, nowStr,
+			); err != nil {
+				if strings.Contains(err.Error(), "UNIQUE") {
+					return nil, fmt.Errorf("%w: username or email already taken", ErrConflict)
+				}
+				return nil, err
+			}
+		} else {
 			return nil, err
 		}
-	} else {
-		return nil, err
 	}
 
 	if _, err := tx.ExecContext(ctx,
@@ -843,16 +964,21 @@ func (s *Service) AcceptEmailInviteWithProof(ctx context.Context, token, usernam
 	if err != nil {
 		return nil, err
 	}
-	expStr := s.now().Add(SessionTTL).Format(time.RFC3339)
-	tok, err := s.issueTokenTx(ctx, tx, uidStr, "session", "Email invite session", []string{"*"}, allVisibilities(), fullUserScopes(), nil, &expStr)
-	if err != nil {
-		return nil, err
+	var sess *SessionResult
+	if authenticatedUserID == "" {
+		expStr := s.now().Add(SessionTTL).Format(time.RFC3339)
+		tok, err := s.issueTokenTx(ctx, tx, uidStr, "session", "Email invite session", []string{"*"}, allVisibilities(), fullUserScopes(), nil, &expStr)
+		if err != nil {
+			return nil, err
+		}
+		sess = &SessionResult{Token: tok.Token, User: u}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return &AcceptInviteResult{
-		Session:   SessionResult{Token: tok.Token, User: u},
+		Session:   sess,
+		User:      u,
 		ArchiveID: archiveID,
 		Role:      role,
 	}, nil
@@ -957,7 +1083,8 @@ func (s *Service) AcceptNpubInvite(ctx context.Context, signupTicket, username, 
 		return nil, err
 	}
 	return &AcceptInviteResult{
-		Session:   SessionResult{Token: tok.Token, User: u},
+		Session:   &SessionResult{Token: tok.Token, User: u},
+		User:      u,
 		ArchiveID: archiveID,
 		Role:      role,
 	}, nil
@@ -988,13 +1115,27 @@ type ProfilePatch struct {
 	AuthEvent         *nostr.Event `json:"auth_event"`
 }
 
-// UpdateProfile applies allowed profile changes while enforcing sign-in safety triggers.
-func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID, tokenKind, expectedURL, expectedMethod string, p ProfilePatch) (*UserView, error) {
+// UpdateProfile applies allowed profile changes while enforcing Rule 14 step-up and sign-in safety.
+func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID, tokenKind string, actorPubkey *string, expectedURL, expectedMethod string, p ProfilePatch) (*UserView, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	needsCredStepUp := p.Email != nil || p.RemovePassword || p.Password != nil
+	if needsCredStepUp {
+		if err := s.verifyStepUpTx(ctx, tx, userID, StepUpProof{
+			TokenKind:       tokenKind,
+			ActorPubkey:     actorPubkey,
+			CurrentPassword: p.CurrentPassword,
+			AuthEvent:       p.AuthEvent,
+			ExpectedURL:     expectedURL,
+			ExpectedMethod:  expectedMethod,
+		}); err != nil {
+			return nil, err
+		}
+	}
 
 	if p.DisplayName != nil {
 		dn := strings.TrimSpace(*p.DisplayName)
@@ -1008,31 +1149,22 @@ func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID, tok
 	if p.Email != nil {
 		le := strings.ToLower(strings.TrimSpace(*p.Email))
 		if le == "" {
-			if _, err := tx.ExecContext(ctx, `UPDATE users SET pending_email = NULL WHERE id = ?`, userID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE users SET email = NULL, email_verified_utc = NULL, pending_email = NULL WHERE id = ?`, userID); err != nil {
 				return nil, err
 			}
 		} else {
 			if !strings.Contains(le, "@") || strings.ContainsAny(le, " \t\r\n") {
 				return nil, fmt.Errorf("%w: invalid email address", ErrValidation)
 			}
-			var conflict int
-			if err := tx.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM users WHERE email = ? AND email_verified_utc IS NOT NULL AND id != ?`,
-				le, userID,
-			).Scan(&conflict); err != nil {
+			var curEmail sql.NullString
+			var curVer sql.NullString
+			if err := tx.QueryRowContext(ctx, `SELECT email, email_verified_utc FROM users WHERE id = ?`, userID).Scan(&curEmail, &curVer); err != nil {
 				return nil, err
 			}
-			if conflict > 0 {
-				return nil, fmt.Errorf("%w: email is already in use", ErrConflict)
-			}
-			// Must-Fix B2: keep unverified email changes in pending_email so unverified addresses
-			// cannot squat on verified users or block pending invitations.
-			if _, err := tx.ExecContext(ctx, `UPDATE users SET pending_email = ? WHERE id = ?`, le, userID); err != nil {
-				return nil, err
-			}
-			evExp := s.now().Add(24 * time.Hour).Format(time.RFC3339)
-			if _, err := s.issueTokenTx(ctx, tx, userID, "email_verify", "Email verification", []string{}, []string{}, []string{}, nil, &evExp); err != nil {
-				return nil, err
+			// Setting a new/different email requires SMTP verification (Phase 2);
+			// refuse cleanly until verification exists instead of returning a silent no-op 200 (R3-N15).
+			if !curEmail.Valid || !curVer.Valid || curEmail.String != le {
+				return nil, fmt.Errorf("%w: email changes require verification, which is not yet configured (SMTP lands in Phase 2)", ErrValidation)
 			}
 		}
 	}
@@ -1047,48 +1179,20 @@ func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID, tok
 	}
 
 	if p.RemovePassword || p.Password != nil {
-		var curHash sql.NullString
-		if err := tx.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = ?`, userID).Scan(&curHash); err != nil {
-			return nil, err
-		}
-		if curHash.Valid && curHash.String != "" {
-			if p.CurrentPassword == nil {
-				return nil, fmt.Errorf("%w: valid current_password is required", ErrForbidden)
-			}
-			okPW, bErr := VerifyPasswordChecked(*p.CurrentPassword, curHash.String)
-			if bErr != nil {
-				return nil, bErr
-			}
-			if !okPW {
-				return nil, fmt.Errorf("%w: valid current_password is required", ErrForbidden)
-			}
-		} else if tokenKind != "nip98" {
-			// Must-Fix B1: Nostr-only accounts without a password MUST present a fresh NIP-98
-			// proof bound to this user before setting a password (prevents stolen-session takeover).
-			if p.AuthEvent == nil {
-				return nil, fmt.Errorf("%w: fresh NIP-98 auth_event proof is required to set a password", ErrForbidden)
-			}
-			pk, verErr := VerifyNIP98Event(p.AuthEvent, expectedURL, expectedMethod, nil, "", s.now(), s.replay)
-			if verErr != nil {
-				return nil, fmt.Errorf("%w: invalid NIP-98 proof for password change", ErrForbidden)
-			}
-			var keyCount int
-			if err := tx.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM user_nostr_keys WHERE user_id = ? AND pubkey = ?`,
-				userID, pk,
-			).Scan(&keyCount); err != nil {
-				return nil, err
-			}
-			if keyCount == 0 {
-				return nil, fmt.Errorf("%w: NIP-98 proof key does not belong to this account", ErrForbidden)
-			}
-		}
 		if p.RemovePassword {
-			if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = NULL WHERE id = ?`, userID); err != nil {
-				if strings.Contains(err.Error(), "at least one Nostr key") {
-					return nil, fmt.Errorf("%w: %s", ErrValidation, err.Error())
-				}
+			var status string
+			var keyCount int
+			if err := tx.QueryRowContext(ctx, `SELECT status FROM users WHERE id = ?`, userID).Scan(&status); err != nil {
 				return nil, err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_nostr_keys WHERE user_id = ?`, userID).Scan(&keyCount); err != nil {
+				return nil, err
+			}
+			if status == "active" && keyCount == 0 {
+				return nil, fmt.Errorf("%w: cannot remove password from an active account without at least one Nostr key", ErrValidation)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = NULL WHERE id = ?`, userID); err != nil {
+				return nil, fmt.Errorf("%w: cannot remove password from an active account without at least one Nostr key", ErrValidation)
 			}
 		} else if p.Password != nil {
 			h, err := HashPassword(*p.Password)
@@ -1485,19 +1589,6 @@ func (s *Service) authenticateNIP98Request(ctx context.Context, r *http.Request,
 	p.Scopes = fullUserScopes()
 	p.SignedInWithPubkey = &pubkey
 	return &p, nil
-}
-
-// RequestURL reconstructs the request URL (scheme + host + requestURI) for NIP-98 tag verification.
-func RequestURL(r *http.Request) string {
-	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-		scheme = "https"
-	}
-	host := r.Host
-	if host == "" {
-		return r.URL.RequestURI()
-	}
-	return fmt.Sprintf("%s://%s%s", scheme, host, r.URL.RequestURI())
 }
 
 func (s *Service) issueTokenTx(ctx context.Context, tx *sql.Tx, userID, kind, label string, archiveIDs, visibilities, scopes []string, pubkey *string, expiresUTC *string) (*TokenView, error) {

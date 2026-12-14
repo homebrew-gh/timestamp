@@ -36,17 +36,21 @@ func TestShouldFix_RateLimitAndSanitizedErrors(t *testing.T) {
 		t.Fatalf("4th attempt expected 429 rate limited, got %d (%+v)", c4, res4)
 	}
 
-	// Sanitized error on duplicate email: must return 409 without leaking SQLite table/column names.
-	alexTok := inviteAlexToFamily(t, client, ts.URL, sess.Token)
-	cDup, resDup := doJSON(t, client, "PATCH", ts.URL+"/api/v1/me/profile", alexTok, map[string]any{
-		"email": "sam@example.com",
+	// Sanitized error on duplicate resource (archive slug): must return 409 without leaking SQLite table/column names.
+	cDup, resDup := doJSON(t, client, "POST", ts.URL+"/api/v1/archives", sess.Token, map[string]any{
+		"slug": "family", "title": "Duplicate",
 	})
 	if cDup != 409 {
-		t.Fatalf("expected 409 on duplicate email, got %d (%+v)", cDup, resDup)
+		t.Fatalf("expected 409 on duplicate archive slug, got %d (%+v)", cDup, resDup)
 	}
 	errMsg, _ := resDup["error"].(string)
-	if strings.Contains(errMsg, "UNIQUE constraint") || strings.Contains(errMsg, "users.email") {
+	if strings.Contains(errMsg, "UNIQUE constraint") || strings.Contains(errMsg, "archives.slug") {
 		t.Fatalf("error leaked raw SQLite internal text: %q", errMsg)
+	}
+	// Email change without step-up must be cleanly refused (403).
+	alexTok := inviteAlexToFamily(t, client, ts.URL, sess.Token)
+	if cNoStep, _ := doJSON(t, client, "PATCH", ts.URL+"/api/v1/me/profile", alexTok, map[string]any{"email": "sam@example.com"}); cNoStep != 403 {
+		t.Fatalf("expected 403 changing email without step-up, got %d", cNoStep)
 	}
 }
 
@@ -215,19 +219,12 @@ func TestShouldFix_MultiArchiveInviteDisabledKeyEmailVerifyTTLAndTargetedDM(t *t
 		}
 	}
 
-	// 2. Email change issues an 'email_verify' token with zero scopes that cannot authenticate.
+	// 2. Unverifiable email change is refused with 400 (R3-N15) even with valid step-up until SMTP lands.
 	cUpd, _ := doJSON(t, client, "PATCH", ts.URL+"/api/v1/me/profile", sess.Token, map[string]any{
-		"email": "sam-new@example.com",
+		"email": "sam-new@example.com", "current_password": "sam-password-123",
 	})
-	if cUpd != 200 {
-		t.Fatalf("update email: %d", cUpd)
-	}
-	var evScopes string
-	if err := sqlDB.QueryRow(`SELECT scopes_json FROM auth_tokens WHERE user_id = ? AND kind = 'email_verify'`, sess.User.ID).Scan(&evScopes); err != nil {
-		t.Fatalf("expected email_verify token created: %v", err)
-	}
-	if evScopes != "[]" {
-		t.Fatalf("email_verify scopes must be [], got %s", evScopes)
+	if cUpd != 400 {
+		t.Fatalf("expected 400 refusing unverifiable email change (R3-N15), got %d", cUpd)
 	}
 
 	// 3. Targeted nostr_dm channel disable: seed K2 + two nostr_dm channels (one K1, one K2); removing K1 keeps K2 enabled!
@@ -239,14 +236,18 @@ func TestShouldFix_MultiArchiveInviteDisabledKeyEmailVerifyTTLAndTargetedDM(t *t
 		t.Fatalf("challenge: %d", code)
 	}
 	evAdd := signEventForURL(t, sk2, ts.URL+"/api/v1/me/nostr-keys", "POST", chRes["challenge"].(string))
-	code, _ = doJSON(t, client, "POST", ts.URL+"/api/v1/me/nostr-keys", sess.Token, map[string]any{"event": evAdd, "label": "k2"})
+	code, _ = doJSON(t, client, "POST", ts.URL+"/api/v1/me/nostr-keys", sess.Token, map[string]any{
+		"event": evAdd, "label": "k2", "current_password": "sam-password-123",
+	})
 	if code != 201 {
 		t.Fatalf("add k2: %d", code)
 	}
 	_, _ = sqlDB.Exec(`INSERT INTO notification_channels (id, user_id, kind, label, config_json, enabled, created_utc) VALUES ('nc-1', ?, 'nostr_dm', 'dm1', ?, 1, '2026-12-13T00:00:00Z')`, sess.User.ID, `{"pubkey":"`+k1Pub+`"}`)
 	_, _ = sqlDB.Exec(`INSERT INTO notification_channels (id, user_id, kind, label, config_json, enabled, created_utc) VALUES ('nc-2', ?, 'nostr_dm', 'dm2', ?, 1, '2026-12-13T00:00:00Z')`, sess.User.ID, `{"pubkey":"`+pk2+`"}`)
 
-	code, _ = doJSON(t, client, "DELETE", ts.URL+"/api/v1/me/nostr-keys/"+k1Pub, sess.Token, nil)
+	code, _ = doJSON(t, client, "DELETE", ts.URL+"/api/v1/me/nostr-keys/"+k1Pub, sess.Token, map[string]any{
+		"current_password": "sam-password-123",
+	})
 	if code != 204 {
 		t.Fatalf("remove k1: %d", code)
 	}

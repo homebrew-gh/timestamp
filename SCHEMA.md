@@ -310,8 +310,9 @@ CREATE TABLE users (
   id TEXT PRIMARY KEY,
   username TEXT NOT NULL UNIQUE,
   display_name TEXT NOT NULL,
-  email TEXT UNIQUE CHECK (email IS NULL OR (email = lower(email) AND email LIKE '%_@_%')),
+  email TEXT CHECK (email IS NULL OR (email = lower(email) AND email LIKE '%_@_%')),
   email_verified_utc TEXT,
+  pending_email TEXT,                            -- migration 0002: staged unverified email (verification arrives in Phase 2)
   email_reset_allowed INTEGER NOT NULL DEFAULT 1 CHECK (email_reset_allowed IN (0, 1)),  -- 0 = no password reset by email
   password_hash TEXT,                            -- argon2id; NULL for Nostr-only accounts
   -- Offline backups (§6): the person's own age public key (age1…). Scheduled backups are
@@ -323,6 +324,9 @@ CREATE TABLE users (
   created_utc TEXT NOT NULL,
   CHECK (backup_age_recipient IS NULL OR backup_key_confirmed_utc IS NOT NULL)
 );
+
+-- migration 0003: only verified email addresses are globally unique; unverified rows never squat.
+CREATE UNIQUE INDEX idx_users_verified_email ON users (email) WHERE email IS NOT NULL AND email_verified_utc IS NOT NULL;
 
 -- [db] Nostr keys that can sign in to an account (§8, Signing in). Several per person: a phone
 -- signer and a desktop extension, or an old and a new key while rotating. Rotating is: add the new
@@ -495,7 +499,8 @@ CREATE TABLE entities (
       OR (death_date_precision NOT IN ('before', 'after') AND death_date_start IS NOT NULL AND death_date_end IS NOT NULL))
 );
 
-CREATE UNIQUE INDEX idx_entities_external_id ON entities (archive_id, external_id) WHERE external_id IS NOT NULL;
+-- migration 0003: entities.external_id is scoped per visibility and owner/creator (Rule 10 / R3-N10).
+CREATE UNIQUE INDEX idx_entities_external_id ON entities (archive_id, visibility, COALESCE(owner_user_id, created_by_user_id, ''), external_id) WHERE external_id IS NOT NULL;
 
 -- [disk: same file as the more private of its two entities]
 -- A link touching a private entity is itself private to that entity's owner.
@@ -548,8 +553,10 @@ CREATE TABLE entries (
   owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   author_entity_id TEXT REFERENCES entities(id) ON DELETE SET NULL,
   shared_event_id TEXT REFERENCES shared_events(id) ON DELETE SET NULL,
-  entry_type TEXT NOT NULL CHECK (entry_type IN ('text', 'audio', 'video', 'photo')),
-  provenance TEXT NOT NULL DEFAULT 'typed' CHECK (provenance IN ('typed', 'dictated', 'recorded', 'transcribed_letter', 'imported')),
+  -- migration 0003: entry_type, provenance, and date_precision CHECKs are enforced on API write
+  -- and relaxed on the index table so future/legacy parseable entries index read-only (Rule 9).
+  entry_type TEXT NOT NULL,
+  provenance TEXT NOT NULL DEFAULT 'typed',
   -- 'public' is reserved: v0.1 has no public endpoint, so public entries behave exactly like 'family'
   -- until a read-only share feature exists (ROADMAP, Later).
   visibility TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private', 'family', 'after_death', 'public')),
@@ -565,7 +572,7 @@ CREATE TABLE entries (
   date_sort TEXT NOT NULL,
   date_start TEXT NOT NULL,
   date_end TEXT NOT NULL,
-  date_precision TEXT NOT NULL DEFAULT 'exact' CHECK (date_precision IN ('exact', 'month', 'season', 'year', 'range', 'approx')),
+  date_precision TEXT NOT NULL DEFAULT 'exact',
   date_timezone TEXT NOT NULL,
   date_display_label TEXT,
   -- Content columns are NULL for encrypted entries (see §5).
@@ -597,7 +604,8 @@ CREATE INDEX idx_entries_archive_timeline ON entries (archive_id, date_sort, id)
 CREATE INDEX idx_entries_visibility ON entries (archive_id, visibility, owner_user_id) WHERE deleted_utc IS NULL;
 CREATE INDEX idx_entries_shared_event ON entries (shared_event_id) WHERE shared_event_id IS NOT NULL;
 CREATE INDEX idx_entries_shared_from ON entries (shared_from_entry_id) WHERE shared_from_entry_id IS NOT NULL;
-CREATE UNIQUE INDEX idx_entries_external_id ON entries (archive_id, external_id) WHERE external_id IS NOT NULL AND deleted_utc IS NULL;
+-- migration 0002 scoped external_id per (archive_id, owner_user_id); migration 0003 added visibility so scoped tokens cannot probe own private/after_death entries.
+CREATE UNIQUE INDEX idx_entries_external_id ON entries (archive_id, owner_user_id, visibility, external_id) WHERE external_id IS NOT NULL AND deleted_utc IS NULL;
 CREATE UNIQUE INDEX idx_entries_change_seq ON entries (archive_id, change_seq);
 
 -- [db] Tells sync clients that an entry they could see is gone for them: hard-deleted, or narrowed
@@ -718,8 +726,9 @@ CREATE TABLE record_backlinks (
 CREATE TABLE media_assets (
   id TEXT PRIMARY KEY,
   entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
-  role TEXT NOT NULL DEFAULT 'primary' CHECK (role IN ('primary', 'attachment')),
-  origin TEXT NOT NULL DEFAULT 'local' CHECK (origin IN ('local', 'immich', 'nas', 'gdrive')),
+  -- migration 0003: role/origin/relpath CHECKs enforced on API write; relaxed here for read-only legacy/future indexing (Rule 9).
+  role TEXT NOT NULL DEFAULT 'primary',
+  origin TEXT NOT NULL DEFAULT 'local',
   external_ref TEXT,
   original_relpath TEXT,
   proxy_relpath TEXT,
@@ -736,9 +745,7 @@ CREATE TABLE media_assets (
   duration_sec REAL,
   width INTEGER,
   height INTEGER,
-  capture_note TEXT,
-  CHECK ((origin = 'local' AND original_relpath IS NOT NULL AND external_ref IS NULL)
-      OR (origin <> 'local' AND external_ref IS NOT NULL))
+  capture_note TEXT
 );
 
 CREATE INDEX idx_media_entry ON media_assets (entry_id);
