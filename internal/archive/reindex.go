@@ -51,6 +51,7 @@ type loadedWorldDay struct {
 }
 
 type loadedEntry struct {
+	dir             string
 	relManifestPath string
 	manifest        EntryManifest
 	manifestSHA     string
@@ -70,7 +71,11 @@ type loadedRevision struct {
 // inside sqlDB from plain archive folders on disk under dataDir/archives.
 func Reindex(ctx context.Context, dataDir string, sqlDB *sql.DB) (*ReindexReport, error) {
 	report := &ReindexReport{}
-	archivesRoot := filepath.Join(dataDir, "archives")
+	absDataDir, err := filepath.Abs(filepath.Clean(dataDir))
+	if err != nil {
+		return nil, err
+	}
+	archivesRoot := filepath.Join(absDataDir, "archives")
 	if _, err := os.Stat(archivesRoot); errors.Is(err, os.ErrNotExist) {
 		return report, nil
 	} else if err != nil {
@@ -89,18 +94,35 @@ func Reindex(ctx context.Context, dataDir string, sqlDB *sql.DB) (*ReindexReport
 	}
 	sort.Slice(dirEntries, func(i, j int) bool { return dirEntries[i].Name() < dirEntries[j].Name() })
 
+	existingArchBySlug := map[string]ArchiveManifest{}
+	if rows, qErr := sqlDB.QueryContext(ctx, `SELECT id, slug, title, kind, world_context_enabled, created_utc FROM archives`); qErr == nil {
+		for rows.Next() {
+			var am ArchiveManifest
+			var wInt int
+			if rows.Scan(&am.ID, &am.Slug, &am.Title, &am.Kind, &wInt, &am.CreatedUTC) == nil {
+				am.WorldContextEnabled = wInt == 1
+				existingArchBySlug[am.Slug] = am
+			}
+		}
+		_ = rows.Close()
+	}
+
 	var archives []loadedArchive
 	for _, de := range dirEntries {
 		if !de.IsDir() {
 			continue
 		}
-		archDir := filepath.Join(archivesRoot, de.Name())
-		if _, err := os.Stat(filepath.Join(archDir, "archive.json")); errors.Is(err, os.ErrNotExist) {
-			continue
+	archDir := filepath.Join(archivesRoot, de.Name())
+		if catWarns, cErr := DeduplicatePromotedCatalogOnDisk(NewEntryLocker(), archDir); cErr != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("dedup catalog %s: %v", de.Name(), cErr))
+		} else {
+			report.Warnings = append(report.Warnings, catWarns...)
 		}
-		loaded, err := loadArchiveFromDisk(archDir, report)
+		existingArch, hasExisting := existingArchBySlug[de.Name()]
+		loaded, err := loadArchiveFromDisk(absDataDir, archDir, de.Name(), existingArch, hasExisting, report)
 		if err != nil {
-			return nil, fmt.Errorf("load archive %s: %w", de.Name(), err)
+			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped archive %s: %v", de.Name(), err))
+			continue
 		}
 		archives = append(archives, loaded)
 	}
@@ -154,14 +176,39 @@ func isExactTempFile(name string) bool {
 	return true
 }
 
-func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, error) {
-	rawArch, err := os.ReadFile(filepath.Join(archDir, "archive.json"))
-	if err != nil {
-		return loadedArchive{}, fmt.Errorf("read archive.json: %w", err)
-	}
+func loadArchiveFromDisk(dataDir, archDir, slug string, existingDB ArchiveManifest, hasExisting bool, report *ReindexReport) (loadedArchive, error) {
+	archJSONPath := filepath.Join(archDir, "archive.json")
 	var archManifest ArchiveManifest
-	if err := json.Unmarshal(rawArch, &archManifest); err != nil {
-		return loadedArchive{}, fmt.Errorf("parse archive.json: %w", err)
+	rawArch, err := os.ReadFile(archJSONPath)
+	needFallback := false
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return loadedArchive{}, fmt.Errorf("read archive.json: %w", err)
+		}
+		needFallback = true
+		report.Warnings = append(report.Warnings, fmt.Sprintf("missing archive.json in %s; using fallback metadata", slug))
+	} else if jErr := json.Unmarshal(rawArch, &archManifest); jErr != nil || ValidateUUID(archManifest.ID) != nil || strings.TrimSpace(archManifest.Slug) == "" {
+		_, _ = QuarantineFile(dataDir, archJSONPath)
+		needFallback = true
+		report.Warnings = append(report.Warnings, fmt.Sprintf("quarantined corrupt archive.json in %s; using fallback metadata", slug))
+	}
+	if needFallback {
+		if hasExisting {
+			archManifest = existingDB
+		} else {
+			u, uErr := uuid.NewV7()
+			if uErr != nil {
+				return loadedArchive{}, uErr
+			}
+			archManifest = ArchiveManifest{
+				ID:                  u.String(),
+				Slug:                slug,
+				Title:               slug,
+				Kind:                "family",
+				WorldContextEnabled: true,
+				CreatedUTC:          time.Now().UTC().Format(time.RFC3339),
+			}
+		}
 	}
 
 	loaded := loadedArchive{
@@ -170,9 +217,11 @@ func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, 
 		privateEnts: map[string]EntitiesFile{},
 	}
 
-	if rawEnts, err := os.ReadFile(filepath.Join(archDir, "entities.json")); err == nil {
+	entArchPath := filepath.Join(archDir, "entities.json")
+	if rawEnts, err := os.ReadFile(entArchPath); err == nil {
 		if err := DecodeJSONUseNumber(rawEnts, &loaded.archiveEnts); err != nil {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped corrupt entities.json in %s: %v", archDir, err))
+			_, _ = QuarantineFile(dataDir, entArchPath)
+			report.Warnings = append(report.Warnings, fmt.Sprintf("quarantined corrupt entities.json in %s: %v", archDir, err))
 		}
 	}
 
@@ -186,7 +235,8 @@ func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, 
 			if rawPriv, err := os.ReadFile(entPath); err == nil {
 				var ef EntitiesFile
 				if err := DecodeJSONUseNumber(rawPriv, &ef); err != nil {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped corrupt %s: %v", entPath, err))
+					_, _ = QuarantineFile(dataDir, entPath)
+					report.Warnings = append(report.Warnings, fmt.Sprintf("quarantined corrupt %s: %v", entPath, err))
 					continue
 				}
 				loaded.privateEnts[pu.Name()] = ef
@@ -194,9 +244,11 @@ func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, 
 		}
 	}
 
-	if rawLeg, err := os.ReadFile(filepath.Join(archDir, "legacy.json")); err == nil {
+	legPath := filepath.Join(archDir, "legacy.json")
+	if rawLeg, err := os.ReadFile(legPath); err == nil {
 		if err := DecodeJSONUseNumber(rawLeg, &loaded.legacy); err != nil {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped corrupt legacy.json in %s: %v", archDir, err))
+			_, _ = QuarantineFile(dataDir, legPath)
+			report.Warnings = append(report.Warnings, fmt.Sprintf("quarantined corrupt legacy.json in %s: %v", archDir, err))
 		}
 	}
 
@@ -216,9 +268,9 @@ func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, 
 			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped corrupt world snapshot %s: %v", path, err))
 			return nil
 		}
-		rel, _ := filepath.Rel(archDir, path)
+		rel, _ := RelSlash(archDir, path)
 		loaded.worldDays = append(loaded.worldDays, loadedWorldDay{
-			relpath: filepath.ToSlash(rel),
+			relpath: rel,
 			file:    wd,
 		})
 		var sb strings.Builder
@@ -242,6 +294,9 @@ func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, 
 			if err != nil || !d.IsDir() {
 				return nil
 			}
+			if d.Name() == "exports" {
+				return filepath.SkipDir
+			}
 			// An entry folder has entry.json, revisions/, or media/.
 			if _, e1 := os.Stat(filepath.Join(path, "entry.json")); e1 == nil {
 				candidateDirs = append(candidateDirs, path)
@@ -256,8 +311,9 @@ func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, 
 	}
 	sort.Strings(candidateDirs)
 
+	seenIDs := map[string]bool{}
 	for _, entryDir := range candidateDirs {
-		le, reconciled, err := loadSingleEntry(archDir, entryDir, worldTextByDate)
+		le, reconciled, err := loadSingleEntry(dataDir, archDir, entryDir, worldTextByDate, report)
 		if err != nil {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped corrupt/invalid entry %s: %v", entryDir, err))
 			continue
@@ -266,13 +322,18 @@ func loadArchiveFromDisk(archDir string, report *ReindexReport) (loadedArchive, 
 			report.ReconciledMoves++
 			report.Warnings = append(report.Warnings, fmt.Sprintf("reconciled entry visibility folder for %s", le.manifest.ID))
 		}
+		if seenIDs[le.manifest.ID] {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped duplicate entry ID %s in %s", le.manifest.ID, entryDir))
+			continue
+		}
+		seenIDs[le.manifest.ID] = true
 		loaded.entries = append(loaded.entries, le)
 	}
 
 	return loaded, nil
 }
 
-func loadSingleEntry(archDir, entryDir string, worldTextByDate map[string]string) (loadedEntry, bool, error) {
+func loadSingleEntry(dataDir, archDir, entryDir string, worldTextByDate map[string]string, report *ReindexReport) (loadedEntry, bool, error) {
 	manifestPath := filepath.Join(entryDir, "entry.json")
 	rawM, err := os.ReadFile(manifestPath)
 	if err != nil {
@@ -280,10 +341,12 @@ func loadSingleEntry(archDir, entryDir string, worldTextByDate map[string]string
 	}
 	var m EntryManifest
 	if err := json.Unmarshal(rawM, &m); err != nil {
+		_, _ = QuarantineFile(dataDir, manifestPath)
 		return loadedEntry{}, false, err
 	}
 	normalizeEntryManifest(&m)
-	if err := ValidateEntryManifest(&m); err != nil {
+	if err := ValidateEntryManifestForIndex(&m); err != nil {
+		_, _ = QuarantineFile(dataDir, manifestPath)
 		return loadedEntry{}, false, err
 	}
 	mSHA := SHA256Bytes(rawM)
@@ -294,8 +357,8 @@ func loadSingleEntry(archDir, entryDir string, worldTextByDate map[string]string
 		return loadedEntry{}, false, err
 	}
 	reconciled := false
-	relToBucket, err := filepath.Rel(expectedBucket, entryDir)
-	if err != nil || strings.HasPrefix(relToBucket, "..") {
+	relToBucket, err := RelSlash(expectedBucket, entryDir)
+	if err != nil || relToBucket == ".." || strings.HasPrefix(relToBucket, "../") {
 		movedDir, mvErr := MoveEntryForVisibility(archDir, entryDir, m.Visibility, m.OwnerUsername)
 		if mvErr != nil {
 			return loadedEntry{}, false, mvErr
@@ -321,21 +384,28 @@ func loadSingleEntry(archDir, entryDir string, worldTextByDate map[string]string
 			rPath := filepath.Join(revDir, rf.Name())
 			rawR, err := os.ReadFile(rPath)
 			if err != nil {
-				return loadedEntry{}, reconciled, err
+				if report != nil {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped unreadable revision %s: %v", rPath, err))
+				}
+				continue
 			}
 			var rm EntryManifest
 			if err := json.Unmarshal(rawR, &rm); err != nil {
-				return loadedEntry{}, reconciled, fmt.Errorf("parse revision %s: %w", rPath, err)
+				// Must-Fix B7: quarantine corrupt revision file and keep healthy current entry.
+				_, _ = QuarantineFile(dataDir, rPath)
+				if report != nil {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("quarantined corrupt revision %s: %v", rPath, err))
+				}
+				continue
 			}
-			relR, _ := filepath.Rel(archDir, rPath)
+			relR, _ := RelSlash(archDir, rPath)
 			var otsRel *string
 			if _, err := os.Stat(rPath + ".ots"); err == nil {
-				relO, _ := filepath.Rel(archDir, rPath+".ots")
-				s := filepath.ToSlash(relO)
+				s, _ := RelSlash(archDir, rPath+".ots")
 				otsRel = &s
 			}
 			revs = append(revs, loadedRevision{
-				relpath:    filepath.ToSlash(relR),
+				relpath:    relR,
 				otsRelpath: otsRel,
 				manifest:   rm,
 				sha256Hex:  SHA256Bytes(rawR),
@@ -345,11 +415,10 @@ func loadSingleEntry(archDir, entryDir string, worldTextByDate map[string]string
 	sort.Slice(revs, func(i, j int) bool { return revs[i].manifest.Revision.Version < revs[j].manifest.Revision.Version })
 
 	// Current manifest is also recorded as the latest entry_revisions row.
-	relCur, _ := filepath.Rel(archDir, manifestPath)
+	relCur, _ := RelSlash(archDir, manifestPath)
 	var curOtsRel *string
 	if _, err := os.Stat(manifestPath + ".ots"); err == nil {
-		relO, _ := filepath.Rel(archDir, manifestPath+".ots")
-		s := filepath.ToSlash(relO)
+		s, _ := RelSlash(archDir, manifestPath+".ots")
 		curOtsRel = &s
 	}
 	hasCur := false
@@ -369,6 +438,7 @@ func loadSingleEntry(archDir, entryDir string, worldTextByDate map[string]string
 	}
 
 	return loadedEntry{
+		dir:             entryDir,
 		relManifestPath: filepath.ToSlash(relCur),
 		manifest:        m,
 		manifestSHA:     mSHA,
@@ -471,6 +541,8 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 	}
 
 	var changeSeq int64
+	seenEntryIDs := map[string]bool{}
+	seenMediaIDs := map[string]bool{}
 	for _, a := range archives {
 		report.Archives++
 		if _, err := tx.ExecContext(ctx,
@@ -489,8 +561,13 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 			return fmt.Errorf("upsert archive %s: %w", a.manifest.Slug, err)
 		}
 
+		seenMembers := map[string]bool{}
 		for _, mem := range a.manifest.Members {
 			uid := userIDs[mem.Username]
+			if uid == "" || seenMembers[uid] {
+				continue
+			}
+			seenMembers[uid] = true
 			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO archive_members (archive_id, user_id, role) VALUES (?, ?, ?)`,
 				a.manifest.ID, uid, mem.Role,
@@ -505,14 +582,15 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 				return err
 			}
 			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO world_adapters (archive_id, adapter, enabled, config_json) VALUES (?, ?, ?, ?)`,
+				`INSERT INTO world_adapters (archive_id, adapter, enabled, config_json) VALUES (?, ?, ?, ?)
+				 ON CONFLICT(archive_id, adapter) DO UPDATE SET enabled = excluded.enabled, config_json = excluded.config_json`,
 				a.manifest.ID, wa.Adapter, boolToInt(wa.Enabled), string(cfgBytes),
 			); err != nil {
 				return fmt.Errorf("insert world_adapter %s: %w", wa.Adapter, err)
 			}
 		}
 
-		// Collect archive-wide and private entities/shared_events.
+		// Collect archive-wide and private entities/shared_events (forgiving duplicates with warnings).
 		entFiles := []struct {
 			file          EntitiesFile
 			forcePrivate  bool
@@ -531,8 +609,25 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 			}{file: a.privateEnts[u], forcePrivate: true, ownerOverride: u})
 		}
 
+		seenEntityIDs := map[string]bool{}
+		seenExternalEntIDs := map[string]bool{}
+		seenEventIDs := map[string]bool{}
+		seenEntityLinkIDs := map[string]bool{}
 		for _, ef := range entFiles {
 			for _, ent := range ef.file.Entities {
+				if seenEntityIDs[ent.ID] {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped duplicate entity %s in %s", ent.ID, a.manifest.Slug))
+					continue
+				}
+				if ent.ExternalID != nil && *ent.ExternalID != "" {
+					if seenExternalEntIDs[*ent.ExternalID] {
+						report.Warnings = append(report.Warnings, fmt.Sprintf("nulled duplicate entity external_id %q on %s", *ent.ExternalID, ent.ID))
+						ent.ExternalID = nil
+					} else {
+						seenExternalEntIDs[*ent.ExternalID] = true
+					}
+				}
+				seenEntityIDs[ent.ID] = true
 				report.Entities++
 				vis := ent.Visibility
 				if vis == "" {
@@ -557,6 +652,10 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 				}
 			}
 			for _, el := range ef.file.EntityLinks {
+				if seenEntityLinkIDs[el.ID] {
+					continue
+				}
+				seenEntityLinkIDs[el.ID] = true
 				if !validEntityIDs[el.FromEntityID] || !validEntityIDs[el.ToEntityID] {
 					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped dangling entity_link %s", el.ID))
 					continue
@@ -586,6 +685,11 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 				}
 			}
 			for _, ev := range ef.file.SharedEvents {
+				if seenEventIDs[ev.ID] {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped duplicate shared_event %s in %s", ev.ID, a.manifest.Slug))
+					continue
+				}
+				seenEventIDs[ev.ID] = true
 				report.SharedEvents++
 				vis := ev.Visibility
 				if vis == "" {
@@ -600,6 +704,10 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 					return err
 				}
 				for _, ln := range ev.Links {
+					if ValidateSuiteRef(ln.Ref) != nil {
+						report.Warnings = append(report.Warnings, fmt.Sprintf("skipped invalid shared event link ref %q on %s", ln.Ref, ev.ID))
+						continue
+					}
 					if err := insertRecordLink(ctx, tx, a.manifest.ID, nil, nil, &ev.ID, ln, ev.CreatedByUsername, a.manifest.CreatedUTC, userIDs); err != nil {
 						return err
 					}
@@ -680,214 +788,60 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 			}
 		}
 
-		// Entries, revisions, media, entity mentions, links, pins, FTS5.
+		// Entries, revisions, media, entity mentions, links, pins, FTS5 via shared IndexEntryInTx.
+		seenExternalEntryIDs := map[string]bool{}
 		for _, le := range a.entries {
+			if seenEntryIDs[le.manifest.ID] {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("skipped duplicate entry %s across archives", le.manifest.ID))
+				continue
+			}
+			seenEntryIDs[le.manifest.ID] = true
 			report.Entries++
 			changeSeq++
 			m := le.manifest
-
-			var sharedFromID, sharedFromSHA *string
-			if m.SharedFrom != nil {
-				if allEntryIDs[m.SharedFrom.EntryID] {
-					s := m.SharedFrom.EntryID
-					sharedFromID = &s
-				} else {
-					report.OrphanSharedFromNulled++
-					report.Warnings = append(report.Warnings, fmt.Sprintf("nulled orphan shared_from_entry_id %s on %s", m.SharedFrom.EntryID, m.ID))
-				}
+			if m.SharedFrom != nil && !allEntryIDs[m.SharedFrom.EntryID] {
+				report.OrphanSharedFromNulled++
+				report.Warnings = append(report.Warnings, fmt.Sprintf("nulled orphan shared_from_entry_id %s on %s", m.SharedFrom.EntryID, m.ID))
 				sh := m.SharedFrom.SHA256
-				sharedFromSHA = &sh
+				m.SharedFrom = &SharedFrom{EntryID: "", SHA256: sh}
 			}
-
-			encMode := "none"
-			var encPayload *string
-			if m.Encryption != nil {
-				encMode = m.Encryption.Mode
-				p := m.Encryption.PayloadRelpath
-				encPayload = &p
-			}
-
-			var tagsJSON, sourcesJSON *string
-			if len(m.Tags) > 0 {
-				b, err := json.Marshal(m.Tags)
-				if err != nil {
-					return err
-				}
-				s := string(b)
-				tagsJSON = &s
-			}
-			if len(m.Sources) > 0 {
-				b, err := json.Marshal(m.Sources)
-				if err != nil {
-					return err
-				}
-				s := string(b)
-				sourcesJSON = &s
-			}
-			extBytes, err := json.Marshal(nonNilMap(m.Extensions))
-			if err != nil {
-				return err
-			}
-
-			var titleVal, bodyVal, captionVal, locLabel *string
-			var locLat, locLon *float64
-			if encMode == "none" {
-				titleVal = m.Title
-				bodyVal = m.Body
-				captionVal = m.Caption
-				locLabel = m.Location.Label
-				locLat = m.Location.Lat
-				locLon = m.Location.Lon
-			}
-
-			authorEntID := m.AuthorEntityID
-			if authorEntID != nil && !validEntityIDs[*authorEntID] {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("nulled dangling author_entity_id %s on %s", *authorEntID, m.ID))
-				authorEntID = nil
-			}
-			sharedEvID := m.SharedEventID
-			if sharedEvID != nil && !validEventIDs[*sharedEvID] {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("nulled dangling shared_event_id %s on %s", *sharedEvID, m.ID))
-				sharedEvID = nil
-			}
-
 			ownerUID := userIDs[m.OwnerUsername]
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO entries (
-					id, archive_id, owner_user_id, author_entity_id, shared_event_id,
-					entry_type, provenance, visibility, shared_from_entry_id, shared_from_sha256,
-					unlock_at_utc, encryption_mode, encrypted_payload_relpath,
-					recorded_utc, recorded_timezone, date_sort, date_start, date_end,
-					date_precision, date_timezone, date_display_label,
-					title, body, caption, location_label, location_lat, location_lon,
-					tags_json, sources_json, ots_status, ots_btc_block, ots_verified_utc,
-					external_id, extensions_json, manifest_relpath, manifest_sha256,
-					current_revision, deleted_utc, change_seq
-				) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-				m.ID, a.manifest.ID, ownerUID, authorEntID, sharedEvID,
-				m.Type, m.Provenance, m.Visibility, sharedFromID, sharedFromSHA,
-				m.Unlock.AtUTC, encMode, encPayload,
-				m.Times.RecordedUTC, m.Times.RecordedTimezone,
-				m.Times.DateAbout.DateSort, m.Times.DateAbout.DateStart, m.Times.DateAbout.DateEnd,
-				m.Times.DateAbout.Precision, m.Times.DateAbout.Timezone, m.Times.DateAbout.DisplayLabel,
-				titleVal, bodyVal, captionVal, locLabel, locLat, locLon,
-				tagsJSON, sourcesJSON, le.state.OTS.Status, le.state.OTS.BTCBlock, le.state.OTS.VerifiedUTC,
-				m.ExternalID, string(extBytes), le.relManifestPath, le.manifestSHA,
-				m.Revision.Version, le.state.DeletedUTC, changeSeq,
-			); err != nil {
-				return fmt.Errorf("insert entry %s: %w", m.ID, err)
-			}
-
-			for _, rev := range le.revisions {
-				report.Revisions++
-				revUUID, err := uuid.NewV7()
-				if err != nil {
-					return err
-				}
-				var revBy *string
-				if id, ok := userIDs[rev.manifest.Revision.CreatedByUsername]; ok {
-					revBy = &id
-				}
-				if _, err := tx.ExecContext(ctx,
-					`INSERT INTO entry_revisions (id, entry_id, version, manifest_relpath, manifest_sha256, ots_proof_relpath, created_utc, created_by_user_id, drafted_by)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					revUUID.String(), m.ID, rev.manifest.Revision.Version, rev.relpath, rev.sha256Hex,
-					rev.otsRelpath, rev.manifest.Revision.CreatedUTC, revBy, rev.manifest.Revision.DraftedBy,
-				); err != nil {
-					return fmt.Errorf("insert entry_revision %s v%d: %w", m.ID, rev.manifest.Revision.Version, err)
+			if m.ExternalID != nil && *m.ExternalID != "" {
+				extKey := ownerUID + ":" + *m.ExternalID
+				if seenExternalEntryIDs[extKey] {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("nulled duplicate entry external_id %q on %s", *m.ExternalID, m.ID))
+					m.ExternalID = nil
+				} else {
+					seenExternalEntryIDs[extKey] = true
 				}
 			}
-
-			for _, eid := range m.EntityIDs {
-				if !validEntityIDs[eid] {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped dangling entry_entity %s on %s", eid, m.ID))
-					continue
-				}
-				if _, err := tx.ExecContext(ctx,
-					`INSERT OR IGNORE INTO entry_entities (entry_id, entity_id, role) VALUES (?, ?, 'mentioned')`,
-					m.ID, eid,
-				); err != nil {
-					return fmt.Errorf("insert entry_entity %s -> %s: %w", m.ID, eid, err)
-				}
+			actorUID := userIDs[m.Revision.CreatedByUsername]
+			if actorUID == "" {
+				actorUID = ownerUID
 			}
-
-			for _, ln := range m.Links {
-				if ValidateSuiteRef(ln.Ref) != nil {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped invalid link ref %q on %s", ln.Ref, m.ID))
-					continue
-				}
-				createdBy := m.Revision.CreatedByUsername
-				if err := insertRecordLink(ctx, tx, a.manifest.ID, &m.ID, nil, nil, ln, &createdBy, m.Revision.CreatedUTC, userIDs); err != nil {
-					return err
-				}
-			}
-
-			var transcriptsSB strings.Builder
-			for _, med := range m.Media {
-				report.MediaAssets++
-				mst := le.state.Media[med.ID]
-				trStatus := mst.Transcript.Status
-				if trStatus == "" {
-					trStatus = "none"
-				}
-				var trText *string
-				if corr, ok := m.TranscriptCorrections[med.ID]; ok {
-					trText = &corr
-				} else if mst.Transcript.Text != nil {
-					trText = mst.Transcript.Text
-				}
-				if encMode == "none" && trText != nil {
-					transcriptsSB.WriteString(*trText)
-					transcriptsSB.WriteByte(' ')
-				} else if encMode != "none" {
-					trText = nil
-				}
-
-				if _, err := tx.ExecContext(ctx,
-					`INSERT INTO media_assets (
-						id, entry_id, role, origin, external_ref, original_relpath,
-						proxy_relpath, thumb_400_relpath, thumb_1080_relpath, words_relpath, vtt_relpath,
-						transcript_status, transcript_model, transcript_text, mime, bytes, sha256,
-						duration_sec, width, height, capture_note
-					) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-					med.ID, m.ID, med.Role, med.Origin, med.ExternalRef, med.OriginalRelpath,
-					mst.ProxyRelpath, mst.Thumb400Relpath, mst.Thumb1080Relpath, mst.Transcript.WordsRelpath, mst.Transcript.VTTRelpath,
-					trStatus, mst.Transcript.Model, trText, med.Mime, med.Bytes, med.SHA256,
-					med.DurationSec, med.Width, med.Height, med.CaptureNote,
-				); err != nil {
-					return fmt.Errorf("insert media_asset %s: %w", med.ID, err)
-				}
-			}
-
-			for _, pin := range le.state.WorldPins {
-				if !worldItemIDs[pin.WorldItemID] {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped orphan world pin %s on %s", pin.WorldItemID, m.ID))
-					continue
-				}
-				report.WorldPins++
-				var pinBy *string
-				if id, ok := userIDs[pin.PinnedByUsername]; ok {
-					pinBy = &id
-				}
-				if _, err := tx.ExecContext(ctx,
-					`INSERT OR IGNORE INTO entry_world_pins (entry_id, world_item_id, pinned_by_user_id, created_utc)
-					 VALUES (?, ?, ?, ?)`,
-					m.ID, pin.WorldItemID, pinBy, pin.PinnedUTC,
-				); err != nil {
-					return fmt.Errorf("insert entry_world_pin %s: %w", pin.WorldItemID, err)
-				}
-			}
-
-			if encMode == "none" && le.state.DeletedUTC == nil {
-				if _, err := tx.ExecContext(ctx,
-					`INSERT INTO entries_fts (entry_id, archive_id, title, body, caption, transcript_text, location_label, tags_text, world_text)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					m.ID, a.manifest.ID, deref(m.Title), deref(m.Body), deref(m.Caption),
-					strings.TrimSpace(transcriptsSB.String()), deref(m.Location.Label),
-					strings.Join(m.Tags, " "), le.worldText,
-				); err != nil {
-					return fmt.Errorf("insert entries_fts %s: %w", m.ID, err)
-				}
+			wt := le.worldText
+			if err := IndexEntryInTx(ctx, tx, IndexEntryOptions{
+				ArchiveID:          a.manifest.ID,
+				ArchDir:            a.dir,
+				EntryDir:           le.dir,
+				Manifest:           m,
+				State:              le.state,
+				ManifestSHA:        le.manifestSHA,
+				OwnerUserID:        ownerUID,
+				ActorUserID:        actorUID,
+				UserIDsByUsername:  userIDs,
+				KnownEntityIDs:     validEntityIDs,
+				KnownEventIDs:      validEventIDs,
+				KnownWorldItemIDs:  worldItemIDs,
+				KnownMediaIDs:      seenMediaIDs,
+				ChangeSeqOverride:  changeSeq,
+				FTSWorldText:       &wt,
+				Warnings:           &report.Warnings,
+				RevisionsIndexed:   &report.Revisions,
+				MediaAssetsIndexed: &report.MediaAssets,
+				WorldPinsIndexed:   &report.WorldPins,
+			}); err != nil {
+				return fmt.Errorf("index entry %s: %w", m.ID, err)
 			}
 		}
 	}

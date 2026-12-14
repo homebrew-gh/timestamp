@@ -45,6 +45,9 @@ func UpdateArchiveMemberOnDisk(locker *EntryLocker, archiveDir, username, role s
 	if err := DecodeJSONUseNumber(raw, &m); err != nil {
 		return fmt.Errorf("parse archive.json: %w", err)
 	}
+	var curRaw map[string]any
+	_ = DecodeJSONUseNumber(raw, &curRaw)
+
 	updated := false
 	for i := range m.Members {
 		if m.Members[i].Username == username {
@@ -56,7 +59,10 @@ func UpdateArchiveMemberOnDisk(locker *EntryLocker, archiveDir, username, role s
 	if !updated {
 		m.Members = append(m.Members, ArchiveMember{Username: username, Role: role})
 	}
-	out, err := MarshalCanonical(m)
+	out, err := mergeStructOverRaw(curRaw, m, nil, nil, map[string][]string{
+		"members":        {"username"},
+		"world_adapters": {"adapter"},
+	})
 	if err != nil {
 		return err
 	}
@@ -64,6 +70,11 @@ func UpdateArchiveMemberOnDisk(locker *EntryLocker, archiveDir, username, role s
 }
 
 func readEntitiesFile(path string) (EntitiesFile, error) {
+	ef, _, err := readEntitiesFileWithRaw(path)
+	return ef, err
+}
+
+func readEntitiesFileWithRaw(path string) (EntitiesFile, map[string]any, error) {
 	empty := EntitiesFile{
 		Entities:     []EntityManifest{},
 		EntityLinks:  []EntityLinkManifest{},
@@ -72,14 +83,16 @@ func readEntitiesFile(path string) (EntitiesFile, error) {
 	}
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return empty, nil
+		return empty, nil, nil
 	}
 	if err != nil {
-		return empty, err
+		return empty, nil, err
 	}
 	if err := DecodeJSONUseNumber(raw, &empty); err != nil {
-		return empty, err
+		return empty, nil, err
 	}
+	var curRaw map[string]any
+	_ = DecodeJSONUseNumber(raw, &curRaw)
 	if empty.Entities == nil {
 		empty.Entities = []EntityManifest{}
 	}
@@ -92,7 +105,19 @@ func readEntitiesFile(path string) (EntitiesFile, error) {
 	if empty.SharedEvents == nil {
 		empty.SharedEvents = []SharedEventManifest{}
 	}
-	return empty, nil
+	return empty, curRaw, nil
+}
+
+func writeEntitiesFilePreservingUnknown(path string, curRaw map[string]any, ef EntitiesFile) error {
+	out, err := mergeStructOverRaw(curRaw, ef, nil, nil, map[string][]string{
+		"entities":      {"id"},
+		"entity_links":  {"id"},
+		"shared_events": {"id"},
+	})
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(path, out, 0o644)
 }
 
 func entitiesFilePath(archiveDir, visibility, ownerUsername string) string {
@@ -114,7 +139,7 @@ func AddEntityOnDisk(locker *EntryLocker, archiveDir string, ent EntityManifest)
 		owner = *ent.OwnerUsername
 	}
 	path := entitiesFilePath(archiveDir, ent.Visibility, owner)
-	ef, err := readEntitiesFile(path)
+	ef, curRaw, err := readEntitiesFileWithRaw(path)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
@@ -125,11 +150,7 @@ func AddEntityOnDisk(locker *EntryLocker, archiveDir string, ent EntityManifest)
 		ent.Links = []RecordLink{}
 	}
 	ef.Entities = append(ef.Entities, ent)
-	out, err := MarshalCanonical(ef)
-	if err != nil {
-		return err
-	}
-	return WriteFileAtomic(path, out, 0o644)
+	return writeEntitiesFilePreservingUnknown(path, curRaw, ef)
 }
 
 // AddEntityLinkOnDisk writes el into private/<owner>/entities.json when
@@ -143,16 +164,12 @@ func AddEntityLinkOnDisk(locker *EntryLocker, archiveDir, privateOwner string, e
 		vis = "private"
 	}
 	path := entitiesFilePath(archiveDir, vis, privateOwner)
-	ef, err := readEntitiesFile(path)
+	ef, curRaw, err := readEntitiesFileWithRaw(path)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
 	ef.EntityLinks = append(ef.EntityLinks, el)
-	out, err := MarshalCanonical(ef)
-	if err != nil {
-		return err
-	}
-	return WriteFileAtomic(path, out, 0o644)
+	return writeEntitiesFilePreservingUnknown(path, curRaw, ef)
 }
 
 // AddSharedEventOnDisk appends ev directly to entities.json or private/<owner>/entities.json.
@@ -165,7 +182,7 @@ func AddSharedEventOnDisk(locker *EntryLocker, archiveDir string, ev SharedEvent
 		owner = *ev.OwnerUsername
 	}
 	path := entitiesFilePath(archiveDir, ev.Visibility, owner)
-	ef, err := readEntitiesFile(path)
+	ef, curRaw, err := readEntitiesFileWithRaw(path)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
@@ -173,11 +190,71 @@ func AddSharedEventOnDisk(locker *EntryLocker, archiveDir string, ev SharedEvent
 		ev.Links = []RecordLink{}
 	}
 	ef.SharedEvents = append(ef.SharedEvents, ev)
-	out, err := MarshalCanonical(ef)
+	return writeEntitiesFilePreservingUnknown(path, curRaw, ef)
+}
+
+// RemoveEntityOnDisk removes entityID from its visibility entities file (rollback on DB failure).
+func RemoveEntityOnDisk(locker *EntryLocker, archiveDir, visibility, ownerUsername, entityID string) error {
+	if locker != nil {
+		defer locker.LockArchive(archiveDir)()
+	}
+	path := entitiesFilePath(archiveDir, visibility, ownerUsername)
+	ef, curRaw, err := readEntitiesFileWithRaw(path)
 	if err != nil {
 		return err
 	}
-	return WriteFileAtomic(path, out, 0o644)
+	kept := ef.Entities[:0]
+	for _, ent := range ef.Entities {
+		if ent.ID != entityID {
+			kept = append(kept, ent)
+		}
+	}
+	ef.Entities = kept
+	return writeEntitiesFilePreservingUnknown(path, curRaw, ef)
+}
+
+// RemoveEntityLinkOnDisk removes linkID from its visibility entities file (rollback on DB failure).
+func RemoveEntityLinkOnDisk(locker *EntryLocker, archiveDir, privateOwner, linkID string) error {
+	if locker != nil {
+		defer locker.LockArchive(archiveDir)()
+	}
+	vis := "archive"
+	if privateOwner != "" {
+		vis = "private"
+	}
+	path := entitiesFilePath(archiveDir, vis, privateOwner)
+	ef, curRaw, err := readEntitiesFileWithRaw(path)
+	if err != nil {
+		return err
+	}
+	kept := ef.EntityLinks[:0]
+	for _, ln := range ef.EntityLinks {
+		if ln.ID != linkID {
+			kept = append(kept, ln)
+		}
+	}
+	ef.EntityLinks = kept
+	return writeEntitiesFilePreservingUnknown(path, curRaw, ef)
+}
+
+// RemoveSharedEventOnDisk removes eventID from its visibility entities file (rollback on DB failure).
+func RemoveSharedEventOnDisk(locker *EntryLocker, archiveDir, visibility, ownerUsername, eventID string) error {
+	if locker != nil {
+		defer locker.LockArchive(archiveDir)()
+	}
+	path := entitiesFilePath(archiveDir, visibility, ownerUsername)
+	ef, curRaw, err := readEntitiesFileWithRaw(path)
+	if err != nil {
+		return err
+	}
+	kept := ef.SharedEvents[:0]
+	for _, ev := range ef.SharedEvents {
+		if ev.ID != eventID {
+			kept = append(kept, ev)
+		}
+	}
+	ef.SharedEvents = kept
+	return writeEntitiesFilePreservingUnknown(path, curRaw, ef)
 }
 
 // PromoteEntityOnDisk moves entityID from private/<owner>/entities.json into
@@ -190,11 +267,11 @@ func PromoteEntityOnDisk(locker *EntryLocker, archiveDir, ownerUsername, entityI
 	privPath := entitiesFilePath(archiveDir, "private", ownerUsername)
 	archPath := entitiesFilePath(archiveDir, "archive", "")
 
-	privEF, err := readEntitiesFile(privPath)
+	privEF, privRawMap, err := readEntitiesFileWithRaw(privPath)
 	if err != nil {
 		return err
 	}
-	archEF, err := readEntitiesFile(archPath)
+	archEF, archRawMap, err := readEntitiesFileWithRaw(archPath)
 	if err != nil {
 		return err
 	}
@@ -217,7 +294,6 @@ func PromoteEntityOnDisk(locker *EntryLocker, archiveDir, ownerUsername, entityI
 	}
 	privEF.Entities = keptEnts
 
-	// Move any links whose endpoints are now both archive-wide into archEF.
 	keptLinks := make([]EntityLinkManifest, 0, len(privEF.EntityLinks))
 	for _, el := range privEF.EntityLinks {
 		if !privSet[el.FromEntityID] && !privSet[el.ToEntityID] {
@@ -228,20 +304,12 @@ func PromoteEntityOnDisk(locker *EntryLocker, archiveDir, ownerUsername, entityI
 	}
 	privEF.EntityLinks = keptLinks
 	archEF.Entities = append(archEF.Entities, *promoted)
+	archRawMap = carryPromotedRawArrayItem(archRawMap, privRawMap, "entities", entityID)
 
-	archRaw, err := MarshalCanonical(archEF)
-	if err != nil {
+	if err := writeEntitiesFilePreservingUnknown(archPath, archRawMap, archEF); err != nil {
 		return err
 	}
-	if err := WriteFileAtomic(archPath, archRaw, 0o644); err != nil {
-		return err
-	}
-	// Always rewrite private entities.json even if empty so reindex never sees duplicates.
-	privRaw, err := MarshalCanonical(privEF)
-	if err != nil {
-		return err
-	}
-	return WriteFileAtomic(privPath, privRaw, 0o644)
+	return writeEntitiesFilePreservingUnknown(privPath, privRawMap, privEF)
 }
 
 // PromoteSharedEventOnDisk moves eventID from private/<owner>/entities.json into
@@ -254,11 +322,11 @@ func PromoteSharedEventOnDisk(locker *EntryLocker, archiveDir, ownerUsername, ev
 	privPath := entitiesFilePath(archiveDir, "private", ownerUsername)
 	archPath := entitiesFilePath(archiveDir, "archive", "")
 
-	privEF, err := readEntitiesFile(privPath)
+	privEF, privRawMap, err := readEntitiesFileWithRaw(privPath)
 	if err != nil {
 		return err
 	}
-	archEF, err := readEntitiesFile(archPath)
+	archEF, archRawMap, err := readEntitiesFileWithRaw(archPath)
 	if err != nil {
 		return err
 	}
@@ -279,17 +347,95 @@ func PromoteSharedEventOnDisk(locker *EntryLocker, archiveDir, ownerUsername, ev
 	}
 	privEF.SharedEvents = keptEvs
 	archEF.SharedEvents = append(archEF.SharedEvents, *promoted)
+	archRawMap = carryPromotedRawArrayItem(archRawMap, privRawMap, "shared_events", eventID)
 
-	archRaw, err := MarshalCanonical(archEF)
+	if err := writeEntitiesFilePreservingUnknown(archPath, archRawMap, archEF); err != nil {
+		return err
+	}
+	return writeEntitiesFilePreservingUnknown(privPath, privRawMap, privEF)
+}
+
+func carryPromotedRawArrayItem(archRaw, privRaw map[string]any, field, id string) map[string]any {
+	if archRaw == nil || privRaw == nil {
+		return archRaw
+	}
+	pArr, ok := privRaw[field].([]any)
+	if !ok {
+		return archRaw
+	}
+	for _, item := range pArr {
+		m, ok := item.(map[string]any)
+		if ok && m["id"] == id {
+			aArr, _ := archRaw[field].([]any)
+			archRaw[field] = append(aArr, m)
+			break
+		}
+	}
+	return archRaw
+}
+
+// DeduplicatePromotedCatalogOnDisk resolves mid-promote crash leftovers where an
+// entity or shared event appears in both archive-wide entities.json and a user's
+// private entities.json: archive-wide wins and the stale private copy is pruned (C8).
+func DeduplicatePromotedCatalogOnDisk(locker *EntryLocker, archiveDir string) ([]string, error) {
+	if locker != nil {
+		defer locker.LockArchive(archiveDir)()
+	}
+	archPath := entitiesFilePath(archiveDir, "archive", "")
+	archEF, _, err := readEntitiesFileWithRaw(archPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := WriteFileAtomic(archPath, archRaw, 0o644); err != nil {
-		return err
+	archEnts := make(map[string]bool, len(archEF.Entities))
+	for _, e := range archEF.Entities {
+		archEnts[e.ID] = true
 	}
-	privRaw, err := MarshalCanonical(privEF)
+	archEvs := make(map[string]bool, len(archEF.SharedEvents))
+	for _, ev := range archEF.SharedEvents {
+		archEvs[ev.ID] = true
+	}
+
+	var warnings []string
+	privRoot := filepath.Join(archiveDir, "private")
+	privUsers, err := os.ReadDir(privRoot)
 	if err != nil {
-		return err
+		return nil, nil
 	}
-	return WriteFileAtomic(privPath, privRaw, 0o644)
+	for _, pu := range privUsers {
+		if !pu.IsDir() {
+			continue
+		}
+		privPath := filepath.Join(privRoot, pu.Name(), "entities.json")
+		privEF, privRaw, rErr := readEntitiesFileWithRaw(privPath)
+		if rErr != nil || (len(privEF.Entities) == 0 && len(privEF.SharedEvents) == 0) {
+			continue
+		}
+		changed := false
+		keptEnts := make([]EntityManifest, 0, len(privEF.Entities))
+		for _, e := range privEF.Entities {
+			if archEnts[e.ID] {
+				changed = true
+				warnings = append(warnings, fmt.Sprintf("pruned mid-promote duplicate entity %s from private/%s/entities.json", e.ID, pu.Name()))
+				continue
+			}
+			keptEnts = append(keptEnts, e)
+		}
+		keptEvs := make([]SharedEventManifest, 0, len(privEF.SharedEvents))
+		for _, ev := range privEF.SharedEvents {
+			if archEvs[ev.ID] {
+				changed = true
+				warnings = append(warnings, fmt.Sprintf("pruned mid-promote duplicate shared_event %s from private/%s/entities.json", ev.ID, pu.Name()))
+				continue
+			}
+			keptEvs = append(keptEvs, ev)
+		}
+		if changed {
+			privEF.Entities = keptEnts
+			privEF.SharedEvents = keptEvs
+			if wErr := writeEntitiesFilePreservingUnknown(privPath, privRaw, privEF); wErr != nil {
+				return warnings, wErr
+			}
+		}
+	}
+	return warnings, nil
 }

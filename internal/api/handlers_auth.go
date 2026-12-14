@@ -61,8 +61,16 @@ func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleNostrVerify(w http.ResponseWriter, r *http.Request) {
+	if err := s.checkAuthIPRateLimit(r); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	body, err := readBodyBytes(r)
 	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if err := s.verifyJSONOriginCSRF(r, body); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -71,10 +79,7 @@ func (s *Server) handleNostrVerify(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, err)
 		return
 	}
-	if err := s.checkAuthRateLimit(r, ev.PubKey); err != nil {
-		s.writeError(w, err)
-		return
-	}
+	// Do NOT touch any per-pubkey bucket before verifying the signature (Must-Fix A2).
 	res, err := s.auth.VerifyNostrSignIn(r.Context(), &ev, s.ExpectedRequestURL(r), r.Method)
 	if err != nil {
 		s.writeError(w, err)
@@ -120,6 +125,10 @@ func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, err)
 		return
 	}
+	if err := s.verifyJSONOriginCSRF(r, body); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	var req struct {
 		Identifier string `json:"identifier"`
 		Username   string `json:"username"`
@@ -137,12 +146,13 @@ func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 	if ident == "" {
 		ident = req.Email
 	}
-	if err := s.checkAuthRateLimit(r, ident); err != nil {
+	if err := s.checkPasswordLoginRateLimit(r, ident); err != nil {
 		s.writeError(w, err)
 		return
 	}
 	sess, err := s.auth.LoginPassword(r.Context(), ident, req.Password)
 	if err != nil {
+		s.recordPasswordLoginFailure(r, ident)
 		s.writeError(w, err)
 		return
 	}
@@ -160,23 +170,33 @@ func (s *Server) handleAcceptInvitation(w http.ResponseWriter, r *http.Request) 
 		s.writeError(w, err)
 		return
 	}
+	if err := s.verifyJSONOriginCSRF(r, body); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	var req struct {
-		Token        string `json:"token"`
-		SignupTicket string `json:"signup_ticket"`
-		Username     string `json:"username"`
-		DisplayName  string `json:"display_name"`
-		Password     string `json:"password"`
+		Token        string       `json:"token"`
+		SignupTicket string       `json:"signup_ticket"`
+		Username     string       `json:"username"`
+		DisplayName  string       `json:"display_name"`
+		Password     string       `json:"password"`
+		AuthEvent    *nostr.Event `json:"auth_event"`
 	}
 	if err := decodeJSON(body, &req); err != nil {
 		s.writeError(w, err)
 		return
 	}
 
+	callerUID := ""
+	if p, aErr := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), body); aErr == nil && p != nil {
+		callerUID = p.UserID
+	}
+
 	var res *auth.AcceptInviteResult
 	if req.SignupTicket != "" {
 		res, err = s.auth.AcceptNpubInvite(r.Context(), req.SignupTicket, req.Username, req.DisplayName)
 	} else {
-		res, err = s.auth.AcceptEmailInvite(r.Context(), req.Token, req.Username, req.DisplayName, req.Password)
+		res, err = s.auth.AcceptEmailInviteWithProof(r.Context(), req.Token, req.Username, req.DisplayName, req.Password, req.AuthEvent, s.ExpectedRequestURL(r), r.Method, callerUID)
 	}
 	if err != nil {
 		s.writeError(w, err)
@@ -213,7 +233,7 @@ func (s *Server) handlePatchProfile(w http.ResponseWriter, r *http.Request, p *a
 		s.writeError(w, err)
 		return
 	}
-	u, err := s.auth.UpdateProfile(r.Context(), p.UserID, p.TokenID, patch)
+	u, err := s.auth.UpdateProfile(r.Context(), p.UserID, p.TokenID, p.TokenKind, s.ExpectedRequestURL(r), r.Method, patch)
 	if err != nil {
 		s.writeError(w, err)
 		return

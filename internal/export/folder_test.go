@@ -217,8 +217,8 @@ func TestExportFolder_ManifestHashesEncryptedPrivateAndFutureLocked(t *testing.T
 	if err != nil {
 		t.Fatalf("ExportFolder(alex): %v", err)
 	}
-	if !strings.HasPrefix(resAlex.ExportDir, "archives/family/private/alex/exports/") {
-		t.Fatalf("expected private export under private/alex/exports/, got %q", resAlex.ExportDir)
+	if !strings.HasPrefix(resAlex.ExportDir, "archives/family/exports/private/alex/") {
+		t.Fatalf("expected private export under exports/private/alex/, got %q", resAlex.ExportDir)
 	}
 	if resAlex.EntryCount != 1 {
 		t.Fatalf("expected 1 entry in alex private export, got %+v", resAlex)

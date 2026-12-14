@@ -121,6 +121,23 @@ func RandomEpochHex() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
+// RotateSyncEpoch generates and persists a new server_meta.sync_epoch value so
+// sync clients detect stale cursors after a database restore.
+func RotateSyncEpoch(ctx context.Context, sqlDB *sql.DB) (string, error) {
+	epoch, err := RandomEpochHex()
+	if err != nil {
+		return "", err
+	}
+	if _, err := sqlDB.ExecContext(ctx,
+		`INSERT INTO server_meta (key, value) VALUES ('sync_epoch', ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		epoch,
+	); err != nil {
+		return "", fmt.Errorf("rotate sync_epoch: %w", err)
+	}
+	return epoch, nil
+}
+
 // NextChangeSeq increments server_meta.change_seq inside tx and returns the new value.
 func NextChangeSeq(ctx context.Context, tx *sql.Tx) (int64, error) {
 	var seq int64

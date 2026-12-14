@@ -3,7 +3,6 @@ package archive
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -32,14 +31,18 @@ type ReconcileReport struct {
 // manifest_sha256, current_revision, visibility, or manifest_relpath lag disk.
 func ReconcileStartup(ctx context.Context, dataDir string, sqlDB *sql.DB, locker *EntryLocker) (*ReconcileReport, error) {
 	rep := &ReconcileReport{}
-	archivesRoot := filepath.Join(dataDir, "archives")
+	absDataDir, err := filepath.Abs(filepath.Clean(dataDir))
+	if err != nil {
+		return nil, err
+	}
+	archivesRoot := filepath.Join(absDataDir, "archives")
 	if _, err := os.Stat(archivesRoot); errors.Is(err, os.ErrNotExist) {
 		return rep, nil
 	} else if err != nil {
 		return nil, err
 	}
 
-	cleaned, err := cleanTempFiles(archivesRoot)
+	cleaned, err := cleanTempFilesWithDB(ctx, archivesRoot, sqlDB, rep)
 	if err != nil {
 		return nil, err
 	}
@@ -56,9 +59,20 @@ func ReconcileStartup(ctx context.Context, dataDir string, sqlDB *sql.DB, locker
 			continue
 		}
 		archDir := filepath.Join(archivesRoot, de.Name())
+		if catWarns, cErr := DeduplicatePromotedCatalogOnDisk(locker, archDir); cErr != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("dedup catalog %s: %v", de.Name(), cErr))
+		} else {
+			rep.Warnings = append(rep.Warnings, catWarns...)
+		}
 		archManifest, err := ReadArchiveManifest(archDir)
 		if err != nil {
-			continue
+			var dbID string
+			if qErr := sqlDB.QueryRowContext(ctx, `SELECT id FROM archives WHERE slug = ?`, de.Name()).Scan(&dbID); qErr == nil && dbID != "" {
+				archManifest = ArchiveManifest{ID: dbID, Slug: de.Name()}
+			} else {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("reconcile %s: %v", de.Name(), err))
+				continue
+			}
 		}
 
 		// Discover all entry directories and reconcile folder placement first.
@@ -69,6 +83,9 @@ func ReconcileStartup(ctx context.Context, dataDir string, sqlDB *sql.DB, locker
 				if wErr != nil || !d.IsDir() {
 					return nil
 				}
+				if d.Name() == "exports" {
+					return filepath.SkipDir
+				}
 				if _, err := os.Stat(filepath.Join(path, "entry.json")); err == nil {
 					entryDirs = append(entryDirs, path)
 					return filepath.SkipDir
@@ -78,28 +95,66 @@ func ReconcileStartup(ctx context.Context, dataDir string, sqlDB *sql.DB, locker
 		}
 		sort.Strings(entryDirs)
 
+		// Deduplicate multiple folders claiming the same entry ID so startup reconcile
+		// stays idempotent across restarts (C10).
+		type candEntry struct {
+			dir      string
+			manifest EntryManifest
+			raw      []byte
+		}
+		byID := map[string][]candEntry{}
+		var orderedIDs []string
 		for _, ed := range entryDirs {
-			if err := reconcileOneEntry(ctx, archDir, archManifest.ID, ed, sqlDB, locker, rep); err != nil {
-				rep.Warnings = append(rep.Warnings, fmt.Sprintf("reconcile %s: %v", ed, err))
+			rawM, rErr := os.ReadFile(filepath.Join(ed, "entry.json"))
+			if rErr != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("reconcile %s: %v", ed, rErr))
+				continue
+			}
+			var m EntryManifest
+			if jErr := DecodeJSONUseNumber(rawM, &m); jErr != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("reconcile %s: %v", ed, jErr))
+				continue
+			}
+			normalizeEntryManifest(&m)
+			if vErr := ValidateEntryManifestForIndex(&m); vErr != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("reconcile %s: %v", ed, vErr))
+				continue
+			}
+			if _, seen := byID[m.ID]; !seen {
+				orderedIDs = append(orderedIDs, m.ID)
+			}
+			byID[m.ID] = append(byID[m.ID], candEntry{dir: ed, manifest: m, raw: rawM})
+		}
+
+		for _, eid := range orderedIDs {
+			cands := byID[eid]
+			chosen := cands[0]
+			if len(cands) > 1 {
+				var dbRel string
+				if sqlDB.QueryRowContext(ctx, `SELECT manifest_relpath FROM entries WHERE id = ?`, eid).Scan(&dbRel) == nil && dbRel != "" {
+					for _, c := range cands {
+						rel, _ := RelSlash(archDir, filepath.Join(c.dir, "entry.json"))
+						if rel == dbRel {
+							chosen = c
+							break
+						}
+					}
+				}
+				for _, c := range cands {
+					if c.dir != chosen.dir {
+						rep.Warnings = append(rep.Warnings, fmt.Sprintf("duplicate folder for entry %s skipped during reconcile: %s (keeping %s)", eid, c.dir, chosen.dir))
+					}
+				}
+			}
+			if err := reconcileOneEntry(ctx, absDataDir, archDir, archManifest.ID, chosen.dir, chosen.manifest, chosen.raw, sqlDB, locker, rep); err != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("reconcile %s: %v", chosen.dir, err))
 			}
 		}
 	}
 	return rep, nil
 }
 
-func reconcileOneEntry(ctx context.Context, archDir, archiveID, entryDir string, sqlDB *sql.DB, locker *EntryLocker, rep *ReconcileReport) error {
-	rawM, err := os.ReadFile(filepath.Join(entryDir, "entry.json"))
-	if err != nil {
-		return err
-	}
-	var m EntryManifest
-	if err := DecodeJSONUseNumber(rawM, &m); err != nil {
-		return err
-	}
-	normalizeEntryManifest(&m)
-	if err := ValidateEntryManifest(&m); err != nil {
-		return err
-	}
+func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDir string, m EntryManifest, rawM []byte, sqlDB *sql.DB, locker *EntryLocker, rep *ReconcileReport) error {
 	if locker != nil {
 		defer locker.Lock(m.ID)()
 	}
@@ -109,8 +164,8 @@ func reconcileOneEntry(ctx context.Context, archDir, archiveID, entryDir string,
 	if err != nil {
 		return err
 	}
-	relBucket, relErr := filepath.Rel(expectedBucket, entryDir)
-	if relErr != nil || strings.HasPrefix(relBucket, "..") {
+	relBucket, relErr := RelSlash(expectedBucket, entryDir)
+	if relErr != nil || relBucket == ".." || strings.HasPrefix(relBucket, "../") {
 		moved, mvErr := MoveEntryForVisibility(archDir, entryDir, m.Visibility, m.OwnerUsername)
 		if mvErr != nil {
 			return mvErr
@@ -119,25 +174,8 @@ func reconcileOneEntry(ctx context.Context, archDir, archiveID, entryDir string,
 		rep.FoldersMoved++
 	}
 
-	relManifest, err := filepath.Rel(archDir, filepath.Join(entryDir, "entry.json"))
+	relManifest, err := RelSlash(archDir, filepath.Join(entryDir, "entry.json"))
 	if err != nil {
-		return err
-	}
-	relManifest = filepath.ToSlash(relManifest)
-
-	var dbVis, dbRel, dbSHA string
-	var dbRev int
-	var exists bool
-	err = sqlDB.QueryRowContext(ctx,
-		`SELECT visibility, manifest_relpath, manifest_sha256, current_revision FROM entries WHERE id = ?`,
-		m.ID,
-	).Scan(&dbVis, &dbRel, &dbSHA, &dbRev)
-	if err == nil {
-		exists = true
-		if dbVis == m.Visibility && dbRel == relManifest && dbSHA == mSHA && dbRev == m.Revision.Version {
-			return nil
-		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 
@@ -146,6 +184,35 @@ func reconcileOneEntry(ctx context.Context, archDir, archiveID, entryDir string,
 		_ = DecodeJSONUseNumber(rawSt, &st)
 	}
 	normalizeEntryState(&st, m.ID, m.Revision.Version, mSHA)
+
+	var dbVis, dbRel, dbSHA, dbType string
+	var dbDel sql.NullString
+	var dbRev int
+	var exists bool
+	err = sqlDB.QueryRowContext(ctx,
+		`SELECT visibility, manifest_relpath, manifest_sha256, current_revision, deleted_utc, entry_type
+		   FROM entries WHERE id = ?`,
+		m.ID,
+	).Scan(&dbVis, &dbRel, &dbSHA, &dbRev, &dbDel, &dbType)
+	if err == nil {
+		exists = true
+		if dbVis == m.Visibility && dbRel == relManifest && dbSHA == mSHA && dbRev == m.Revision.Version &&
+			dbType == m.Type && dbDel.String == deref(st.DeletedUTC) && dbDel.Valid == (st.DeletedUTC != nil) {
+			var dbEnts, dbLinks, dbMeds, dbRevs int
+			_ = sqlDB.QueryRowContext(ctx,
+				`SELECT (SELECT COUNT(*) FROM entry_entities WHERE entry_id = ?),
+				        (SELECT COUNT(*) FROM record_links WHERE from_entry_id = ?),
+				        (SELECT COUNT(*) FROM media_assets WHERE entry_id = ?),
+				        (SELECT COUNT(*) FROM entry_revisions WHERE entry_id = ?)`,
+				m.ID, m.ID, m.ID, m.ID,
+			).Scan(&dbEnts, &dbLinks, &dbMeds, &dbRevs)
+			if dbEnts == len(m.EntityIDs) && dbLinks == len(m.Links) && dbMeds == len(m.Media) && dbRevs >= 1 {
+				return nil
+			}
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 
 	tx, err := sqlDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -179,95 +246,19 @@ func reconcileOneEntry(ctx context.Context, archDir, archiveID, entryDir string,
 		m.Revision.CreatedUTC,
 	)
 
-	seq, err := db.NextChangeSeq(ctx, tx)
-	if err != nil {
+	if err := IndexEntryInTx(ctx, tx, IndexEntryOptions{
+		DataDir:     dataDir,
+		ArchiveID:   archiveID,
+		ArchDir:     archDir,
+		EntryDir:    entryDir,
+		Manifest:    m,
+		State:       st,
+		ManifestSHA: mSHA,
+		OwnerUserID: ownerUID,
+		ActorUserID: ownerUID,
+		Warnings:    &rep.Warnings,
+	}); err != nil {
 		return err
-	}
-	encMode := "none"
-	var encPayload *string
-	if m.Encryption != nil {
-		encMode = m.Encryption.Mode
-		p := m.Encryption.PayloadRelpath
-		encPayload = &p
-	}
-	extB, _ := json.Marshal(nonNilMap(m.Extensions))
-	var tagsJ, sourcesJ *string
-	if len(m.Tags) > 0 {
-		b, _ := json.Marshal(m.Tags)
-		s := string(b)
-		tagsJ = &s
-	}
-	if len(m.Sources) > 0 {
-		b, _ := json.Marshal(m.Sources)
-		s := string(b)
-		sourcesJ = &s
-	}
-	var titleV, bodyV, captionV, locLabel *string
-	var locLat, locLon *float64
-	if encMode == "none" {
-		titleV, bodyV, captionV = m.Title, m.Body, m.Caption
-		locLabel, locLat, locLon = m.Location.Label, m.Location.Lat, m.Location.Lon
-	}
-
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO entries (
-			id, archive_id, owner_user_id, entry_type, provenance, visibility,
-			unlock_at_utc, encryption_mode, encrypted_payload_relpath,
-			recorded_utc, recorded_timezone, date_sort, date_start, date_end,
-			date_precision, date_timezone, date_display_label,
-			title, body, caption, location_label, location_lat, location_lon,
-			tags_json, sources_json, ots_status, ots_btc_block, ots_verified_utc,
-			external_id, extensions_json, manifest_relpath, manifest_sha256,
-			current_revision, deleted_utc, change_seq
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(id) DO UPDATE SET
-			visibility = excluded.visibility,
-			unlock_at_utc = excluded.unlock_at_utc,
-			date_sort = excluded.date_sort,
-			date_start = excluded.date_start,
-			date_end = excluded.date_end,
-			date_precision = excluded.date_precision,
-			title = excluded.title,
-			body = excluded.body,
-			caption = excluded.caption,
-			location_label = excluded.location_label,
-			tags_json = excluded.tags_json,
-			sources_json = excluded.sources_json,
-			extensions_json = excluded.extensions_json,
-			manifest_relpath = excluded.manifest_relpath,
-			manifest_sha256 = excluded.manifest_sha256,
-			current_revision = excluded.current_revision,
-			deleted_utc = excluded.deleted_utc,
-			change_seq = excluded.change_seq`,
-		m.ID, archiveID, ownerUID, m.Type, m.Provenance, m.Visibility,
-		m.Unlock.AtUTC, encMode, encPayload,
-		m.Times.RecordedUTC, m.Times.RecordedTimezone,
-		m.Times.DateAbout.DateSort, m.Times.DateAbout.DateStart, m.Times.DateAbout.DateEnd,
-		m.Times.DateAbout.Precision, m.Times.DateAbout.Timezone, m.Times.DateAbout.DisplayLabel,
-		titleV, bodyV, captionV, locLabel, locLat, locLon,
-		tagsJ, sourcesJ, st.OTS.Status, st.OTS.BTCBlock, st.OTS.VerifiedUTC,
-		m.ExternalID, string(extB), relManifest, mSHA,
-		m.Revision.Version, st.DeletedUTC, seq,
-	); err != nil {
-		return err
-	}
-
-	revID, _ := uuid.NewV7()
-	_, _ = tx.ExecContext(ctx,
-		`INSERT INTO entry_revisions (id, entry_id, version, manifest_relpath, manifest_sha256, ots_proof_relpath, created_utc, created_by_user_id, drafted_by)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(entry_id, version) DO UPDATE SET manifest_relpath = excluded.manifest_relpath, manifest_sha256 = excluded.manifest_sha256`,
-		revID.String(), m.ID, m.Revision.Version, relManifest, mSHA, st.OTS.ProofRelpath, m.Revision.CreatedUTC, ownerUID, m.Revision.DraftedBy,
-	)
-
-	_, _ = tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE entry_id = ?`, m.ID)
-	if encMode == "none" && st.DeletedUTC == nil {
-		_, _ = tx.ExecContext(ctx,
-			`INSERT INTO entries_fts (entry_id, archive_id, title, body, caption, transcript_text, location_label, tags_text, world_text)
-			 VALUES (?, ?, ?, ?, ?, '', ?, ?, '')`,
-			m.ID, archiveID, deref(m.Title), deref(m.Body), deref(m.Caption),
-			deref(m.Location.Label), strings.Join(m.Tags, " "),
-		)
 	}
 
 	if exists && (dbVis == "family" || dbVis == "public") && (m.Visibility == "private" || m.Visibility == "after_death") {
@@ -290,4 +281,40 @@ func reconcileOneEntry(ctx context.Context, archDir, archiveID, entryDir string,
 	}
 	rep.EntriesSynced++
 	return nil
+}
+
+func cleanTempFilesWithDB(ctx context.Context, root string, sqlDB *sql.DB, rep *ReconcileReport) (int, error) {
+	count := 0
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".trash-") {
+				entryID := strings.TrimPrefix(d.Name(), ".trash-")
+				if sqlDB != nil && entryID != "" {
+					var dbRel string
+					if qErr := sqlDB.QueryRowContext(ctx, `SELECT manifest_relpath FROM entries WHERE id = ?`, entryID).Scan(&dbRel); qErr == nil && dbRel != "" {
+						restoreDir := filepath.Join(filepath.Dir(path), filepath.Base(filepath.Dir(filepath.FromSlash(dbRel))))
+						if rErr := os.Rename(path, restoreDir); rErr == nil {
+							rep.Warnings = append(rep.Warnings, fmt.Sprintf("restored uncommitted .trash folder for %s -> %s", entryID, restoreDir))
+							return filepath.SkipDir
+						}
+					}
+				}
+				if rmErr := os.RemoveAll(path); rmErr == nil {
+					count++
+				}
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if isExactTempFile(d.Name()) {
+			if rmErr := os.Remove(path); rmErr == nil {
+				count++
+			}
+		}
+		return nil
+	})
+	return count, err
 }

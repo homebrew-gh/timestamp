@@ -33,10 +33,14 @@ type Server struct {
 	rateLimitPerIP   int
 	rateLimitPerAcct int
 	now              func() time.Time
+	StartupWarnings  []string
 }
 
 // NewServer constructs an HTTP handler wired to all Phase 1 routes.
 func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server {
+	if absDir, err := config.ResolveDataDir(cfg.DataDir); err == nil {
+		cfg.DataDir = absDir
+	}
 	s := &Server{
 		cfg:              cfg,
 		db:               sqlDB,
@@ -48,8 +52,15 @@ func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server 
 		rateLimitPerAcct: 30,
 		now:              func() time.Time { return time.Now().UTC() },
 	}
-	if _, err := archive.ReconcileStartup(context.Background(), cfg.DataDir, sqlDB, s.locker); err != nil {
-		fmt.Fprintf(os.Stderr, "startup reconcile warning: %v\n", err)
+	if rep, err := archive.ReconcileStartup(context.Background(), cfg.DataDir, sqlDB, s.locker); err != nil {
+		msg := fmt.Sprintf("startup reconcile warning: %v", err)
+		s.StartupWarnings = append(s.StartupWarnings, msg)
+		fmt.Fprintln(os.Stderr, msg)
+	} else if len(rep.Warnings) > 0 {
+		s.StartupWarnings = append(s.StartupWarnings, rep.Warnings...)
+		for _, w := range rep.Warnings {
+			fmt.Fprintf(os.Stderr, "startup reconcile warning: %s\n", w)
+		}
 	}
 	s.registerRoutes()
 	return s
@@ -61,18 +72,42 @@ func (s *Server) SetRateLimits(perIP, perAccount int) {
 	s.rateLimitPerAcct = perAccount
 }
 
-func (s *Server) checkAuthRateLimit(r *http.Request, accountKey string) error {
+func (s *Server) checkAuthRateLimit(r *http.Request, _ string) error {
+	return s.checkAuthIPRateLimit(r)
+}
+
+func (s *Server) checkAuthIPRateLimit(r *http.Request) error {
 	now := s.now()
-	ip := clientIPFromRequest(r, s.cfg.TrustProxy)
+	trusted := parseTrustedProxyCIDRs(s.cfg.TrustedProxies, s.cfg.TrustProxy)
+	ip := clientIPFromRequest(r, s.cfg.TrustProxy, trusted)
+	if !s.limiter.Allow("ip:"+ip, now, s.rateLimitPerIP, time.Minute) {
+		return ErrRateLimited
+	}
+	return nil
+}
+
+func (s *Server) checkPasswordLoginRateLimit(r *http.Request, accountKey string) error {
+	now := s.now()
+	trusted := parseTrustedProxyCIDRs(s.cfg.TrustedProxies, s.cfg.TrustProxy)
+	ip := clientIPFromRequest(r, s.cfg.TrustProxy, trusted)
 	if !s.limiter.Allow("ip:"+ip, now, s.rateLimitPerIP, time.Minute) {
 		return ErrRateLimited
 	}
 	if acct := strings.ToLower(strings.TrimSpace(accountKey)); acct != "" {
-		if !s.limiter.Allow("acct:"+acct, now, s.rateLimitPerAcct, time.Minute) {
+		if !s.limiter.Check("fail:"+acct+"|"+ip, now, s.rateLimitPerAcct, time.Minute) {
 			return ErrRateLimited
 		}
 	}
 	return nil
+}
+
+func (s *Server) recordPasswordLoginFailure(r *http.Request, accountKey string) {
+	now := s.now()
+	trusted := parseTrustedProxyCIDRs(s.cfg.TrustedProxies, s.cfg.TrustProxy)
+	ip := clientIPFromRequest(r, s.cfg.TrustProxy, trusted)
+	if acct := strings.ToLower(strings.TrimSpace(accountKey)); acct != "" {
+		s.limiter.Record("fail:"+acct+"|"+ip, now, time.Minute)
+	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -104,48 +139,48 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/nostr-keys", s.withHumanAuth(s.handleAdminAttachNostrKey))
 
 	// Archives, members/invitations, preferences, exports
-	s.mux.HandleFunc("GET /api/v1/archives", s.withAuth(s.handleListArchives))
-	s.mux.HandleFunc("POST /api/v1/archives", s.withAuth(s.handleCreateArchive))
-	s.mux.HandleFunc("GET /api/v1/archives/{slug}/preferences", s.withAuth(s.handleGetUserPrefs))
-	s.mux.HandleFunc("PUT /api/v1/archives/{slug}/preferences", s.withAuth(s.handlePutUserPrefs))
-	s.mux.HandleFunc("GET /api/v1/archives/{slug}/display-defaults", s.withAuth(s.handleGetArchivePrefs))
-	s.mux.HandleFunc("PUT /api/v1/archives/{slug}/display-defaults", s.withAuth(s.handlePutArchivePrefs))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/export/folder", s.withAuth(s.handleExportFolder))
+	s.mux.HandleFunc("GET /api/v1/archives", s.withReadScope(s.handleListArchives))
+	s.mux.HandleFunc("POST /api/v1/archives", s.withWriteScope(s.handleCreateArchive))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/preferences", s.withReadScope(s.handleGetUserPrefs))
+	s.mux.HandleFunc("PUT /api/v1/archives/{slug}/preferences", s.withWriteScope(s.handlePutUserPrefs))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/display-defaults", s.withReadScope(s.handleGetArchivePrefs))
+	s.mux.HandleFunc("PUT /api/v1/archives/{slug}/display-defaults", s.withWriteScope(s.handlePutArchivePrefs))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/export/folder", s.withWriteScope(s.handleExportFolder))
 
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/invitations", s.withHumanAuth(s.handleListInvites))
 	s.mux.HandleFunc("POST /api/v1/archives/{slug}/invitations", s.withHumanAuth(s.handleCreateInvite))
 	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/invitations/{id}", s.withHumanAuth(s.handleRevokeInvite))
 
 	// Entities, entity links, shared events
-	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entities", s.withAuth(s.handleListEntities))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entities", s.withAuth(s.handleCreateEntity))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entities/{id}/make-archive-wide", s.withAuth(s.handleMakeEntityArchiveWide))
-	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entity-links", s.withAuth(s.handleListEntityLinks))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entity-links", s.withAuth(s.handleCreateEntityLink))
-	s.mux.HandleFunc("GET /api/v1/archives/{slug}/shared-events", s.withAuth(s.handleListSharedEvents))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/shared-events", s.withAuth(s.handleCreateSharedEvent))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/shared-events/{id}/make-archive-wide", s.withAuth(s.handleMakeEventArchiveWide))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entities", s.withReadScope(s.handleListEntities))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entities", s.withWriteScope(s.handleCreateEntity))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entities/{id}/make-archive-wide", s.withWriteScope(s.handleMakeEntityArchiveWide))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entity-links", s.withReadScope(s.handleListEntityLinks))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entity-links", s.withWriteScope(s.handleCreateEntityLink))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/shared-events", s.withReadScope(s.handleListSharedEvents))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/shared-events", s.withWriteScope(s.handleCreateSharedEvent))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/shared-events/{id}/make-archive-wide", s.withWriteScope(s.handleMakeEventArchiveWide))
 
 	// Entries, drafts, sharing, timelines, world snapshots, pins
-	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries", s.withAuth(s.handleListEntries))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries", s.withAuth(s.handleCreateEntry))
-	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries/{id}", s.withAuth(s.handleGetEntry))
-	s.mux.HandleFunc("PATCH /api/v1/archives/{slug}/entries/{id}", s.withAuth(s.handlePatchEntry))
-	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/entries/{id}", s.withAuth(s.handleDeleteEntry))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries/{id}/restore", s.withAuth(s.handleRestoreEntry))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries/{id}/share", s.withAuth(s.handleShareEntry))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries", s.withReadScope(s.handleListEntries))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries", s.withWriteScope(s.handleCreateEntry))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries/{id}", s.withReadScope(s.handleGetEntry))
+	s.mux.HandleFunc("PATCH /api/v1/archives/{slug}/entries/{id}", s.withWriteScope(s.handlePatchEntry))
+	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/entries/{id}", s.withWriteScope(s.handleDeleteEntry))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries/{id}/restore", s.withWriteScope(s.handleRestoreEntry))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries/{id}/share", s.withWriteScope(s.handleShareEntry))
 
-	s.mux.HandleFunc("GET /api/v1/archives/{slug}/drafts", s.withAuth(s.handleListDrafts))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/drafts", s.withAuth(s.handleCreateDraft))
-	s.mux.HandleFunc("PUT /api/v1/archives/{slug}/drafts/{id}", s.withAuth(s.handleUpdateDraft))
-	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/drafts/{id}", s.withAuth(s.handleDeleteDraft))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/drafts/{id}/done", s.withAuth(s.handleDoneDraft))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/drafts", s.withAnyScope([]string{"read", "draft"}, s.handleListDrafts))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/drafts", s.withDraftOrWriteScope(s.handleCreateDraft))
+	s.mux.HandleFunc("PUT /api/v1/archives/{slug}/drafts/{id}", s.withDraftOrWriteScope(s.handleUpdateDraft))
+	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/drafts/{id}", s.withDraftOrWriteScope(s.handleDeleteDraft))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/drafts/{id}/done", s.withWriteScope(s.handleDoneDraft))
 
-	s.mux.HandleFunc("GET /api/v1/archives/{slug}/timeline/wall", s.withAuth(s.handleTimelineWall))
-	s.mux.HandleFunc("GET /api/v1/archives/{slug}/timeline/dial", s.withAuth(s.handleTimelineDial))
-	s.mux.HandleFunc("GET /api/v1/archives/{slug}/world/{date}", s.withAuth(s.handleWorldDate))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries/{id}/pins", s.withAuth(s.handleAddPin))
-	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/entries/{id}/pins/{worldItemId}", s.withAuth(s.handleDeletePin))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/timeline/wall", s.withReadScope(s.handleTimelineWall))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/timeline/dial", s.withReadScope(s.handleTimelineDial))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/world/{date}", s.withReadScope(s.handleWorldDate))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries/{id}/pins", s.withWriteScope(s.handleAddPin))
+	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/entries/{id}/pins/{worldItemId}", s.withWriteScope(s.handleDeletePin))
 }
 
 // SetPublicURL updates the server's configured canonical PublicURL (useful for tests or CLI flags).
@@ -154,7 +189,8 @@ func (s *Server) SetPublicURL(raw string) {
 }
 
 // ExpectedRequestURL computes the canonical absolute URL used for NIP-98 u-tag
-// verification from cfg.PublicURL (trusting forwarded headers only if cfg.TrustProxy is set).
+// verification from cfg.PublicURL. PublicURL is always authoritative for scheme
+// and host so forwarded headers can never spoof host binding (Must-Fix A3).
 func (s *Server) ExpectedRequestURL(r *http.Request) string {
 	base := strings.TrimRight(strings.TrimSpace(s.cfg.PublicURL), "/")
 	if base == "" {
@@ -168,17 +204,7 @@ func (s *Server) ExpectedRequestURL(r *http.Request) string {
 	if err != nil || !u.IsAbs() || u.Host == "" {
 		return base + r.URL.RequestURI()
 	}
-	scheme := u.Scheme
-	host := u.Host
-	if s.cfg.TrustProxy {
-		if fp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); fp != "" {
-			scheme = fp
-		}
-		if fh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fh != "" {
-			host = fh
-		}
-	}
-	return fmt.Sprintf("%s://%s%s%s", scheme, host, strings.TrimRight(u.Path, "/"), r.URL.RequestURI())
+	return fmt.Sprintf("%s://%s%s%s", u.Scheme, u.Host, strings.TrimRight(u.Path, "/"), r.URL.RequestURI())
 }
 
 type authedHandler func(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte)
@@ -229,7 +255,33 @@ func (s *Server) isHTTPS(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	return s.cfg.TrustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	trusted := parseTrustedProxyCIDRs(s.cfg.TrustedProxies, s.cfg.TrustProxy)
+	return isTrustedProxyRequest(r, s.cfg.TrustProxy, trusted) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func (s *Server) verifyJSONOriginCSRF(r *http.Request, body []byte) error {
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" && !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
+		return fmt.Errorf("%w: cross-site request rejected", auth.ErrForbidden)
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		expU, err := url.Parse(s.ExpectedRequestURL(r))
+		if err != nil {
+			return auth.ErrForbidden
+		}
+		origU, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(origU.Scheme, expU.Scheme) || !strings.EqualFold(origU.Host, expU.Host) {
+			return fmt.Errorf("%w: Origin mismatch", auth.ErrForbidden)
+		}
+	}
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct != "" || len(body) > 0 || origin != "" {
+		mt, _, err := mime.ParseMediaType(ct)
+		if err != nil || mt != "application/json" {
+			return fmt.Errorf("%w: application/json Content-Type required", auth.ErrForbidden)
+		}
+	}
+	return nil
 }
 
 func (s *Server) verifyCookieCSRF(r *http.Request, body []byte) error {
@@ -265,6 +317,30 @@ func (s *Server) withHumanAuth(next authedHandler) http.HandlerFunc {
 		}
 		next(w, r, p, body)
 	})
+}
+
+func (s *Server) withAnyScope(scopes []string, next authedHandler) http.HandlerFunc {
+	return s.withAuth(func(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
+		for _, sc := range scopes {
+			if p.HasScope(sc) {
+				next(w, r, p, body)
+				return
+			}
+		}
+		s.writeError(w, auth.ErrForbidden)
+	})
+}
+
+func (s *Server) withReadScope(next authedHandler) http.HandlerFunc {
+	return s.withAnyScope([]string{"read"}, next)
+}
+
+func (s *Server) withWriteScope(next authedHandler) http.HandlerFunc {
+	return s.withAnyScope([]string{"write"}, next)
+}
+
+func (s *Server) withDraftOrWriteScope(next authedHandler) http.HandlerFunc {
+	return s.withAnyScope([]string{"draft", "write"}, next)
 }
 
 func readBodyBytes(r *http.Request) ([]byte, error) {
@@ -304,6 +380,9 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrRateLimited):
 		status = http.StatusTooManyRequests
 		msg = err.Error()
+	case errors.Is(err, auth.ErrServiceBusy):
+		status = http.StatusServiceUnavailable
+		msg = err.Error()
 	case errors.Is(err, auth.ErrUnauthorized):
 		status = http.StatusUnauthorized
 		msg = err.Error()
@@ -324,6 +403,9 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 		msg = "conflict: resource already exists"
 	default:
 		fmt.Fprintf(os.Stderr, "internal server error: %v\n", err)
+	}
+	if s.cfg.DataDir != "" {
+		msg = strings.ReplaceAll(msg, s.cfg.DataDir, "<data_dir>")
 	}
 	s.writeJSON(w, status, map[string]any{"error": msg})
 }

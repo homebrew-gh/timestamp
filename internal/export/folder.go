@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -22,10 +23,11 @@ var ErrForbidden = errors.New("forbidden export scope")
 
 // Options configures a plain-folder export (SCHEMA.md §6).
 type Options struct {
-	IncludeOwnPrivate bool
-	IncludeOwnLegacy  bool
-	Scope             string // "" | "family" | "private"
-	Now               time.Time
+	IncludeOwnPrivate   bool
+	IncludeOwnLegacy    bool
+	AllowedVisibilities []string // empty means unrestricted (legacy/admin direct callers)
+	Scope               string   // "" | "family" | "private"
+	Now                 time.Time
 }
 
 // ManifestFile records one file included in an export bundle along with its SHA-256 hash.
@@ -67,23 +69,50 @@ func ExportFolder(
 	isArchiveOwner bool,
 	opts Options,
 ) (*Result, error) {
+	switch opts.Scope {
+	case "", "family", "private":
+	default:
+		return nil, fmt.Errorf("%w: invalid export scope %q", archive.ErrInvalid, opts.Scope)
+	}
+	allowsVis := func(v string) bool {
+		return len(opts.AllowedVisibilities) == 0 || slices.Contains(opts.AllowedVisibilities, v)
+	}
 	privateOnly := !isArchiveOwner || opts.Scope == "private"
 	if !isArchiveOwner && !opts.IncludeOwnPrivate && !opts.IncludeOwnLegacy {
 		return nil, fmt.Errorf("%w: non-owners may only export their own private or legacy entries", ErrForbidden)
 	}
+	if opts.IncludeOwnPrivate && !allowsVis("private") {
+		return nil, fmt.Errorf("%w: token does not allow private visibility", ErrForbidden)
+	}
+	if opts.IncludeOwnLegacy && !allowsVis("after_death") {
+		return nil, fmt.Errorf("%w: token does not allow after_death visibility", ErrForbidden)
+	}
+	if !privateOnly && !allowsVis("family") {
+		return nil, fmt.Errorf("%w: token does not allow family visibility", ErrForbidden)
+	}
 	if privateOnly && !opts.IncludeOwnPrivate && !opts.IncludeOwnLegacy {
+		if !allowsVis("private") {
+			return nil, fmt.Errorf("%w: token does not allow private visibility", ErrForbidden)
+		}
 		opts.IncludeOwnPrivate = true
 	}
 	if opts.Now.IsZero() {
 		opts.Now = time.Now().UTC()
 	}
 
+	absDataDir, err := filepath.Abs(filepath.Clean(dataDir))
+	if err != nil {
+		return nil, err
+	}
+	dataDir = absDataDir
 	archiveDir := filepath.Join(dataDir, "archives", archiveSlug)
 	exportsParent := filepath.Join(archiveDir, "exports")
+	dirPerm := os.FileMode(0o755)
 	if privateOnly && callerUsername != "" {
-		exportsParent = filepath.Join(archiveDir, "private", callerUsername, "exports")
+		exportsParent = filepath.Join(archiveDir, "exports", "private", callerUsername)
+		dirPerm = 0o700
 	}
-	if err := os.MkdirAll(exportsParent, 0o755); err != nil {
+	if err := os.MkdirAll(exportsParent, dirPerm); err != nil {
 		return nil, fmt.Errorf("create exports root: %w", err)
 	}
 
@@ -157,8 +186,8 @@ func ExportFolder(
 			if err != nil || !d.IsDir() {
 				return err
 			}
-			// Do not recurse into private/<user>/exports when walking private/<user>.
-			if filepath.Base(path) == "exports" && filepath.Dir(path) == filepath.Join(archiveDir, "private", callerUsername) {
+			// Defense-in-depth: never walk into exports trees.
+			if d.Name() == "exports" {
 				return filepath.SkipDir
 			}
 			manifestPath := filepath.Join(path, "entry.json")
@@ -168,12 +197,15 @@ func ExportFolder(
 			}
 			var m archive.EntryManifest
 			if jErr := json.Unmarshal(rawM, &m); jErr != nil {
-				return fmt.Errorf("parse %s: %w", manifestPath, jErr)
+				return fmt.Errorf("%w: invalid entry manifest JSON", archive.ErrInvalid)
 			}
 			if err := archive.ValidateEntryManifest(&m); err != nil {
-				return fmt.Errorf("invalid %s: %w", manifestPath, err)
+				return fmt.Errorf("invalid entry manifest: %w", err)
 			}
-			// Never export another user's private/after_death OR future time-locked entries (Rule 10).
+			// Never export another user's private/after_death, disallowed token visibility, OR future time-locked entries (Rule 10).
+			if !allowsVis(m.Visibility) {
+				return filepath.SkipDir
+			}
 			if (m.Visibility == "private" || m.Visibility == "after_death") && m.OwnerUsername != callerUsername {
 				return filepath.SkipDir
 			}
@@ -189,11 +221,11 @@ func ExportFolder(
 				return filepath.SkipDir
 			}
 
-			relEntryDir, err := filepath.Rel(archiveDir, path)
+			relEntryDir, err := archive.RelSlash(archiveDir, path)
 			if err != nil {
 				return err
 			}
-			dstEntryDir := filepath.Join(stagingDir, relEntryDir)
+			dstEntryDir := filepath.Join(stagingDir, filepath.FromSlash(relEntryDir))
 			if err := copyEntryBundle(ctx, path, dstEntryDir, m, st); err != nil {
 				return err
 			}
@@ -283,13 +315,13 @@ func ExportFolder(
 	}
 	committed = true
 
-	relExportDir, err := filepath.Rel(dataDir, finalDir)
+	relExportDir, err := archive.RelSlash(dataDir, finalDir)
 	if err != nil {
 		return nil, err
 	}
 	_ = sqlDB
 	return &Result{
-		ExportDir:     filepath.ToSlash(relExportDir),
+		ExportDir:     relExportDir,
 		EntryCount:    entryCount,
 		WorldDayCount: worldDayCount,
 	}, nil

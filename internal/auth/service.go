@@ -23,6 +23,7 @@ var (
 	ErrConflict       = errors.New("conflict")
 	ErrValidation     = errors.New("validation error")
 	ErrNotFound       = errors.New("not found")
+	ErrServiceBusy    = errors.New("service busy")
 )
 
 const (
@@ -109,6 +110,7 @@ type UserView struct {
 	Username          string  `json:"username"`
 	DisplayName       string  `json:"display_name"`
 	Email             *string `json:"email"`
+	PendingEmail      *string `json:"pending_email,omitempty"`
 	EmailResetAllowed bool    `json:"email_reset_allowed"`
 	Status            string  `json:"status"`
 	Role              string  `json:"role"`
@@ -239,10 +241,14 @@ func (s *Service) BootstrapAdmin(ctx context.Context, username, displayName, ema
 		return nil, fmt.Errorf("%w: users already exist; use invitations", ErrConflict)
 	}
 
+	var emailVerifiedPtr *string
+	if emailPtr != nil {
+		emailVerifiedPtr = &nowStr
+	}
 	if _, err := conn.ExecContext(ctx,
-		`INSERT INTO users (id, username, display_name, email, password_hash, status, role, created_utc)
-		 VALUES (?, ?, ?, ?, ?, 'active', 'admin', ?)`,
-		uid.String(), username, displayName, emailPtr, pwHash, nowStr,
+		`INSERT INTO users (id, username, display_name, email, email_verified_utc, password_hash, status, role, created_utc)
+		 VALUES (?, ?, ?, ?, ?, ?, 'active', 'admin', ?)`,
+		uid.String(), username, displayName, emailPtr, emailVerifiedPtr, pwHash, nowStr,
 	); err != nil {
 		return nil, fmt.Errorf("create admin user: %w", err)
 	}
@@ -312,13 +318,20 @@ func (s *Service) LoginPassword(ctx context.Context, identifier, password string
 		ident, strings.ToLower(ident),
 	).Scan(&u.ID, &u.Username, &u.DisplayName, &email, &resetAllowed, &u.Status, &u.Role, &pwHash)
 	if errors.Is(err, sql.ErrNoRows) || u.Status != "active" || !pwHash.Valid {
-		_ = VerifyPassword(password, dummyPasswordHash)
+		_, bErr := VerifyPasswordChecked(password, dummyPasswordHash)
+		if bErr != nil {
+			return nil, bErr
+		}
 		return nil, ErrUnauthorized
 	}
 	if err != nil {
 		return nil, err
 	}
-	if !VerifyPassword(password, pwHash.String) {
+	okPW, bErr := VerifyPasswordChecked(password, pwHash.String)
+	if bErr != nil {
+		return nil, bErr
+	}
+	if !okPW {
 		return nil, ErrUnauthorized
 	}
 	if email.Valid {
@@ -720,6 +733,12 @@ func (s *Service) RevokeInvite(ctx context.Context, archiveID, inviteID string) 
 
 // AcceptEmailInvite accepts an email invite, creates (or joins) an active user + archive membership, and returns a session.
 func (s *Service) AcceptEmailInvite(ctx context.Context, token, username, displayName, password string) (*AcceptInviteResult, error) {
+	return s.AcceptEmailInviteWithProof(ctx, token, username, displayName, password, nil, "", "", "")
+}
+
+// AcceptEmailInviteWithProof accepts an email invite, supporting existing verified-email
+// Nostr-only users authenticating via NIP-98 authEvent or an active session (C10).
+func (s *Service) AcceptEmailInviteWithProof(ctx context.Context, token, username, displayName, password string, authEvent *nostr.Event, expectedURL, expectedMethod, authenticatedUserID string) (*AcceptInviteResult, error) {
 	nowStr := s.now().Format(time.RFC3339)
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -743,11 +762,12 @@ func (s *Service) AcceptEmailInvite(ctx context.Context, token, username, displa
 		return nil, err
 	}
 
-	// If an active user already exists with this invited email, verify password and add membership.
+	// If an active verified-email user already exists with this invited email, authenticate
+	// either by password, active matching session/NIP-98 caller, or fresh NIP-98 auth_event proof (C10).
 	var existingUID, existingStatus string
 	var existingHash sql.NullString
 	err = tx.QueryRowContext(ctx,
-		`SELECT id, status, password_hash FROM users WHERE email = ?`,
+		`SELECT id, status, password_hash FROM users WHERE email = ? AND email_verified_utc IS NOT NULL`,
 		email,
 	).Scan(&existingUID, &existingStatus, &existingHash)
 	var uidStr string
@@ -755,7 +775,24 @@ func (s *Service) AcceptEmailInvite(ctx context.Context, token, username, displa
 		if existingStatus != "active" {
 			return nil, ErrUnauthorized
 		}
-		if !existingHash.Valid || !VerifyPassword(password, existingHash.String) {
+		authenticatedExisting := false
+		if authenticatedUserID != "" && authenticatedUserID == existingUID {
+			authenticatedExisting = true
+		} else if existingHash.Valid && password != "" {
+			okPW, bErr := VerifyPasswordChecked(password, existingHash.String)
+			if bErr != nil {
+				return nil, bErr
+			}
+			authenticatedExisting = okPW
+		} else if authEvent != nil {
+			if pk, vErr := VerifyNIP98Event(authEvent, expectedURL, expectedMethod, nil, "", s.now(), s.replay); vErr == nil {
+				var kCnt int
+				if tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_nostr_keys WHERE user_id = ? AND pubkey = ?`, existingUID, pk).Scan(&kCnt) == nil && kCnt > 0 {
+					authenticatedExisting = true
+				}
+			}
+		}
+		if !authenticatedExisting {
 			return nil, ErrUnauthorized
 		}
 		uidStr = existingUID
@@ -942,16 +979,17 @@ func (s *Service) GetProfile(ctx context.Context, userID string) (*UserView, err
 
 // ProfilePatch controls updates to the signed-in user's profile/credentials.
 type ProfilePatch struct {
-	DisplayName       *string `json:"display_name"`
-	Email             *string `json:"email"`
-	EmailResetAllowed *bool   `json:"email_reset_allowed"`
-	CurrentPassword   *string `json:"current_password"`
-	Password          *string `json:"password"`
-	RemovePassword    bool    `json:"remove_password"`
+	DisplayName       *string      `json:"display_name"`
+	Email             *string      `json:"email"`
+	EmailResetAllowed *bool        `json:"email_reset_allowed"`
+	CurrentPassword   *string      `json:"current_password"`
+	Password          *string      `json:"password"`
+	RemovePassword    bool         `json:"remove_password"`
+	AuthEvent         *nostr.Event `json:"auth_event"`
 }
 
 // UpdateProfile applies allowed profile changes while enforcing sign-in safety triggers.
-func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID string, p ProfilePatch) (*UserView, error) {
+func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID, tokenKind, expectedURL, expectedMethod string, p ProfilePatch) (*UserView, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -969,14 +1007,29 @@ func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID stri
 	}
 	if p.Email != nil {
 		le := strings.ToLower(strings.TrimSpace(*p.Email))
-		var val *string
-		if le != "" {
-			val = &le
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE users SET email = ?, email_verified_utc = NULL WHERE id = ?`, val, userID); err != nil {
-			return nil, err
-		}
-		if val != nil {
+		if le == "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE users SET pending_email = NULL WHERE id = ?`, userID); err != nil {
+				return nil, err
+			}
+		} else {
+			if !strings.Contains(le, "@") || strings.ContainsAny(le, " \t\r\n") {
+				return nil, fmt.Errorf("%w: invalid email address", ErrValidation)
+			}
+			var conflict int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM users WHERE email = ? AND email_verified_utc IS NOT NULL AND id != ?`,
+				le, userID,
+			).Scan(&conflict); err != nil {
+				return nil, err
+			}
+			if conflict > 0 {
+				return nil, fmt.Errorf("%w: email is already in use", ErrConflict)
+			}
+			// Must-Fix B2: keep unverified email changes in pending_email so unverified addresses
+			// cannot squat on verified users or block pending invitations.
+			if _, err := tx.ExecContext(ctx, `UPDATE users SET pending_email = ? WHERE id = ?`, le, userID); err != nil {
+				return nil, err
+			}
 			evExp := s.now().Add(24 * time.Hour).Format(time.RFC3339)
 			if _, err := s.issueTokenTx(ctx, tx, userID, "email_verify", "Email verification", []string{}, []string{}, []string{}, nil, &evExp); err != nil {
 				return nil, err
@@ -999,8 +1052,35 @@ func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID stri
 			return nil, err
 		}
 		if curHash.Valid && curHash.String != "" {
-			if p.CurrentPassword == nil || !VerifyPassword(*p.CurrentPassword, curHash.String) {
+			if p.CurrentPassword == nil {
 				return nil, fmt.Errorf("%w: valid current_password is required", ErrForbidden)
+			}
+			okPW, bErr := VerifyPasswordChecked(*p.CurrentPassword, curHash.String)
+			if bErr != nil {
+				return nil, bErr
+			}
+			if !okPW {
+				return nil, fmt.Errorf("%w: valid current_password is required", ErrForbidden)
+			}
+		} else if tokenKind != "nip98" {
+			// Must-Fix B1: Nostr-only accounts without a password MUST present a fresh NIP-98
+			// proof bound to this user before setting a password (prevents stolen-session takeover).
+			if p.AuthEvent == nil {
+				return nil, fmt.Errorf("%w: fresh NIP-98 auth_event proof is required to set a password", ErrForbidden)
+			}
+			pk, verErr := VerifyNIP98Event(p.AuthEvent, expectedURL, expectedMethod, nil, "", s.now(), s.replay)
+			if verErr != nil {
+				return nil, fmt.Errorf("%w: invalid NIP-98 proof for password change", ErrForbidden)
+			}
+			var keyCount int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM user_nostr_keys WHERE user_id = ? AND pubkey = ?`,
+				userID, pk,
+			).Scan(&keyCount); err != nil {
+				return nil, err
+			}
+			if keyCount == 0 {
+				return nil, fmt.Errorf("%w: NIP-98 proof key does not belong to this account", ErrForbidden)
 			}
 		}
 		if p.RemovePassword {
@@ -1066,8 +1146,8 @@ func (s *Service) AdminResetPassword(ctx context.Context, targetUserID, newPassw
 }
 
 // ReclaimUser restores access to an unclaimed (or locked-out) account after archives-only
-// DB recovery by setting new credentials and optionally granting admin (Must-Fix #16).
-func (s *Service) ReclaimUser(ctx context.Context, username, password, npubOrHex string, grantAdmin bool) (*UserView, error) {
+// DB recovery by setting new credentials and optionally granting admin (Must-Fix #16, B9).
+func (s *Service) ReclaimUser(ctx context.Context, username, password, npubOrHex string, grantAdmin, allowEnable bool) (*UserView, error) {
 	if strings.TrimSpace(username) == "" {
 		return nil, fmt.Errorf("%w: username is required", ErrValidation)
 	}
@@ -1095,14 +1175,17 @@ func (s *Service) ReclaimUser(ctx context.Context, username, password, npubOrHex
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var uid string
+	var uid, curStatus string
 	var curPW sql.NullString
-	err = tx.QueryRowContext(ctx, `SELECT id, password_hash FROM users WHERE username = ?`, username).Scan(&uid, &curPW)
+	err = tx.QueryRowContext(ctx, `SELECT id, status, password_hash FROM users WHERE username = ?`, username).Scan(&uid, &curStatus, &curPW)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	if curStatus == "disabled" && !allowEnable {
+		return nil, fmt.Errorf("%w: account %q is disabled (pass --enable to re-enable)", ErrForbidden, username)
 	}
 
 	if pwHash != nil {
@@ -1140,6 +1223,10 @@ func (s *Service) ReclaimUser(ctx context.Context, username, password, npubOrHex
 		`UPDATE users SET status = 'active', role = `+roleClause+` WHERE id = ?`,
 		uid,
 	); err != nil {
+		return nil, err
+	}
+	// Must-Fix B9: revoke all existing sessions and tokens so compromised old access ends on reclaim.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ?`, uid); err != nil {
 		return nil, err
 	}
 
@@ -1338,7 +1425,7 @@ func (s *Service) AuthenticateRequest(ctx context.Context, r *http.Request, expe
 		  WHERE t.token_hash = ?
 		    AND u.status = 'active'
 		    AND t.kind IN ('session', 'device_tv', 'mcp', 'api', 'peer_app')
-		    AND (t.expires_utc IS NULL OR t.expires_utc > ?)
+		    AND ((t.kind != 'session' AND t.expires_utc IS NULL) OR (t.expires_utc IS NOT NULL AND t.expires_utc > ?))
 		    AND (t.signed_in_with_pubkey IS NULL OR EXISTS (
 		        SELECT 1 FROM user_nostr_keys k WHERE k.user_id = u.id AND k.pubkey = t.signed_in_with_pubkey
 		    ))`,
@@ -1433,7 +1520,7 @@ func (s *Service) issueTokenTx(ctx context.Context, tx *sql.Tx, userID, kind, la
 		id.String(), userID, tokHash, kind, label, string(archB), string(visB), string(scB), pubkey, expiresUTC, nowStr,
 	); err != nil {
 		if strings.Contains(err.Error(), "CHECK") {
-			return nil, fmt.Errorf("%w: token constraint rejected (%v)", ErrValidation, err)
+			return nil, fmt.Errorf("%w: invalid token configuration", ErrValidation)
 		}
 		return nil, err
 	}
@@ -1481,18 +1568,21 @@ func consumeChallengeTx(ctx context.Context, tx *sql.Tx, challenge, purpose stri
 
 func loadUserViewTx(ctx context.Context, tx *sql.Tx, userID string) (UserView, error) {
 	var u UserView
-	var email, pwHash sql.NullString
+	var email, pendingEmail, pwHash sql.NullString
 	var resetAllowed int
 	err := tx.QueryRowContext(ctx,
-		`SELECT id, username, display_name, email, email_reset_allowed, status, role, password_hash
+		`SELECT id, username, display_name, email, pending_email, email_reset_allowed, status, role, password_hash
 		   FROM users WHERE id = ?`,
 		userID,
-	).Scan(&u.ID, &u.Username, &u.DisplayName, &email, &resetAllowed, &u.Status, &u.Role, &pwHash)
+	).Scan(&u.ID, &u.Username, &u.DisplayName, &email, &pendingEmail, &resetAllowed, &u.Status, &u.Role, &pwHash)
 	if err != nil {
 		return UserView{}, err
 	}
 	if email.Valid {
 		u.Email = &email.String
+	}
+	if pendingEmail.Valid {
+		u.PendingEmail = &pendingEmail.String
 	}
 	u.EmailResetAllowed = resetAllowed == 1
 	u.HasPassword = pwHash.Valid
@@ -1512,4 +1602,4 @@ func extractTag(ev *nostr.Event, key string) string {
 }
 
 func allVisibilities() []string { return []string{"private", "family", "after_death", "public"} }
-func fullUserScopes() []string  { return []string{"read", "draft", "write"} }
+func fullUserScopes() []string  { return []string{"read", "draft", "write", "backlink"} }

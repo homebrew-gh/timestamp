@@ -18,6 +18,7 @@ type Config struct {
 	ListenAddr         string
 	PublicURL          string
 	TrustProxy         bool
+	TrustedProxies     []string
 	DefaultArchiveSlug string
 }
 
@@ -30,6 +31,15 @@ func Default() Config {
 		TrustProxy:         false,
 		DefaultArchiveSlug: "family",
 	}
+}
+
+// ResolveDataDir cleans raw and resolves it to an absolute path so all downstream
+// relative path calculations and archive/db operations agree (Must-Fix A1).
+func ResolveDataDir(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("data directory path is required")
+	}
+	return filepath.Abs(filepath.Clean(raw))
 }
 
 // DBPath returns the path to the SQLite index file inside DataDir.

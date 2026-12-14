@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -24,8 +25,28 @@ const (
 
 var (
 	argon2Sem         = make(chan struct{}, 4)
+	Argon2WaitTimeout = 10 * time.Second
 	dummyPasswordHash string
 )
+
+func acquireArgon2Slot() error {
+	if Argon2WaitTimeout <= 0 {
+		select {
+		case argon2Sem <- struct{}{}:
+			return nil
+		default:
+			return ErrServiceBusy
+		}
+	}
+	t := time.NewTimer(Argon2WaitTimeout)
+	defer t.Stop()
+	select {
+	case argon2Sem <- struct{}{}:
+		return nil
+	case <-t.C:
+		return ErrServiceBusy
+	}
+}
 
 func init() {
 	// Precompute a valid PHC hash so LoginPassword performs equal argon2 work
@@ -42,7 +63,9 @@ func HashPassword(password string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("generate salt: %w", err)
 	}
-	argon2Sem <- struct{}{}
+	if err := acquireArgon2Slot(); err != nil {
+		return "", err
+	}
 	sum := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
 	<-argon2Sem
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
@@ -57,13 +80,20 @@ func HashPassword(password string) (string, error) {
 
 // VerifyPassword checks password against a PHC-formatted argon2id hash.
 func VerifyPassword(password, encoded string) bool {
+	ok, _ := VerifyPasswordChecked(password, encoded)
+	return ok
+}
+
+// VerifyPasswordChecked checks password against a PHC-formatted argon2id hash and
+// returns ErrServiceBusy if the argon2 concurrency slot times out (C10).
+func VerifyPasswordChecked(password, encoded string) (bool, error) {
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
-		return false
+		return false, nil
 	}
 	var version int
 	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || version != argon2.Version {
-		return false
+		return false, nil
 	}
 	var mem uint32
 	var iter uint32
@@ -71,11 +101,11 @@ func VerifyPassword(password, encoded string) bool {
 	for _, kv := range strings.Split(parts[3], ",") {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
-			return false
+			return false, nil
 		}
 		n, err := strconv.ParseUint(v, 10, 32)
 		if err != nil {
-			return false
+			return false, nil
 		}
 		switch k {
 		case "m":
@@ -85,24 +115,26 @@ func VerifyPassword(password, encoded string) bool {
 		case "p":
 			par = uint8(n)
 		default:
-			return false
+			return false, nil
 		}
 	}
 	if mem == 0 || iter == 0 || par == 0 {
-		return false
+		return false, nil
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil {
-		return false
+		return false, nil
 	}
 	want, err := base64.RawStdEncoding.DecodeString(parts[5])
 	if err != nil || len(want) == 0 {
-		return false
+		return false, nil
 	}
-	argon2Sem <- struct{}{}
+	if err := acquireArgon2Slot(); err != nil {
+		return false, err
+	}
 	got := argon2.IDKey([]byte(password), salt, iter, mem, par, uint32(len(want)))
 	<-argon2Sem
-	return subtle.ConstantTimeCompare(got, want) == 1
+	return subtle.ConstantTimeCompare(got, want) == 1, nil
 }
 
 // GenerateOpaqueToken returns a random URL-safe bearer token and its hex SHA-256 hash.

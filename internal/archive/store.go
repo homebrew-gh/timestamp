@@ -68,7 +68,11 @@ func InitArchive(dataDir string, m ArchiveManifest) (string, error) {
 		m.WorldAdapters = []WorldAdapterManifest{}
 	}
 
-	archiveDir := filepath.Join(dataDir, "archives", m.Slug)
+	absDataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return "", err
+	}
+	archiveDir := filepath.Join(absDataDir, "archives", m.Slug)
 	for _, sub := range []string{"family", "private", "legacy", "world", "exports"} {
 		if err := os.MkdirAll(filepath.Join(archiveDir, sub), 0o755); err != nil {
 			return "", fmt.Errorf("create archive subdir %s: %w", sub, err)
@@ -142,7 +146,11 @@ func WriteNewEntry(archiveDir string, m EntryManifest, st EntryState) (string, s
 		m.Times.RecordedUTC = m.Revision.CreatedUTC
 	}
 
-	bucket, err := VisibilityBucketDir(archiveDir, m.Visibility, m.OwnerUsername)
+	absArchiveDir, err := filepath.Abs(archiveDir)
+	if err != nil {
+		return "", "", err
+	}
+	bucket, err := VisibilityBucketDir(absArchiveDir, m.Visibility, m.OwnerUsername)
 	if err != nil {
 		return "", "", fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
@@ -306,7 +314,11 @@ func ReviseEntry(entryDir string, next EntryManifest, expectedRevision int) (str
 // MoveEntryForVisibility moves an entry folder on the same filesystem to match
 // its manifest visibility bucket.
 func MoveEntryForVisibility(archiveDir, entryDir, newVisibility, ownerUsername string) (string, error) {
-	bucket, err := VisibilityBucketDir(archiveDir, newVisibility, ownerUsername)
+	absArchiveDir, err := filepath.Abs(archiveDir)
+	if err != nil {
+		return "", err
+	}
+	bucket, err := VisibilityBucketDir(absArchiveDir, newVisibility, ownerUsername)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
@@ -558,6 +570,87 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 		createdBy = src.OwnerUsername
 	}
 
+	var srcState, dstState EntryState
+	if rawSt, err := os.ReadFile(filepath.Join(srcDir, "entry.state.json")); err == nil {
+		_ = DecodeJSONUseNumber(rawSt, &srcState)
+	}
+	if rawDstSt, err := os.ReadFile(filepath.Join(sharedDir, "entry.state.json")); err == nil {
+		_ = DecodeJSONUseNumber(rawDstSt, &dstState)
+	}
+	if dstState.Media == nil {
+		dstState.Media = map[string]MediaState{}
+	}
+
+	// Reuse existing shared media IDs when matching origin+sha256+role so re-sharing refreshes
+	// newly added/updated media and transcript corrections without churning unchanged media IDs (C2).
+	reuseByKey := map[string]MediaManifest{}
+	for _, oldM := range next.Media {
+		key := oldM.Origin + "|" + oldM.Role + "|" + oldM.SHA256
+		if _, exists := reuseByKey[key]; !exists {
+			reuseByKey[key] = oldM
+		}
+	}
+
+	newMedia := make([]MediaManifest, 0, len(src.Media))
+	newCorrections := map[string]string{}
+	newDestMediaState := map[string]MediaState{}
+	for _, m := range src.Media {
+		key := m.Origin + "|" + m.Role + "|" + m.SHA256
+		newMID := ""
+		if prev, ok := reuseByKey[key]; ok {
+			newMID = prev.ID
+			delete(reuseByKey, key)
+		} else {
+			mUUID, err := uuid.NewV7()
+			if err != nil {
+				return EntryManifest{}, "", err
+			}
+			newMID = mUUID.String()
+		}
+		if corr, ok := src.TranscriptCorrections[m.ID]; ok {
+			newCorrections[newMID] = corr
+		}
+
+		nm := m
+		nm.ID = newMID
+		if m.Origin == "local" && m.OriginalRelpath != nil {
+			srcOrig, err := SafeJoinInside(srcDir, *m.OriginalRelpath)
+			if err != nil {
+				return EntryManifest{}, "", err
+			}
+			baseName := filepath.Base(srcOrig)
+			rel := filepath.ToSlash(filepath.Join("media", newMID, baseName))
+			destOrig, err := SafeJoinInside(sharedDir, rel)
+			if err != nil {
+				return EntryManifest{}, "", err
+			}
+			if _, stErr := os.Stat(destOrig); errors.Is(stErr, os.ErrNotExist) {
+				if err := LinkOrCopy(srcOrig, destOrig); err != nil {
+					return EntryManifest{}, "", fmt.Errorf("copy/link media %s: %w", m.ID, err)
+				}
+			}
+			nm.OriginalRelpath = &rel
+		}
+		newMedia = append(newMedia, nm)
+
+		ms := dstState.Media[newMID]
+		if oldSt, ok := srcState.Media[m.ID]; ok {
+			ms.Transcript = oldSt.Transcript
+		}
+		newDestMediaState[newMID] = ms
+	}
+	next.Media = newMedia
+	if len(newCorrections) > 0 {
+		next.TranscriptCorrections = newCorrections
+	} else {
+		next.TranscriptCorrections = nil
+	}
+	dstState.Media = newDestMediaState
+	normalizeEntryState(&dstState, next.ID, expectedSharedRev+1, dstState.OTS.StampedSHA256)
+	if stateBytes, mErr := MarshalCanonical(dstState); mErr == nil {
+		_ = WriteFileAtomic(filepath.Join(sharedDir, "entry.state.json"), stateBytes, 0o644)
+	}
+
 	next.Type = src.Type
 	next.Provenance = src.Provenance
 	next.Times = src.Times
@@ -578,6 +671,10 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 	newSHA, err := ReviseEntry(sharedDir, next, expectedSharedRev)
 	if err != nil {
 		return EntryManifest{}, "", err
+	}
+	normalizeEntryState(&dstState, next.ID, expectedSharedRev+1, newSHA)
+	if stateBytes, mErr := MarshalCanonical(dstState); mErr == nil {
+		_ = WriteFileAtomic(filepath.Join(sharedDir, "entry.state.json"), stateBytes, 0o644)
 	}
 	rawOut, err := os.ReadFile(filepath.Join(sharedDir, "entry.json"))
 	if err != nil {
@@ -658,9 +755,29 @@ func formatRevisionTimestamp(rfc3339 string) string {
 
 // mergeEntryManifestPreservingUnknown encodes next on top of curRaw while
 // retaining unknown top-level fields, unknown nested map keys (location, unlock,
-// revision, times), and exact json.Number integers in extensions.
+// revision, times), unknown array-item fields (media, links, sources), and exact json.Number integers.
 func mergeEntryManifestPreservingUnknown(curRaw map[string]any, next EntryManifest) ([]byte, error) {
-	nextRawBytes, err := MarshalCanonical(next)
+	return mergeStructOverRaw(
+		curRaw,
+		next,
+		map[string]bool{"location": true, "unlock": true, "times": true, "revision": true},
+		map[string]bool{"extensions": true},
+		map[string][]string{
+			"media":   {"id"},
+			"links":   {"ref"},
+			"sources": {"url", "citation"},
+		},
+	)
+}
+
+func mergeStructOverRaw(
+	curRaw map[string]any,
+	nextStruct any,
+	nestedMergeKeys map[string]bool,
+	exactNumKeys map[string]bool,
+	arrayItemKeys map[string][]string,
+) ([]byte, error) {
+	nextRawBytes, err := MarshalCanonical(nextStruct)
 	if err != nil {
 		return nil, err
 	}
@@ -668,12 +785,14 @@ func mergeEntryManifestPreservingUnknown(curRaw map[string]any, next EntryManife
 	if err := DecodeJSONUseNumber(nextRawBytes, &nextMap); err != nil {
 		return nil, err
 	}
+	if curRaw == nil {
+		return nextRawBytes, nil
+	}
 
 	merged := make(map[string]any, len(curRaw)+len(nextMap))
 	for k, v := range curRaw {
 		merged[k] = v
 	}
-	nestedMergeKeys := map[string]bool{"location": true, "unlock": true, "times": true, "revision": true}
 	for k, newVal := range nextMap {
 		if nestedMergeKeys[k] {
 			oldSub, okOld := curRaw[k].(map[string]any)
@@ -683,17 +802,69 @@ func mergeEntryManifestPreservingUnknown(curRaw map[string]any, next EntryManife
 				continue
 			}
 		}
-		if k == "extensions" {
-			oldExt, okOld := curRaw["extensions"].(map[string]any)
+		if exactNumKeys[k] {
+			oldExt, okOld := curRaw[k].(map[string]any)
 			newExt, okNew := newVal.(map[string]any)
 			if okOld && okNew {
 				merged[k] = preserveExactNumbers(oldExt, newExt)
 				continue
 			}
 		}
+		if keys, isArr := arrayItemKeys[k]; isArr {
+			oldArr, okOld := curRaw[k].([]any)
+			newArr, okNew := newVal.([]any)
+			if okOld && okNew {
+				merged[k] = mergeArrayByKeyPreservingUnknown(oldArr, newArr, keys)
+				continue
+			}
+		}
 		merged[k] = newVal
 	}
 	return MarshalCanonical(merged)
+}
+
+func mergeArrayByKeyPreservingUnknown(oldArr, newArr []any, idKeys []string) []any {
+	byKey := map[string]map[string]any{}
+	for _, item := range oldArr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, k := range idKeys {
+			if val, exists := m[k]; exists && val != nil {
+				byKey[fmt.Sprintf("%s=%v", k, val)] = m
+				break
+			}
+		}
+	}
+	out := make([]any, len(newArr))
+	for i, item := range newArr {
+		newItem, ok := item.(map[string]any)
+		if !ok {
+			out[i] = item
+			continue
+		}
+		var matched map[string]any
+		for _, k := range idKeys {
+			if val, exists := newItem[k]; exists && val != nil {
+				if m, found := byKey[fmt.Sprintf("%s=%v", k, val)]; found {
+					matched = m
+					break
+				}
+			}
+		}
+		if matched == nil && len(oldArr) == len(newArr) {
+			if m, okOld := oldArr[i].(map[string]any); okOld && len(idKeys) == 0 {
+				matched = m
+			}
+		}
+		if matched != nil {
+			out[i] = mergeMapPreservingUnknown(matched, newItem)
+		} else {
+			out[i] = newItem
+		}
+	}
+	return out
 }
 
 func mergeMapPreservingUnknown(oldM, newM map[string]any) map[string]any {

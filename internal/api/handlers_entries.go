@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/homebrew-gh/timestamp/internal/archive"
 	"github.com/homebrew-gh/timestamp/internal/auth"
 	"github.com/homebrew-gh/timestamp/internal/db"
@@ -286,14 +285,19 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 		Extensions:     req.Extensions,
 	}
 
-	// Idempotent external_id retry check per SCHEMA.md §2.
+	// Idempotent external_id retry check per SCHEMA.md §2 scoped strictly to caller (Must-Fix A4).
 	if m.ExternalID != nil && *m.ExternalID != "" {
-		var existingRelpath string
+		var existingRelpath, existingVis string
 		err := s.db.QueryRowContext(ctx,
-			`SELECT manifest_relpath FROM entries WHERE archive_id = ? AND external_id = ? AND deleted_utc IS NULL`,
-			acc.ArchiveID, *m.ExternalID,
-		).Scan(&existingRelpath)
+			`SELECT manifest_relpath, visibility
+			   FROM entries
+			  WHERE archive_id = ? AND owner_user_id = ? AND external_id = ? AND deleted_utc IS NULL`,
+			acc.ArchiveID, p.UserID, *m.ExternalID,
+		).Scan(&existingRelpath, &existingVis)
 		if err == nil {
+			if !p.AllowsVisibility(existingVis) {
+				return archive.EntryManifest{}, archive.EntryState{}, "", auth.ErrForbidden
+			}
 			absPath := filepath.Join(s.cfg.DataDir, "archives", acc.Slug, filepath.FromSlash(existingRelpath))
 			if raw, rErr := os.ReadFile(absPath); rErr == nil {
 				var cur archive.EntryManifest
@@ -304,11 +308,33 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 		}
 	}
 
+	// Pre-check media_assets.id uniqueness BEFORE writing to disk (Must-Fix B4).
+	seenMedia := make(map[string]bool, len(req.Media))
+	for _, med := range req.Media {
+		if seenMedia[med.ID] {
+			return archive.EntryManifest{}, archive.EntryState{}, "", fmt.Errorf("%w: duplicate media ID %s in entry", archive.ErrConflict, med.ID)
+		}
+		seenMedia[med.ID] = true
+		var cnt int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM media_assets WHERE id = ?`, med.ID).Scan(&cnt); err != nil {
+			return archive.EntryManifest{}, archive.EntryState{}, "", err
+		}
+		if cnt > 0 {
+			return archive.EntryManifest{}, archive.EntryState{}, "", fmt.Errorf("%w: media ID %s already exists", archive.ErrConflict, med.ID)
+		}
+	}
+
 	archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
 	entryDir, shaHex, err := archive.WriteNewEntry(archDir, m, archive.EntryState{})
 	if err != nil {
 		return archive.EntryManifest{}, archive.EntryState{}, "", err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(entryDir)
+		}
+	}()
 	// Reload canonical entry.json so assigned ID / normalized fields match disk verbatim.
 	raw, err := os.ReadFile(filepath.Join(entryDir, "entry.json"))
 	if err != nil {
@@ -334,6 +360,7 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 	if err := tx.Commit(); err != nil {
 		return archive.EntryManifest{}, archive.EntryState{}, "", err
 	}
+	committed = true
 	return m, st, entryDir, nil
 }
 
@@ -509,6 +536,12 @@ func (s *Server) reviseEntryCore(
 	var next archive.EntryManifest
 	if err := archive.DecodeJSONUseNumber(rawCur, &next); err != nil {
 		return archive.EntryManifest{}, err
+	}
+	if next.Encryption != nil && next.Encryption.Mode != "" && next.Encryption.Mode != "none" {
+		return archive.EntryManifest{}, fmt.Errorf("%w: encrypted entries cannot be modified via JSON patch in Phase 1", auth.ErrValidation)
+	}
+	if next.SchemaVersion > archive.MaxSupportedSchemaVersion {
+		return archive.EntryManifest{}, fmt.Errorf("%w: schema_version %d is read-only", auth.ErrValidation, next.SchemaVersion)
 	}
 
 	if err := s.applyEntryPatch(&next, body, rawFields); err != nil {
@@ -751,20 +784,35 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request, p *au
 }
 
 func (s *Server) handleRestoreEntry(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
-	if !p.HasScope("write") || p.Role != "admin" {
-		s.writeError(w, auth.ErrForbidden)
-		return
-	}
 	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
+	if !p.HasScope("write") || acc.Role == "reader" {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
 	entryID := r.PathValue("id")
 	defer s.locker.Lock(entryID)()
-	meta, err := s.loadVisibleEntry(r.Context(), acc.ArchiveID, entryID, p, true)
+	var meta visibleEntryMeta
+	err = s.db.QueryRowContext(r.Context(),
+		`SELECT manifest_relpath, owner_user_id, visibility, current_revision, manifest_sha256
+		   FROM entries
+		  WHERE archive_id = ? AND id = ? AND deleted_utc IS NOT NULL`,
+		acc.ArchiveID, entryID,
+	).Scan(&meta.Relpath, &meta.OwnerUID, &meta.Visibility, &meta.CurrentRev, &meta.SHA256)
+	if errors.Is(err, sql.ErrNoRows) {
+		s.writeError(w, auth.ErrNotFound)
+		return
+	}
 	if err != nil {
 		s.writeError(w, err)
+		return
+	}
+	// Must-Fix B13: allow entry owner OR system admin, always gated by token visibility scope (404 otherwise).
+	if (meta.OwnerUID != p.UserID && p.Role != "admin") || !p.AllowsVisibility(meta.Visibility) {
+		s.writeError(w, auth.ErrNotFound)
 		return
 	}
 
@@ -849,6 +897,10 @@ func (s *Server) handleShareEntry(w http.ResponseWriter, r *http.Request, p *aut
 		s.writeError(w, auth.ErrForbidden)
 		return
 	}
+	if meta.Visibility == req.Visibility || (meta.Visibility == "public" && req.Visibility == "family") {
+		s.writeError(w, fmt.Errorf("%w: entry already has %q visibility or wider", auth.ErrValidation, req.Visibility))
+		return
+	}
 	if meta.CurrentRev != req.ExpectedRevision {
 		s.writeError(w, fmt.Errorf("%w: expected revision %d, current is %d", archive.ErrConflict, req.ExpectedRevision, meta.CurrentRev))
 		return
@@ -864,6 +916,10 @@ func (s *Server) handleShareEntry(w http.ResponseWriter, r *http.Request, p *aut
 	var srcManifest archive.EntryManifest
 	if err := json.Unmarshal(rawSrc, &srcManifest); err != nil {
 		s.writeError(w, err)
+		return
+	}
+	if srcManifest.Encryption != nil && srcManifest.Encryption.Mode != "" && srcManifest.Encryption.Mode != "none" {
+		s.writeError(w, fmt.Errorf("%w: encrypted entries cannot be shared in Phase 1", auth.ErrValidation))
 		return
 	}
 
@@ -977,211 +1033,38 @@ func (s *Server) indexEntryInTx(
 	st archive.EntryState,
 	shaHex, ownerUID, actorUID string,
 ) error {
-	relManifest, err := filepath.Rel(archDir, filepath.Join(entryDir, "entry.json"))
-	if err != nil {
-		return err
-	}
-	relManifest = filepath.ToSlash(relManifest)
-
-	seq, err := db.NextChangeSeq(ctx, tx)
-	if err != nil {
-		return err
-	}
-
-	var sharedFromID, sharedFromSHA *string
-	if m.SharedFrom != nil {
-		sharedFromID = &m.SharedFrom.EntryID
-		sharedFromSHA = &m.SharedFrom.SHA256
-	}
-	encMode := "none"
-	var encPayload *string
-	if m.Encryption != nil {
-		encMode = m.Encryption.Mode
-		encPayload = &m.Encryption.PayloadRelpath
-	}
-
-	var tagsJ, sourcesJ *string
-	if len(m.Tags) > 0 {
-		b, _ := json.Marshal(m.Tags)
-		s := string(b)
-		tagsJ = &s
-	}
-	if len(m.Sources) > 0 {
-		b, _ := json.Marshal(m.Sources)
-		s := string(b)
-		sourcesJ = &s
-	}
-	extB, _ := json.Marshal(nonNilJSONMap(m.Extensions))
-
-	var titleV, bodyV, captionV, locLabel *string
-	var locLat, locLon *float64
-	if encMode == "none" {
-		titleV = m.Title
-		bodyV = m.Body
-		captionV = m.Caption
-		locLabel = m.Location.Label
-		locLat = m.Location.Lat
-		locLon = m.Location.Lon
-	}
-	otsStat := st.OTS.Status
-	if otsStat == "" {
-		otsStat = "none"
-	}
-
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO entries (
-			id, archive_id, owner_user_id, author_entity_id, shared_event_id,
-			entry_type, provenance, visibility, shared_from_entry_id, shared_from_sha256,
-			unlock_at_utc, encryption_mode, encrypted_payload_relpath,
-			recorded_utc, recorded_timezone, date_sort, date_start, date_end,
-			date_precision, date_timezone, date_display_label,
-			title, body, caption, location_label, location_lat, location_lon,
-			tags_json, sources_json, ots_status, ots_btc_block, ots_verified_utc,
-			external_id, extensions_json, manifest_relpath, manifest_sha256,
-			current_revision, deleted_utc, change_seq
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(id) DO UPDATE SET
-			author_entity_id = excluded.author_entity_id,
-			shared_event_id = excluded.shared_event_id,
-			entry_type = excluded.entry_type,
-			provenance = excluded.provenance,
-			visibility = excluded.visibility,
-			unlock_at_utc = excluded.unlock_at_utc,
-			date_sort = excluded.date_sort,
-			date_start = excluded.date_start,
-			date_end = excluded.date_end,
-			date_precision = excluded.date_precision,
-			date_timezone = excluded.date_timezone,
-			date_display_label = excluded.date_display_label,
-			title = excluded.title,
-			body = excluded.body,
-			caption = excluded.caption,
-			location_label = excluded.location_label,
-			location_lat = excluded.location_lat,
-			location_lon = excluded.location_lon,
-			tags_json = excluded.tags_json,
-			sources_json = excluded.sources_json,
-			ots_status = excluded.ots_status,
-			extensions_json = excluded.extensions_json,
-			manifest_relpath = excluded.manifest_relpath,
-			manifest_sha256 = excluded.manifest_sha256,
-			current_revision = excluded.current_revision,
-			deleted_utc = excluded.deleted_utc,
-			change_seq = excluded.change_seq`,
-		m.ID, archiveID, ownerUID, m.AuthorEntityID, m.SharedEventID,
-		m.Type, m.Provenance, m.Visibility, sharedFromID, sharedFromSHA,
-		m.Unlock.AtUTC, encMode, encPayload,
-		m.Times.RecordedUTC, m.Times.RecordedTimezone,
-		m.Times.DateAbout.DateSort, m.Times.DateAbout.DateStart, m.Times.DateAbout.DateEnd,
-		m.Times.DateAbout.Precision, m.Times.DateAbout.Timezone, m.Times.DateAbout.DisplayLabel,
-		titleV, bodyV, captionV, locLabel, locLat, locLon,
-		tagsJ, sourcesJ, otsStat, st.OTS.BTCBlock, st.OTS.VerifiedUTC,
-		m.ExternalID, string(extB), relManifest, shaHex,
-		m.Revision.Version, st.DeletedUTC, seq,
-	); err != nil {
-		return err
-	}
-
-	revID, err := uuid.NewV7()
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO entry_revisions (id, entry_id, version, manifest_relpath, manifest_sha256, ots_proof_relpath, created_utc, created_by_user_id, drafted_by)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(entry_id, version) DO UPDATE SET manifest_relpath = excluded.manifest_relpath, manifest_sha256 = excluded.manifest_sha256`,
-		revID.String(), m.ID, m.Revision.Version, relManifest, shaHex, st.OTS.ProofRelpath, m.Revision.CreatedUTC, actorUID, m.Revision.DraftedBy,
-	); err != nil {
-		return err
-	}
-
-	if _, err := tx.ExecContext(ctx, `DELETE FROM entry_entities WHERE entry_id = ?`, m.ID); err != nil {
-		return err
-	}
-	for _, eid := range m.EntityIDs {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO entry_entities (entry_id, entity_id, role) VALUES (?, ?, 'mentioned')`, m.ID, eid); err != nil {
-			return err
-		}
-	}
-
-	if _, err := tx.ExecContext(ctx, `DELETE FROM record_links WHERE from_entry_id = ?`, m.ID); err != nil {
-		return err
-	}
-	for _, ln := range m.Links {
-		lid, _ := uuid.NewV7()
-		rel := ln.Relation
-		if rel == "" {
-			rel = "related"
-		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT OR IGNORE INTO record_links (id, archive_id, from_entry_id, to_ref, relation, created_by_user_id, created_utc)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			lid.String(), archiveID, m.ID, ln.Ref, rel, actorUID, m.Revision.CreatedUTC,
-		); err != nil {
-			return err
-		}
-	}
-
-	// Refresh FTS5 row.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE entry_id = ?`, m.ID); err != nil {
-		return err
-	}
-	if encMode == "none" && st.DeletedUTC == nil {
-		var corrSB strings.Builder
-		for _, c := range m.TranscriptCorrections {
-			corrSB.WriteString(c)
-			corrSB.WriteByte(' ')
-		}
-		tRows, err := tx.QueryContext(ctx, `SELECT transcript_text FROM media_assets WHERE entry_id = ? AND transcript_text IS NOT NULL`, m.ID)
-		if err == nil {
-			for tRows.Next() {
-				var txt string
-				if tRows.Scan(&txt) == nil {
-					corrSB.WriteString(txt)
-					corrSB.WriteByte(' ')
-				}
-			}
-			_ = tRows.Close()
-		}
-		var worldSB strings.Builder
-		wRows, err := tx.QueryContext(ctx, `SELECT headline, summary FROM world_items WHERE archive_id = ? AND utc_date = ?`, archiveID, m.Times.DateAbout.DateSort)
-		if err == nil {
-			for wRows.Next() {
-				var hl string
-				var sum sql.NullString
-				if wRows.Scan(&hl, &sum) == nil {
-					worldSB.WriteString(hl)
-					worldSB.WriteByte(' ')
-					if sum.Valid {
-						worldSB.WriteString(sum.String)
-						worldSB.WriteByte(' ')
-					}
-				}
-			}
-			_ = wRows.Close()
-		}
-
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO entries_fts (entry_id, archive_id, title, body, caption, transcript_text, location_label, tags_text, world_text)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			m.ID, archiveID, derefStr(m.Title), derefStr(m.Body), derefStr(m.Caption),
-			strings.TrimSpace(corrSB.String()), derefStr(m.Location.Label),
-			strings.Join(m.Tags, " "), strings.TrimSpace(worldSB.String()),
-		); err != nil {
-			return err
-		}
-	}
-	return nil
+	return archive.IndexEntryInTx(ctx, tx, archive.IndexEntryOptions{
+		DataDir:     s.cfg.DataDir,
+		ArchiveID:   archiveID,
+		ArchDir:     archDir,
+		EntryDir:    entryDir,
+		Manifest:    m,
+		State:       st,
+		ManifestSHA: shaHex,
+		OwnerUserID: ownerUID,
+		ActorUserID: actorUID,
+	})
 }
 
 func (s *Server) applyEntryPatch(next *archive.EntryManifest, body []byte, rawFields map[string]json.RawMessage) error {
 	var p struct {
-		Type                  *string               `json:"type"`
-		Provenance            *string               `json:"provenance"`
-		AuthorEntityID        *string               `json:"author_entity_id"`
-		Visibility            *string               `json:"visibility"`
-		Unlock                *archive.UnlockInfo   `json:"unlock"`
-		Times                 *archive.TimesInfo    `json:"times"`
+		Type           *string               `json:"type"`
+		Provenance     *string               `json:"provenance"`
+		AuthorEntityID *string               `json:"author_entity_id"`
+		Visibility     *string               `json:"visibility"`
+		Unlock         *archive.UnlockInfo   `json:"unlock"`
+		Times          *struct {
+			RecordedUTC      *string `json:"recorded_utc"`
+			RecordedTimezone *string `json:"recorded_timezone"`
+			DateAbout        *struct {
+				DateSort     *string `json:"date_sort"`
+				DateStart    *string `json:"date_start"`
+				DateEnd      *string `json:"date_end"`
+				Precision    *string `json:"precision"`
+				Timezone     *string `json:"timezone"`
+				DisplayLabel *string `json:"display_label"`
+			} `json:"date_about"`
+		} `json:"times"`
 		Title                 *string               `json:"title"`
 		Body                  *string               `json:"body"`
 		Caption               *string               `json:"caption"`
@@ -1213,7 +1096,39 @@ func (s *Server) applyEntryPatch(next *archive.EntryManifest, body []byte, rawFi
 		next.Unlock = *p.Unlock
 	}
 	if p.Times != nil {
-		next.Times = *p.Times
+		if p.Times.RecordedUTC != nil {
+			next.Times.RecordedUTC = *p.Times.RecordedUTC
+		}
+		if p.Times.RecordedTimezone != nil {
+			next.Times.RecordedTimezone = *p.Times.RecordedTimezone
+		}
+		if da := p.Times.DateAbout; da != nil {
+			prevSort := next.Times.DateAbout.DateSort
+			if da.DateSort != nil {
+				next.Times.DateAbout.DateSort = *da.DateSort
+				if da.DateStart == nil && (next.Times.DateAbout.DateStart == "" || next.Times.DateAbout.DateStart == prevSort) {
+					next.Times.DateAbout.DateStart = *da.DateSort
+				}
+				if da.DateEnd == nil && (next.Times.DateAbout.DateEnd == "" || next.Times.DateAbout.DateEnd == prevSort) {
+					next.Times.DateAbout.DateEnd = *da.DateSort
+				}
+			}
+			if da.DateStart != nil {
+				next.Times.DateAbout.DateStart = *da.DateStart
+			}
+			if da.DateEnd != nil {
+				next.Times.DateAbout.DateEnd = *da.DateEnd
+			}
+			if da.Precision != nil {
+				next.Times.DateAbout.Precision = *da.Precision
+			}
+			if da.Timezone != nil {
+				next.Times.DateAbout.Timezone = *da.Timezone
+			}
+			if da.DisplayLabel != nil {
+				next.Times.DateAbout.DisplayLabel = da.DisplayLabel
+			}
+		}
 	}
 	if _, ok := rawFields["title"]; ok {
 		next.Title = p.Title
@@ -1358,8 +1273,11 @@ func isNarrowerOrSameVisibility(cur, next string) bool {
 	if cur == next {
 		return true
 	}
-	if cur == "family" || cur == "public" {
-		return next == "private" || next == "after_death"
+	if cur == "public" {
+		return next == "family" || next == "after_death" || next == "private"
+	}
+	if cur == "family" {
+		return next == "after_death" || next == "private"
 	}
 	if cur == "after_death" {
 		return next == "private"

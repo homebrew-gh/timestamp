@@ -2,6 +2,7 @@ package archive
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -98,13 +99,62 @@ func SafeJoinInside(baseDir, rel string) (string, error) {
 	return joined, nil
 }
 
+// RelSlash returns targetPath relative to baseDir using forward slashes,
+// resolving both sides to absolute paths first so mixed relative/absolute inputs
+// never fail filepath.Rel (Must-Fix A1).
+func RelSlash(baseDir, targetPath string) (string, error) {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", err
+	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return "", err
+	}
+	return filepath.ToSlash(rel), nil
+}
+
+// QuarantineFile moves a corrupt or malformed file into <dataDir>/quarantine/
+// preserving its archive-relative structure so bad files are never silently lost.
+func QuarantineFile(dataDir, badPath string) (string, error) {
+	qDir := filepath.Join(dataDir, "quarantine")
+	if err := os.MkdirAll(qDir, 0o755); err != nil {
+		return "", err
+	}
+	rel, err := RelSlash(dataDir, badPath)
+	if err != nil || strings.HasPrefix(rel, "../") {
+		rel = filepath.Base(badPath)
+	}
+	safeName := strings.ReplaceAll(rel, "/", "__")
+	dest := filepath.Join(qDir, fmt.Sprintf("%s_%s", time.Now().UTC().Format("20060102T150405.000000000Z"), safeName))
+	if err := os.Rename(badPath, dest); err != nil {
+		return "", err
+	}
+	return dest, nil
+}
+
 // ValidateEntryManifest checks all structural invariants, enums, dates, paths,
 // and suite refs BEFORE anything is written to disk or SQLite.
 func ValidateEntryManifest(m *EntryManifest) error {
+	return validateEntryManifest(m, false)
+}
+
+// ValidateEntryManifestForIndex validates an entry manifest for read-only indexing
+// (Rule 9: allows schema_version > MaxSupportedSchemaVersion and defaults missing
+// timezones to "UTC").
+func ValidateEntryManifestForIndex(m *EntryManifest) error {
+	return validateEntryManifest(m, true)
+}
+
+func validateEntryManifest(m *EntryManifest, forIndex bool) error {
 	if m.SchemaVersion == 0 {
 		m.SchemaVersion = 1
 	}
-	if m.SchemaVersion < 1 || m.SchemaVersion > MaxSupportedSchemaVersion {
+	if m.SchemaVersion < 1 || (!forIndex && m.SchemaVersion > MaxSupportedSchemaVersion) {
 		return fmt.Errorf("%w: unsupported schema_version %d", ErrInvalid, m.SchemaVersion)
 	}
 	if m.ID != "" {
@@ -129,6 +179,21 @@ func ValidateEntryManifest(m *EntryManifest) error {
 	}
 
 	da := &m.Times.DateAbout
+	if !forIndex {
+		normRec, err := ValidateTimestampUTC(m.Times.RecordedUTC)
+		if err != nil {
+			return fmt.Errorf("%w: recorded_utc: %v", ErrInvalid, err)
+		}
+		m.Times.RecordedUTC = normRec
+		if strings.TrimSpace(m.Times.RecordedTimezone) == "" {
+			return fmt.Errorf("%w: recorded_timezone is required", ErrInvalid)
+		}
+		if _, err := time.LoadLocation(m.Times.RecordedTimezone); err != nil {
+			return fmt.Errorf("%w: invalid recorded_timezone %q", ErrInvalid, m.Times.RecordedTimezone)
+		}
+	} else if strings.TrimSpace(m.Times.RecordedTimezone) == "" {
+		m.Times.RecordedTimezone = "UTC"
+	}
 	if err := ValidateDateYYYYMMDD(da.DateSort); err != nil {
 		return err
 	}
@@ -151,7 +216,15 @@ func ValidateEntryManifest(m *EntryManifest) error {
 		return fmt.Errorf("%w: invalid date precision %q", ErrInvalid, da.Precision)
 	}
 	if strings.TrimSpace(da.Timezone) == "" {
-		return fmt.Errorf("%w: date_about.timezone is required", ErrInvalid)
+		if forIndex {
+			da.Timezone = "UTC"
+		} else {
+			return fmt.Errorf("%w: date_about.timezone is required", ErrInvalid)
+		}
+	} else if !forIndex {
+		if _, err := time.LoadLocation(da.Timezone); err != nil {
+			return fmt.Errorf("%w: invalid date_about.timezone %q", ErrInvalid, da.Timezone)
+		}
 	}
 
 	if m.Unlock.AtUTC != nil {
@@ -197,6 +270,16 @@ func ValidateEntryManifest(m *EntryManifest) error {
 				return err
 			}
 		}
+		if med.Origin == "local" {
+			if med.OriginalRelpath == nil || strings.TrimSpace(*med.OriginalRelpath) == "" {
+				return fmt.Errorf("%w: local media requires original_relpath", ErrInvalid)
+			}
+			if med.ExternalRef != nil && strings.TrimSpace(*med.ExternalRef) != "" {
+				return fmt.Errorf("%w: local media cannot have external_ref", ErrInvalid)
+			}
+		} else if med.ExternalRef == nil || strings.TrimSpace(*med.ExternalRef) == "" {
+			return fmt.Errorf("%w: non-local media requires external_ref", ErrInvalid)
+		}
 	}
 	return nil
 }
@@ -211,6 +294,9 @@ func ValidateEntityInput(kind, visibility string, birth, death *FuzzyDate, links
 	}
 	for _, fd := range []*FuzzyDate{birth, death} {
 		if fd == nil {
+			continue
+		}
+		if fd.Sort == nil && fd.Start == nil && fd.End == nil && fd.Precision == nil && fd.Label == nil {
 			continue
 		}
 		if fd.Precision == nil {

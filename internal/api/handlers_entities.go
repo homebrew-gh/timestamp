@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -130,9 +131,31 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		s.writeError(w, fmt.Errorf("%w: visibility must be archive or private", auth.ErrValidation))
 		return
 	}
+	if req.Visibility == "private" && !p.AllowsVisibility("private") {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
 	if err := archive.ValidateEntityInput(req.Kind, req.Visibility, req.Birth, req.Death, nil); err != nil {
 		s.writeError(w, err)
 		return
+	}
+	if req.ExternalID != nil && strings.TrimSpace(*req.ExternalID) != "" {
+		ext := strings.TrimSpace(*req.ExternalID)
+		req.ExternalID = &ext
+		var dup int
+		if err := s.db.QueryRowContext(r.Context(),
+			`SELECT COUNT(*) FROM entities WHERE archive_id = ? AND external_id = ?`,
+			acc.ArchiveID, ext,
+		).Scan(&dup); err != nil {
+			s.writeError(w, err)
+			return
+		}
+		if dup > 0 {
+			s.writeError(w, fmt.Errorf("%w: entity external_id already exists in archive", archive.ErrConflict))
+			return
+		}
+	} else {
+		req.ExternalID = nil
 	}
 	if req.NostrPubkey != nil && strings.TrimSpace(*req.NostrPubkey) != "" {
 		norm, err := auth.NormalizePubkey(*req.NostrPubkey)
@@ -206,6 +229,7 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		dSort, dStart, dEnd, dPrec, dLabel,
 		req.NostrPubkey, req.Notes, req.ExternalID, string(extBytes), p.UserID, nowStr,
 	); err != nil {
+		_ = archive.RemoveEntityOnDisk(s.locker, archDir, req.Visibility, p.Username, id)
 		s.writeError(w, err)
 		return
 	}
@@ -215,6 +239,42 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		"visibility": req.Visibility,
 		"name":       req.Name,
 	})
+}
+
+func (s *Server) loadVisibleEntity(ctx context.Context, archiveID, entityID string, p *auth.Principal) (vis, ownerUID string, err error) {
+	var owner sql.NullString
+	err = s.db.QueryRowContext(ctx,
+		`SELECT visibility, owner_user_id FROM entities WHERE id = ? AND archive_id = ?`,
+		entityID, archiveID,
+	).Scan(&vis, &owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", auth.ErrNotFound
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if vis == "private" && (!p.AllowsVisibility("private") || !owner.Valid || owner.String != p.UserID) {
+		return "", "", auth.ErrNotFound
+	}
+	return vis, owner.String, nil
+}
+
+func (s *Server) loadVisibleEvent(ctx context.Context, archiveID, eventID string, p *auth.Principal) (vis, ownerUID string, err error) {
+	var owner sql.NullString
+	err = s.db.QueryRowContext(ctx,
+		`SELECT visibility, owner_user_id FROM shared_events WHERE id = ? AND archive_id = ?`,
+		eventID, archiveID,
+	).Scan(&vis, &owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", auth.ErrNotFound
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if vis == "private" && (!p.AllowsVisibility("private") || !owner.Valid || owner.String != p.UserID) {
+		return "", "", auth.ErrNotFound
+	}
+	return vis, owner.String, nil
 }
 
 func (s *Server) handleMakeEntityArchiveWide(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
@@ -228,22 +288,9 @@ func (s *Server) handleMakeEntityArchiveWide(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	entID := r.PathValue("id")
-	var vis string
-	var ownerUID sql.NullString
-	err = s.db.QueryRowContext(r.Context(),
-		`SELECT visibility, owner_user_id FROM entities WHERE id = ? AND archive_id = ?`,
-		entID, acc.ArchiveID,
-	).Scan(&vis, &ownerUID)
-	if errors.Is(err, sql.ErrNoRows) {
-		s.writeError(w, auth.ErrNotFound)
-		return
-	}
+	vis, _, err := s.loadVisibleEntity(r.Context(), acc.ArchiveID, entID, p)
 	if err != nil {
 		s.writeError(w, err)
-		return
-	}
-	if vis == "private" && (!ownerUID.Valid || ownerUID.String != p.UserID) {
-		s.writeError(w, auth.ErrNotFound)
 		return
 	}
 	if vis == "private" {
@@ -349,28 +396,20 @@ func (s *Server) handleCreateEntityLink(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if req.StartDate != nil && *req.StartDate != "" {
-		if err := archive.ValidateDateYYYYMMDD(*req.StartDate); err != nil {
-			s.writeError(w, err)
+		if len(*req.StartDate) > 128 || strings.ContainsAny(*req.StartDate, "\r\n\x00") {
+			s.writeError(w, fmt.Errorf("%w: invalid start_date", auth.ErrValidation))
 			return
 		}
 	}
 	if req.EndDate != nil && *req.EndDate != "" {
-		if err := archive.ValidateDateYYYYMMDD(*req.EndDate); err != nil {
-			s.writeError(w, err)
+		if len(*req.EndDate) > 128 || strings.ContainsAny(*req.EndDate, "\r\n\x00") {
+			s.writeError(w, fmt.Errorf("%w: invalid end_date", auth.ErrValidation))
 			return
 		}
 	}
 	privOwner := ""
 	for _, eid := range []string{req.FromEntityID, req.ToEntityID} {
-		var vis string
-		var owner sql.NullString
-		err := s.db.QueryRowContext(r.Context(),
-			`SELECT visibility, owner_user_id FROM entities WHERE id = ? AND archive_id = ?`, eid, acc.ArchiveID,
-		).Scan(&vis, &owner)
-		if errors.Is(err, sql.ErrNoRows) || (vis == "private" && owner.String != p.UserID) {
-			s.writeError(w, auth.ErrNotFound)
-			return
-		}
+		vis, _, err := s.loadVisibleEntity(r.Context(), acc.ArchiveID, eid, p)
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -403,6 +442,7 @@ func (s *Server) handleCreateEntityLink(w http.ResponseWriter, r *http.Request, 
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		id.String(), acc.ArchiveID, req.FromEntityID, req.ToEntityID, req.Relation, req.StartDate, req.EndDate, req.Notes,
 	); err != nil {
+		_ = archive.RemoveEntityLinkOnDisk(s.locker, archDir, privOwner, id.String())
 		s.writeError(w, err)
 		return
 	}
@@ -492,6 +532,10 @@ func (s *Server) handleCreateSharedEvent(w http.ResponseWriter, r *http.Request,
 		s.writeError(w, fmt.Errorf("%w: visibility must be archive or private", auth.ErrValidation))
 		return
 	}
+	if req.Visibility == "private" && !p.AllowsVisibility("private") {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
 	if req.DateStart == "" {
 		req.DateStart = req.DateSort
 	}
@@ -508,7 +552,7 @@ func (s *Server) handleCreateSharedEvent(w http.ResponseWriter, r *http.Request,
 		}
 	}
 	switch req.DatePrecision {
-	case "exact", "month", "year", "circa", "range":
+	case "exact", "month", "season", "year", "range", "approx":
 	default:
 		s.writeError(w, fmt.Errorf("%w: invalid date_precision %q", auth.ErrValidation, req.DatePrecision))
 		return
@@ -548,6 +592,7 @@ func (s *Server) handleCreateSharedEvent(w http.ResponseWriter, r *http.Request,
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id.String(), acc.ArchiveID, req.Visibility, ownerUID, req.Title, req.DateSort, req.DateStart, req.DateEnd, req.DatePrecision, req.Summary, p.UserID,
 	); err != nil {
+		_ = archive.RemoveSharedEventOnDisk(s.locker, archDir, req.Visibility, p.Username, id.String())
 		s.writeError(w, err)
 		return
 	}
@@ -569,16 +614,7 @@ func (s *Server) handleMakeEventArchiveWide(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	evID := r.PathValue("id")
-	var vis string
-	var owner sql.NullString
-	err = s.db.QueryRowContext(r.Context(),
-		`SELECT visibility, owner_user_id FROM shared_events WHERE id = ? AND archive_id = ?`,
-		evID, acc.ArchiveID,
-	).Scan(&vis, &owner)
-	if errors.Is(err, sql.ErrNoRows) || (vis == "private" && owner.String != p.UserID) {
-		s.writeError(w, auth.ErrNotFound)
-		return
-	}
+	vis, _, err := s.loadVisibleEvent(r.Context(), acc.ArchiveID, evID, p)
 	if err != nil {
 		s.writeError(w, err)
 		return

@@ -542,10 +542,10 @@ func (s *Server) handleAddPin(w http.ResponseWriter, r *http.Request, p *auth.Pr
 	defer s.locker.Lock(entryID)()
 	nowStr := s.now().Format(time.RFC3339)
 	visCond, visArgs := visibleEntryWhere("e", p, nowStr, "all")
-	var relpath, ownerUID, vis string
-	query := fmt.Sprintf(`SELECT e.manifest_relpath, e.owner_user_id, e.visibility FROM entries e WHERE e.archive_id = ? AND e.id = ? AND %s`, visCond)
+	var relpath, ownerUID, vis, entryDateSort string
+	query := fmt.Sprintf(`SELECT e.manifest_relpath, e.owner_user_id, e.visibility, e.date_sort FROM entries e WHERE e.archive_id = ? AND e.id = ? AND %s`, visCond)
 	args := append([]any{acc.ArchiveID, entryID}, visArgs...)
-	if err := s.db.QueryRowContext(r.Context(), query, args...).Scan(&relpath, &ownerUID, &vis); err != nil {
+	if err := s.db.QueryRowContext(r.Context(), query, args...).Scan(&relpath, &ownerUID, &vis, &entryDateSort); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			s.writeError(w, auth.ErrNotFound)
 			return
@@ -568,6 +568,10 @@ func (s *Server) handleAddPin(w http.ResponseWriter, r *http.Request, p *auth.Pr
 	}
 	if err != nil {
 		s.writeError(w, err)
+		return
+	}
+	if utcDate != entryDateSort {
+		s.writeError(w, fmt.Errorf("%w: world_item date %s does not match entry date %s", auth.ErrValidation, utcDate, entryDateSort))
 		return
 	}
 

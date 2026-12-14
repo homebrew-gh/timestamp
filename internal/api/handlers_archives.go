@@ -116,7 +116,7 @@ func (s *Server) handleListArchives(w http.ResponseWriter, r *http.Request, p *a
 }
 
 func (s *Server) handleCreateArchive(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
-	if !p.HasScope("write") {
+	if !p.HasScope("write") || !p.AllowsArchive("*") {
 		s.writeError(w, auth.ErrForbidden)
 		return
 	}
@@ -269,11 +269,26 @@ func (s *Server) handleExportFolder(w http.ResponseWriter, r *http.Request, p *a
 			return
 		}
 	}
+	if req.IncludeOwnPrivate && !p.AllowsVisibility("private") {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
+	if req.IncludeOwnLegacy && !p.AllowsVisibility("after_death") {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
+	if req.Scope == "private" && !p.AllowsVisibility("private") {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
+	allowedVis := make([]string, len(p.AllowedVisibilities))
+	copy(allowedVis, p.AllowedVisibilities)
 	res, err := export.ExportFolder(r.Context(), s.cfg.DataDir, s.db, acc.Slug, p.Username, acc.Role == "owner", export.Options{
-		IncludeOwnPrivate: req.IncludeOwnPrivate && p.AllowsVisibility("private"),
-		IncludeOwnLegacy:  req.IncludeOwnLegacy && p.AllowsVisibility("after_death"),
-		Scope:             req.Scope,
-		Now:               s.now(),
+		IncludeOwnPrivate:   req.IncludeOwnPrivate,
+		IncludeOwnLegacy:    req.IncludeOwnLegacy,
+		AllowedVisibilities: allowedVis,
+		Scope:               req.Scope,
+		Now:                 s.now(),
 	})
 	if err != nil {
 		s.writeError(w, err)
