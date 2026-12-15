@@ -13,7 +13,7 @@
   - `gofmt -l internal/ cmd/` (must produce no output)
   - `go vet ./...` and `go vet -tags drills ./...`
   - `go test -count=1 ./...`
-  - `go test -race -count=1 ./...`
+  - `go test -race -count=1 -timeout 20m ./...` (the race detector slows the api package to about 10.5 minutes, over Go's 10-minute default)
   - `go test -tags drills ./internal/drills ./internal/api -timeout 60m` (whenever touching storage, auth, migrations, or invariants)
 
 ## Core Storage, Concurrency & Migration Invariants

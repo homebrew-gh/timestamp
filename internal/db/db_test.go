@@ -273,8 +273,8 @@ func TestMigration0006UserThemesAndFKCheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("goose.NewProvider: %v", err)
 	}
-	if _, err := prov.Down(context.Background()); err != nil {
-		t.Fatalf("prov.Down (0006 -> 0005): %v", err)
+	if _, err := prov.DownTo(context.Background(), 5); err != nil {
+		t.Fatalf("prov.DownTo(5): %v", err)
 	}
 	var cnt int
 	if err := migDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'user_themes'`).Scan(&cnt); err != nil || cnt != 0 {
@@ -285,6 +285,61 @@ func TestMigration0006UserThemesAndFKCheck(t *testing.T) {
 	}
 	if err := migDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'user_themes'`).Scan(&cnt); err != nil || cnt != 1 {
 		t.Fatalf("expected user_themes recreated on Up, count=%d err=%v", cnt, err)
+	}
+}
+
+func TestMigration0007CaptureFilingsAndFKCheck(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v7.db")
+	sqlDB, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	for _, name := range []string{"capture_filings", "idx_capture_filings_token_time"} {
+		var count int
+		if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = ?`, name).Scan(&count); err != nil || count != 1 {
+			_ = sqlDB.Close()
+			t.Fatalf("expected sqlite object %s after migration 0007, count=%d err=%v", name, count, err)
+		}
+	}
+	rows, err := sqlDB.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		_ = sqlDB.Close()
+		t.Fatalf("foreign_key_check: %v", err)
+	}
+	if rows.Next() {
+		_ = rows.Close()
+		_ = sqlDB.Close()
+		t.Fatalf("unexpected foreign_key_check violation after Open")
+	}
+	_ = rows.Close()
+	_ = sqlDB.Close()
+
+	migDB, err := openMigrationDB(dbPath)
+	if err != nil {
+		t.Fatalf("openMigrationDB: %v", err)
+	}
+	defer migDB.Close()
+	sub, err := fs.Sub(migrationsFS, "migrations")
+	if err != nil {
+		t.Fatalf("fs.Sub: %v", err)
+	}
+	prov, err := goose.NewProvider(goose.DialectSQLite3, migDB, sub)
+	if err != nil {
+		t.Fatalf("goose.NewProvider: %v", err)
+	}
+	if _, err := prov.DownTo(context.Background(), 6); err != nil {
+		t.Fatalf("prov.DownTo(6): %v", err)
+	}
+	var cnt int
+	if err := migDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'capture_filings'`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("expected capture_filings dropped on DownTo(6), count=%d err=%v", cnt, err)
+	}
+	if _, err := prov.Up(context.Background()); err != nil {
+		t.Fatalf("prov.Up (6 -> 7): %v", err)
+	}
+	if err := migDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'capture_filings'`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("expected capture_filings recreated on Up, count=%d err=%v", cnt, err)
 	}
 }
 

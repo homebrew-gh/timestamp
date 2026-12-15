@@ -211,7 +211,8 @@ func (s *Server) handleCreateEntry(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, err)
 		return
 	}
-	if !p.HasScope("write") || acc.Role == "reader" {
+	capture := isCaptureOnly(p)
+	if (!p.HasScope("write") && !capture) || acc.Role == "reader" {
 		s.writeError(w, auth.ErrForbidden)
 		return
 	}
@@ -220,10 +221,35 @@ func (s *Server) handleCreateEntry(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, err)
 		return
 	}
+	var recordCapture func(string) error
+	if capture {
+		if err := validateCaptureBody(body, req); err != nil {
+			s.writeError(w, err)
+			return
+		}
+		rec, release, err := s.reserveCapture(r.Context(), p.TokenID)
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+		defer release()
+		recordCapture = rec
+	}
 	manifest, st, _, created, err := s.createEntryOnDiskAndDB(r.Context(), acc, p, req, serverDraftedBy(p), "")
 	if err != nil {
 		s.writeError(w, err)
 		return
+	}
+	if capture {
+		if !created {
+			// An existing external_id: a capture token may not read it back.
+			s.writeError(w, auth.ErrConflict)
+			return
+		}
+		if err := recordCapture(manifest.ID); err != nil {
+			s.writeError(w, err)
+			return
+		}
 	}
 	_ = st
 	status := http.StatusCreated

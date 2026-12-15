@@ -63,7 +63,7 @@ func (s *Server) withUploadWriteScope(next func(http.ResponseWriter, *http.Reque
 			s.writeError(w, err)
 			return
 		}
-		if !p.HasScope("write") {
+		if !p.HasScope("write") && !p.HasScope("capture") {
 			s.writeError(w, auth.ErrForbidden)
 			return
 		}

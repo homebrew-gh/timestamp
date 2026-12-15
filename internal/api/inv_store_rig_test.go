@@ -283,8 +283,9 @@ var invStoreDBOnlyTables = map[string]bool{
 	"record_backlinks": true, "world_staging": true, "jobs": true, "credentials": true,
 	"notification_channels": true, "server_meta": true, "user_preferences": true,
 	"archive_preferences": true, "goose_db_version": true,
-	"uploads":     true, // SCHEMA §10.3, migration 0005
-	"user_themes": true, // SCHEMA §11.2, migration 0006
+	"uploads":         true, // SCHEMA §10.3, migration 0005
+	"user_themes":     true, // SCHEMA §11.2, migration 0006
+	"capture_filings": true, // SCHEMA §11.3, migration 0007
 }
 
 // invStoreVolatileCols are the only columns allowed to differ between the live

@@ -38,6 +38,7 @@ const (
 
 // Server implements the TimeStamp /api/v1 HTTP surface.
 type Server struct {
+	captureMu           sync.Mutex // §11.3 capture limit check-and-record
 	cfg                 config.Config
 	db                  *sql.DB
 	auth                *auth.Service
@@ -393,7 +394,7 @@ func (s *Server) registerRoutes() {
 
 	// Entries, drafts, sharing, timelines, world snapshots, pins
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries", s.withReadScope(s.handleListEntries))
-	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries", s.withWriteScope(s.handleCreateEntry))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries", s.withAnyScope([]string{"write", "capture"}, s.handleCreateEntry))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries/{id}", s.withReadScope(s.handleGetEntry))
 	s.mux.HandleFunc("PATCH /api/v1/archives/{slug}/entries/{id}", s.withWriteScope(s.handlePatchEntry))
 	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/entries/{id}", s.withWriteScope(s.handleDeleteEntry))
@@ -678,7 +679,7 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	msg := "internal server error"
 	switch {
-	case errors.Is(err, ErrRateLimited):
+	case errors.Is(err, ErrRateLimited), errors.Is(err, errCaptureLimit):
 		status = http.StatusTooManyRequests
 		msg = err.Error()
 	case errors.Is(err, auth.ErrServiceBusy):

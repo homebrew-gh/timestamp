@@ -1636,7 +1636,8 @@ Sam decided (2026-12-15) that a person's own agent may "just file them for you w
     - media only by `upload_id`, optionally with a `transcript` (§11.1).
   - Nothing else. A `capture`-only token gets `403` for reads, revisions (`PATCH`), deletes, shares, visibility changes, transcript corrections, `PUT .../transcript`, drafts, and every account and admin route. To read, the person adds `read` explicitly.
 - **The tag.** An entry filed by a capture token has `revision.drafted_by = "agent:<token label>"` in `entry.json` (stamped, version 1) and `created_by_username` set to the person. `entry_revisions.drafted_by` carries the same, so the owner's app can label it as filed by the agent. As today, readers other than the owner see `drafted_by` as `null` (§2).
-- **A runaway guard.** Each capture token may file at most 200 entries per rolling 24 hours. The 201st gets `429 {"error":"capture limit reached"}` and nothing is written. Uploads count toward the existing per-uploader quota (§10.3).
+- **Retries.** A capture filing whose `external_id` already exists for the person answers `409 {"error":"conflict"}` with no entry content, never the existing entry, since capture cannot read. A retried agent treats `409` as already filed.
+- **A runaway guard.** Each capture token may file at most 200 entries per rolling 24 hours (tracked in `[db]` table `capture_filings`, migration `0007`: `id`, `token_id`, `entry_id`, `created_utc`). The 201st gets `429 {"error":"capture limit reached"}` and nothing is written. Uploads count toward the existing per-uploader quota (§10.3).
 - **Revoking.** Revoking the token (existing `DELETE /api/v1/auth/tokens/{id}`) stops it at once. Entries it filed stay; they belong to the person.
 
 §9 invariant 2 is restated as: *Agents only draft, except that a `capture` token may file new entries as above. `mcp` tokens can never hold `write`.*

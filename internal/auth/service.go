@@ -1672,12 +1672,63 @@ func (s *Service) CreateScopedToken(ctx context.Context, caller *Principal, kind
 	if ttl != nil && *ttl <= 0 {
 		return nil, fmt.Errorf("%w: ttl_seconds must be positive", ErrValidation)
 	}
+	if len(scopes) == 0 {
+		scopes = []string{"read"}
+	}
+	hasCapture := slices.Contains(scopes, "capture")
+	hasWrite := slices.Contains(scopes, "write")
+	if hasWrite && (kind == "mcp" || kind == "peer_app") {
+		return nil, fmt.Errorf("%w: %s tokens cannot hold write", ErrValidation, kind)
+	}
+	if hasCapture && kind != "api" && kind != "mcp" {
+		return nil, fmt.Errorf("%w: capture scope requires api or mcp token", ErrValidation)
+	}
+	for _, sc := range scopes {
+		switch sc {
+		case "read", "draft", "write", "backlink", "theme", "capture":
+		default:
+			return nil, fmt.Errorf("%w: unknown scope %q", ErrValidation, sc)
+		}
+		if sc != "capture" && !caller.HasScope(sc) {
+			return nil, ErrForbidden
+		}
+	}
+	if hasCapture {
+		if len(archiveIDs) == 0 {
+			return nil, fmt.Errorf("%w: capture scope requires explicit archive_ids", ErrValidation)
+		}
+		for _, aid := range archiveIDs {
+			if strings.TrimSpace(aid) == "" || aid == "*" {
+				return nil, fmt.Errorf("%w: capture scope requires explicit archive_ids (no wildcard)", ErrValidation)
+			}
+		}
+		if len(allowedVis) == 0 {
+			return nil, fmt.Errorf("%w: capture scope requires explicit allowed_visibilities", ErrValidation)
+		}
+		for _, v := range allowedVis {
+			if v == "after_death" {
+				return nil, fmt.Errorf("%w: capture scope cannot allow after_death", ErrValidation)
+			}
+		}
+	}
 	if len(archiveIDs) == 0 {
 		archiveIDs = slices.Clone(caller.ArchiveIDs)
 	} else {
 		for _, aid := range archiveIDs {
 			if !caller.AllowsArchive(aid) {
 				return nil, ErrForbidden
+			}
+			if hasCapture {
+				var memberCnt int
+				if err := s.db.QueryRowContext(ctx,
+					`SELECT COUNT(*) FROM archive_members WHERE archive_id = ? AND user_id = ?`,
+					aid, caller.UserID,
+				).Scan(&memberCnt); err != nil {
+					return nil, err
+				}
+				if memberCnt == 0 {
+					return nil, ErrForbidden
+				}
 			}
 		}
 	}
@@ -1689,19 +1740,6 @@ func (s *Service) CreateScopedToken(ctx context.Context, caller *Principal, kind
 			return nil, fmt.Errorf("%w: invalid visibility %q", ErrValidation, v)
 		}
 		if !caller.AllowsVisibility(v) {
-			return nil, ErrForbidden
-		}
-	}
-	if len(scopes) == 0 {
-		scopes = []string{"read"}
-	}
-	for _, sc := range scopes {
-		switch sc {
-		case "read", "draft", "write", "backlink", "theme":
-		default:
-			return nil, fmt.Errorf("%w: unknown scope %q", ErrValidation, sc)
-		}
-		if !caller.HasScope(sc) {
 			return nil, ErrForbidden
 		}
 	}
