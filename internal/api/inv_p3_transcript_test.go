@@ -5,7 +5,7 @@ package api
 //
 // The transcript is a derived layer: the seal covers the audio, so a
 // supplied transcript never changes entry.json (rule 3), it is hidden like
-// the entry it belongs to (rule 8), and live == rebuilt afterwards (rule 1).
+// the entry it belongs to (rule 8), and live == rebuilt afterwards (rule 2).
 
 import (
 	"bytes"
@@ -165,7 +165,7 @@ func TestInvP3NewAudioGetsServerTranscript(t *testing.T) {
 			t.Errorf("%s index after the job: status %q model %q text %q, want ready and \"hello\"", tag, st, model, text)
 		}
 		if n := e.r.assertLiveEqualsRebuilt(entryID); n != 0 {
-			t.Errorf("%s[RULE-1] live != rebuilt after server transcription (%d diffs)", tag, n)
+			t.Errorf("%s[RULE-2] live != rebuilt after server transcription (%d diffs)", tag, n)
 		}
 	})
 
@@ -180,7 +180,7 @@ func TestInvP3NewAudioGetsServerTranscript(t *testing.T) {
 			t.Errorf("%s %d whisper jobs queued with no endpoint, want 0", tag, total)
 		}
 		if n := e.r.assertLiveEqualsRebuilt(entryID); n != 0 {
-			t.Errorf("%s[RULE-1] live != rebuilt (%d diffs)", tag, n)
+			t.Errorf("%s[RULE-2] live != rebuilt (%d diffs)", tag, n)
 		}
 	})
 }
@@ -281,7 +281,7 @@ func TestInvP3SuppliedTranscript(t *testing.T) {
 		t.Errorf("%s a rejected transcript changed entry.state.json or words.json", tag)
 	}
 	if n := e.r.assertLiveEqualsRebuilt(entryID); n != 0 {
-		t.Errorf("%s[RULE-1] live != rebuilt after supplied transcripts (%d diffs)", tag, n)
+		t.Errorf("%s[RULE-2] live != rebuilt after supplied transcripts (%d diffs)", tag, n)
 	}
 }
 
@@ -378,6 +378,6 @@ func TestInvP3TranscriptAtCreation(t *testing.T) {
 		}
 	}
 	if n := e.r.assertLiveEqualsRebuilt(entryID); n != 0 {
-		t.Errorf("%s[RULE-1] live != rebuilt (%d diffs)", tag, n)
+		t.Errorf("%s[RULE-2] live != rebuilt (%d diffs)", tag, n)
 	}
 }

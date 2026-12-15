@@ -154,13 +154,13 @@ func TestInvP3ThemeChoice(t *testing.T) {
 		t.Errorf("%s effective theme carries no tokens", tag)
 	}
 
-	if r := e.putJSON(e.alex, "/api/v1/archives/family/settings/theme", map[string]any{"theme": "plain"}); r.code != 403 {
+	if r := e.putJSON(e.alex, "/api/v1/archives/family/display-defaults", map[string]any{"theme": "plain"}); r.code != 403 {
 		t.Errorf("%s contributor sets the family default -> %s, want 403", tag, r)
 	}
-	if r := e.putJSON(e.r.tok, "/api/v1/archives/family/settings/theme", map[string]any{"theme": "nosuchtheme"}); r.code != 400 || !invPrivExactError(string(r.body), "unknown theme") {
+	if r := e.putJSON(e.r.tok, "/api/v1/archives/family/display-defaults", map[string]any{"theme": "nosuchtheme"}); r.code != 400 || !invPrivExactError(string(r.body), "unknown theme") {
 		t.Errorf("%s owner sets an unknown default -> %s, want 400 {\"error\":\"unknown theme\"}", tag, r)
 	}
-	if r := e.putJSON(e.r.tok, "/api/v1/archives/family/settings/theme", map[string]any{"theme": "plain"}); r.code != 200 && r.code != 204 {
+	if r := e.putJSON(e.r.tok, "/api/v1/archives/family/display-defaults", map[string]any{"theme": "plain"}); r.code != 200 && r.code != 204 {
 		t.Errorf("%s owner sets the default to plain -> %s, want 200 or 204", tag, r)
 	}
 

@@ -1324,7 +1324,7 @@ TimeStamp is the reference implementation of the suite's interop contract (homeb
   - `trigger_export` — generate GEDCOM or a self-contained plain-folder export
 - **Security Invariants:**
   1. Every MCP token is scoped to explicit `archive_ids` and `allowed_visibilities` (e.g., `["family"]` only), and is read-only unless given the `draft` scope.
-  2. **Agents only draft.** MCP tokens can never hold the `write` scope (enforced by a CHECK on `auth_tokens`); every change an agent makes is a draft a person approves, recorded in `revision.drafted_by`.
+  2. **Agents only draft** (except the `capture` scope, §11.3). MCP tokens can never hold the `write` scope (enforced by a CHECK on `auth_tokens`); every change an agent makes is a draft a person approves, recorded in `revision.drafted_by`.
   3. Encrypted payloads (`encryption_mode != 'none'`) are never decrypted by the server and never returned in plaintext to MCP tools; tools see only the plaintext envelope (§5), and agents can't draft encrypted entries.
   4. Hard deletion is never available over MCP.
   5. A token can never do more than its owner: the same edit rules apply (§2, Who can edit), on top of the token's own scopes.
@@ -1528,7 +1528,7 @@ A transcript is a derived layer. It lives in `entry.state.json` and `media/<id>/
     - For each word: `0 <= start <= end`, and starts never decrease.
     - When the media's duration is known (probe or `entry.json`), every `end <= duration + 1`.
     - When `words` is given, `strings.Fields(text)` equals the list of `strings.TrimSpace(word)`, in order.
-  - **Who:** the owner of the entry holding the media, or an archive `owner`/`contributor` who can see the entry (the transcript-correction rule, §2). A reader who can see it gets `403`. A token needs `write` (or `capture` for an entry it filed, §11.3). An entry or media item the caller can't see answers exactly like a missing one: `404 {"error":"not found"}` (rule 8). Encrypted, read-only or fail-closed entries get the same `409`s as other writes.
+  - **Who:** the owner of the entry holding the media, or an archive `owner`/`contributor` who can see the entry (the transcript-correction rule, §2). A reader who can see it gets `403`. A token needs `write`. A `capture` agent sends its transcript in the create call instead (§11.3). An entry or media item the caller can't see answers exactly like a missing one: `404 {"error":"not found"}` (rule 8). Encrypted, read-only or fail-closed entries get the same `409`s as other writes.
   - **Effect:**
     - The server writes `transcript.words.json` (the words array, or `[]`) and builds `captions.vtt` itself, cutting cues at most 7 seconds or 12 words long; with no words, one cue over the whole duration.
     - It sets `transcript` to `{status: "ready", model: "client:<source>", words_relpath, vtt_relpath, text}`, plus `supplied_by_username` and `supplied_utc` (kept like unknown fields, rule 4), and indexes the text for search.
@@ -1599,9 +1599,7 @@ The shell also sends `{v:1, event: "changed"}` when the sync feed reports a chan
 
 **Choosing a theme.**
 
-- `archive_preferences.prefs_json.theme` is the admin's default for the archive. It is set by `PUT /api/v1/archives/{slug}/settings/theme {theme}`.
-  - It needs the archive `owner` role (others get `403`).
-  - It must name a built-in or family theme (`400 {"error":"unknown theme"}` otherwise).
+- `archive_preferences.prefs_json.theme` is the admin's default for the archive. It is set through the existing `PUT /api/v1/archives/{slug}/display-defaults`, which already needs the archive `owner` role (others get `403`). A body whose `theme` names neither a built-in nor a family theme gets `400 {"error":"unknown theme"}`, and nothing changes.
 - `user_preferences.prefs_json.theme` is the person's own choice, written through the existing `PUT /api/v1/archives/{slug}/preferences`.
 - `GET /api/v1/archives/{slug}/theme` gives the shell the effective theme: `{id, source: "personal"|"family"|"builtin", url, tokens}`.
   - The person's choice wins if it names a theme they can load; then the archive default; then `plain`.
@@ -1619,3 +1617,26 @@ The shell also sends `{v:1, event: "changed"}` when the sync feed reports a chan
 **The `theme` token scope.** The scopes a token may carry are `read`, `draft`, `write` and `backlink`; this section adds `theme`. A token with only `theme` may call `PUT`, `GET` and `DELETE /api/v1/me/themes...` and nothing else, so a person can hand their agent a theme-building key that cannot read the archive. The `theme` scope is never implied by `write`.
 
 Backups include `themes/` (personal and family themes are user work). Reindex never reads it.
+
+### 11.3 The `capture` scope: a person's own agent files entries
+
+Sam decided (2026-12-15) that a person's own agent may "just file them for you with a tag", and may do so wherever it is explicitly allowed. This replaces §9 security invariant 2 ("agents only draft") **for the `capture` scope only**. `write` stays impossible for `mcp` tokens, and every other agent action is still a draft.
+
+- **Minting.** `capture` is a new scope for `api` and `mcp` tokens, minted only from a human session. It is never implied by `write`, and `write` is never implied by it. A token request with `capture` must list:
+  - `archive_ids` explicitly: neither omitted nor `"*"`;
+  - `allowed_visibilities` explicitly: not omitted, and never `after_death`.
+  Otherwise the answer is `400` and no token is made. As with every token, each archive and visibility must be within the person's own rights (§9 invariant 5).
+- **What it allows**, and nothing more:
+  - Tus uploads (§10.3) into its archives.
+  - `POST /api/v1/archives/{slug}/entries` creating a **new** entry, with these limits:
+    - the archive is in `archive_ids`;
+    - `visibility` is in `allowed_visibilities`;
+    - the person could create that entry themselves (an archive `reader` cannot, so neither can their token: `403`);
+    - no `encryption_mode` other than `none`, and no `unlock`; any other body is `400` and nothing is written;
+    - media only by `upload_id`, optionally with a `transcript` (§11.1).
+  - Nothing else. A `capture`-only token gets `403` for reads, revisions (`PATCH`), deletes, shares, visibility changes, transcript corrections, `PUT .../transcript`, drafts, and every account and admin route. To read, the person adds `read` explicitly.
+- **The tag.** An entry filed by a capture token has `revision.drafted_by = "agent:<token label>"` in `entry.json` (stamped, version 1) and `created_by_username` set to the person. `entry_revisions.drafted_by` carries the same, so the owner's app can label it as filed by the agent. As today, readers other than the owner see `drafted_by` as `null` (§2).
+- **A runaway guard.** Each capture token may file at most 200 entries per rolling 24 hours. The 201st gets `429 {"error":"capture limit reached"}` and nothing is written. Uploads count toward the existing per-uploader quota (§10.3).
+- **Revoking.** Revoking the token (existing `DELETE /api/v1/auth/tokens/{id}`) stops it at once. Entries it filed stay; they belong to the person.
+
+§9 invariant 2 is restated as: *Agents only draft, except that a `capture` token may file new entries as above. `mcp` tokens can never hold `write`.*
