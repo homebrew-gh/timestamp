@@ -1538,3 +1538,84 @@ A transcript is a derived layer. It lives in `entry.state.json` and `media/<id>/
   - **Locking:** `EntryLocker.Lock(entryID)`, disk first, then one transaction. If the transaction fails, the previous files and `entry.state.json` are restored (rule 3).
 - **At creation.** Each media item in `POST /entries` and in draft Done may carry `"transcript": {...}` with the same shape and checks. That item is then `ready` from the start and never gets a `whisper` job.
 - **Precedence.** A correction beats a supplied transcript, which beats server output. A `whisper` job that finds the transcript already `ready` from a `client:` source commits nothing (`done`).
+
+### 11.2 Interfaces: shell, themes and the fallback reader
+
+Sam's model (2026-12-15) is "personalization on top of a common backend". Everyone reads the same archive. How it looks is each person's choice: the admin sets a family default, each person may switch to another theme or have their own agent build one, and no theme can do more than its user.
+
+**Three layers.** All three are served by the TimeStamp binary, from the same origin as `/api/v1`.
+
+1. **Shell** (`/`, built into the binary). Signs in, holds the session, loads the chosen theme, answers the theme's requests through the theme API below, and owns every **action screen**: record and upload, new entry, edit, share, delete, transcript correction, and settings. Action screens have fixed layout, wording and confirmation steps, and take only the theme's style tokens.
+2. **Theme.** A folder of static files that renders the archive however it likes. A theme is **display-only**. It runs in a sandboxed frame with no network access and no session. It gets data only by asking the shell, and it changes data only by asking the shell to open an action screen, which the person then completes.
+3. **Fallback reader** (`/read/...`). Server-rendered HTML with no JavaScript. It lists and opens entries, plays media through the existing media routes, and shows the transcript, world context and seal status. It is linked from every shell page and works when any theme is broken. It uses the same permission checks as the API, so a hidden entry answers exactly like a missing one (rule 8).
+
+**The sandbox (normative).** The shell loads a theme as `<iframe sandbox="allow-scripts" src="/themes/{id}/{entry}">`. Every response under `/themes/` carries:
+
+```
+Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self'; connect-src 'none'; form-action 'none'; frame-ancestors 'self'; base-uri 'none'
+X-Content-Type-Options: nosniff
+```
+
+So a theme has an opaque origin. It sends no cookies, cannot call `/api/v1` or any other host, cannot submit forms or navigate the top page, and cannot leak what it is shown. The shell answers only `postMessage`s whose `source` is the theme frame. Media reaches the theme as `Blob`s, which it turns into its own object URLs.
+
+**Theme API v1** (`postMessage`; request `{v:1, id, op, args}`, reply `{v:1, id, ok, result | error}`). Every read uses the signed-in person's own permissions, exactly as the HTTP route behind it does.
+
+| op | Returns |
+|---|---|
+| `session` | display name, the archives the person can open, the current archive, its people (entities) and the person's theme settings |
+| `timeline {archive, scope: family\|mine\|all, from?, to?, cursor?, people?, types?}` | a page of entry summaries |
+| `entry {id}` | the entry, its state, revisions list and pins (as `GET .../entries/{id}`) |
+| `day {date}` | that day's world items and the entries dated on it |
+| `media {mediaId, kind: proxy\|thumb\|original\|words\|vtt}` | a `Blob` |
+| `seal {entryId}` | `{status: pending\|verified\|…, btc_block, verified_utc}` |
+| `prefs.get` / `prefs.set {value}` | this theme's own per-person settings (JSON, at most 64 KiB), kept in `user_preferences` under `themes.{id}` |
+| `action {kind: record\|new\|edit\|share\|delete\|correct_transcript, entryId?, mediaId?}` | opens the shell's action screen; resolves `{done: bool, entryId?}` when the person finishes or cancels |
+| `open_reader {entryId?}` | opens the fallback reader |
+
+The shell also sends `{v:1, event: "changed"}` when the sync feed reports a change, so the theme can refresh. Future ops are additive. A theme declares the API version it targets.
+
+**Theme package.** A folder containing `theme.json`, `{id, name, version, api: 1, entry: "index.html", tokens: {...}}`, plus files with these extensions only: `.html .js .css .json .png .jpg .jpeg .webp .svg .woff2 .woff .ttf .otf .mp3 .ogg .wav .opus`. At most 2,000 files and 50 MiB in total. Paths are checked with `SafeJoinInside`. `.svg` is served as `image/svg+xml` under the same sandbox CSP.
+
+**Style tokens.** `tokens` may set: `mode` (`light`\|`dark`), `color.bg`, `color.surface`, `color.text`, `color.muted`, `color.accent`, `color.on_accent`, `color.danger`, `font.body`, `font.heading` (a family name, optionally with a font file in the package), `radius` (0–24 px) and `space` (4–16 px). Action screens apply them with one guard: each text/background pair (`text` on `bg` and `surface`, `on_accent` on `accent`, `danger` on `surface`) must reach a 4.5:1 contrast ratio. A pair that fails falls back to the built-in default for both of its colours, so a theme cannot hide a warning.
+
+**Where themes live and how they are served** (presentation only: never under `archives/`, never in an export of entries). A sandboxed frame has an opaque origin, so its file requests carry no usable cookies. Theme files are therefore served by unguessable path, not by session:
+
+- **Built-in** (embedded in the binary), served at `/themes/builtin/{id}/{path}`: `plain` (Phase 3, a minimal interface that exercises every theme API op), then `heirloom` and `recordist` once their layouts are ported. The built-in demo family stays available as reference data for checking functionality.
+- **Personal:** stored at `themes/user/{user_id}/{theme_id}/` in the data dir and served at `/themes/k/{serve_key}/{path}`, where `serve_key` is 32 random bytes in base64url, issued when the theme is uploaded and replaced on every re-upload.
+  - **Upload:** `PUT /api/v1/me/themes/{id}`, body a zip (`Content-Type: application/zip`). `{id}` is 1–40 characters of `[a-z0-9-]` and must equal `theme.json`'s `id`.
+  - **Who may upload:** a human session, or a token with the `theme` scope. A token without it gets `403`.
+  - **Validation before anything is written.** Any failure is `400 {"error":"invalid theme"}`, and nothing changes. The checks:
+    - `theme.json` is at the root.
+    - `api` is `1`.
+    - The `entry` file exists.
+    - Every path is relative and stays inside the package.
+    - Only the listed extensions, within the file and size limits.
+  - **Writing:** unpack to a staging directory, then rename it into place.
+  - **Answer:** `200 {id, name, version, url}`, where `url` is `/themes/k/{serve_key}/{entry}`.
+  - **Listing and removal:** `GET /api/v1/me/themes` lists only the caller's own themes, with their URLs. `DELETE /api/v1/me/themes/{id}` removes one.
+  - **Who can load one:** only the person who can list it. A guessed key is as good as a missing one: `404`, the same as any unknown path.
+- **Family:** `themes/archive/{archive_id}/{theme_id}/`, which any member can pick. A personal theme becomes a family theme only when an archive admin approves it. The routes for submitting and approving are specified with milestone M7b. Until then, family themes are only the built-ins.
+- **Every** `/themes/...` response, including a `404`, carries the sandbox CSP and `nosniff`. Paths are checked with `SafeJoinInside`. `%2e%2e`, `..` and backslashes never escape the theme folder.
+
+**Choosing a theme.**
+
+- `archive_preferences.prefs_json.theme` is the admin's default for the archive. It is set by `PUT /api/v1/archives/{slug}/settings/theme {theme}`.
+  - It needs the archive `owner` role (others get `403`).
+  - It must name a built-in or family theme (`400 {"error":"unknown theme"}` otherwise).
+- `user_preferences.prefs_json.theme` is the person's own choice, written through the existing `PUT /api/v1/archives/{slug}/preferences`.
+- `GET /api/v1/archives/{slug}/theme` gives the shell the effective theme: `{id, source: "personal"|"family"|"builtin", url, tokens}`.
+  - The person's choice wins if it names a theme they can load; then the archive default; then `plain`.
+  - `tokens` are already checked: each text/background pair that fails the 4.5:1 contrast guard is replaced, both colours, by `plain`'s values.
+- The fallback reader never depends on any theme.
+
+**Fallback reader routes.**
+
+- `GET /read/{slug}/` lists the entries the person can see, newest first, 50 per page (`?before=`).
+- `GET /read/{slug}/{entryId}` shows one entry.
+- They accept the same authentication as `/api/v1` (session cookie or bearer). With none, they answer `303` to `/`.
+- Responses are `text/html; charset=utf-8`, contain no `<script`, and carry `Content-Security-Policy: default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'self'`.
+- A hidden entry and a missing one give byte-identical `404` pages (rule 8).
+
+**The `theme` token scope.** The scopes a token may carry are `read`, `draft`, `write` and `backlink`; this section adds `theme`. A token with only `theme` may call `PUT`, `GET` and `DELETE /api/v1/me/themes...` and nothing else, so a person can hand their agent a theme-building key that cannot read the archive. The `theme` scope is never implied by `write`.
+
+Backups include `themes/` (personal and family themes are user work). Reindex never reads it.

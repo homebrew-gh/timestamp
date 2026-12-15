@@ -110,3 +110,13 @@ M1 and M6 don't depend on each other, so the server spec for both can be written
 3. **Bare-minimum interfaces first.** Neither Heirloom nor Recordist needs its full themed layout in Phase 3; a plain interface that exercises every function is enough. (M3/M4 shrink accordingly.)
 4. **Recording from the web app**; native apps later.
 5. **E6/E7 are fixed before Phase 3 starts**, as Phase 2 close-out (the Phase 2 "Done when" needs a transcript). The §11.1 supplied-transcript work ships in the same change.
+
+## Theme model agreed (2026-12-15)
+
+Sam confirmed the vision: "personalization on top of a common backend so each user can make it their own and display it any way they choose." It is specified in SCHEMA §11.2: a shell, display-only sandboxed themes, a theme API, style tokens with a contrast guard, personal themes that become family themes only with admin approval, and the fallback reader.
+
+Milestones change to match:
+- **M1** becomes the shell, the sandbox, the theme API and the built-in `plain` theme (bare minimum, exercising every op).
+- **M3/M4** become ports of Heirloom and Recordist to the theme API. They are no longer required for Phase 3's "Done when".
+- **M5** is the fallback reader.
+- **New, M7b:** the `theme` token scope and personal and family theme upload, so an agent can build someone a theme.
