@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -268,6 +269,93 @@ func TestP2EmailVerificationAndSharedCap(t *testing.T) {
 	e.settle()
 	if len(e.mail.to("bobnew@example.com")) != 4 {
 		t.Fatalf("expected 4th email after 1h window, got %d", len(e.mail.to("bobnew@example.com")))
+	}
+}
+
+func TestP2WorldRevisePromotesFromStagingAndCleanupRemoves14dStaging(t *testing.T) {
+	var hits atomic.Int32
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, `<?xml version="1.0"?><rss><channel><title>Wire</title><item><title>StagedHeadline</title><description>Promoted cleanly</description></item></channel></rss>`)
+	}))
+	defer feed.Close()
+
+	r := invStoreNewRig(t)
+	r.srv.AllowOutboundHostForTest("127.0.0.1")
+	clk := invP2UseClock(r, time.Date(2026, 5, 10, 1, 0, 0, 0, time.UTC))
+
+	code, res := r.do("PUT", "/world/adapters", map[string]any{"adapters": []any{
+		map[string]any{"adapter": "citadelwire", "enabled": true, "config": map[string]any{"url": feed.URL}},
+	}})
+	r.mustOK("PUT /world/adapters", code, res, 200)
+
+	// Capture yesterday (2026-05-09) when no entry exists -> staged only.
+	if err := r.srv.RunSchedulerOnce(context.Background()); err != nil {
+		t.Fatalf("RunSchedulerOnce: %v", err)
+	}
+	invP2Run(t, r, "capture staged day")
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 feed hit, got %d", hits.Load())
+	}
+	stagePath := filepath.Join(r.dataDir, "staging", "world", "2026-05-09", r.archID+".json")
+	if _, err := os.Stat(stagePath); err != nil {
+		t.Fatalf("expected staged world file at %s: %v", stagePath, err)
+	}
+
+	// Create an entry on 2026-05-01, then revise its date_about onto 2026-05-09 -> promote without refetch.
+	eid := invP2DatedEntry(r, "Moved Note", "2026-05-01")
+	code, patchRes := r.do("PATCH", "/entries/"+eid, map[string]any{
+		"expected_revision": 1,
+		"times":             map[string]any{"date_about": map[string]any{"date_sort": "2026-05-09"}},
+	})
+	r.mustOK("PATCH entry date_about", code, patchRes, 200)
+	invP2Run(t, r, "promote after revise")
+	if hits.Load() != 1 {
+		t.Fatalf("promote triggered second fetch: hits=%d want 1", hits.Load())
+	}
+	if items := invP2WorldItems(t, r, "2026-05-09"); !invP2HasHeadline(items, "StagedHeadline") {
+		t.Fatalf("expected StagedHeadline promoted on 2026-05-09, got %v", items)
+	}
+	if _, err := os.Stat(stagePath); !os.IsNotExist(err) {
+		t.Fatalf("expected staged file removed after promote, got err=%v", err)
+	}
+	if diff := r.assertLiveEqualsRebuilt("P2-REV-PROMOTE"); diff != 0 {
+		t.Fatalf("live != rebuilt after revise promote (%d rows)", diff)
+	}
+
+	// Stage two world files: 15 days old (removed) and 3 days old (kept).
+	now := clk.now()
+	oldFile := filepath.Join(r.dataDir, "staging", "world", "2026-04-20", r.archID+".json")
+	freshFile := filepath.Join(r.dataDir, "staging", "world", "2026-05-07", r.archID+".json")
+	for _, p := range []string{oldFile, freshFile} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(`{"utc_date":"2026-04-20","updated_utc":"2026-04-20T00:00:00Z","items":[]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.Chtimes(oldFile, now.Add(-15*24*time.Hour), now.Add(-15*24*time.Hour))
+	_ = os.Chtimes(freshFile, now.Add(-3*24*time.Hour), now.Add(-3*24*time.Hour))
+
+	nowStr := now.Format(time.RFC3339)
+	if _, err := r.db.Exec(
+		`INSERT INTO jobs (id, kind, payload_json, status, attempts, max_attempts, run_after_utc, created_utc)
+		 VALUES (?, 'cleanup', '{}', 'queued', 0, 1, ?, ?)`,
+		uuid.NewString(), nowStr, nowStr,
+	); err != nil {
+		t.Fatal(err)
+	}
+	invP2Run(t, r, "cleanup staging world")
+	if _, err := os.Stat(oldFile); !os.IsNotExist(err) {
+		t.Fatalf("expected 15d staged world file to be deleted, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(oldFile)); !os.IsNotExist(err) {
+		t.Fatalf("expected empty old staged date dir to be pruned, err=%v", err)
+	}
+	if _, err := os.Stat(freshFile); err != nil {
+		t.Fatalf("expected 3d staged world file to stay, err=%v", err)
 	}
 }
 

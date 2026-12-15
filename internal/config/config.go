@@ -7,10 +7,35 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
 const ServerKeySize = 32
+
+// DefaultOTSCalendars lists the four default public OpenTimestamps calendars (SCHEMA.md §10.9).
+var DefaultOTSCalendars = []string{
+	"https://a.pool.opentimestamps.org",
+	"https://b.pool.opentimestamps.org",
+	"https://a.pool.eternitywall.com",
+	"https://ots.btc.catallaxy.com",
+}
+
+// NormalizeOTSCalendars trims entries, drops blanks, and ensures bare hostnames have https://.
+func NormalizeOTSCalendars(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		s := strings.TrimSpace(entry)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "://") {
+			s = "https://" + s
+		}
+		out = append(out, strings.TrimRight(s, "/"))
+	}
+	return out
+}
 
 // Config holds server and archive runtime configuration.
 type Config struct {

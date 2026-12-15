@@ -80,3 +80,42 @@ func TestWorkerRetryBackoffUnknownAndExpiredLease(t *testing.T) {
 		t.Fatalf("retry job = %q runAfter=%q lastErr=%q err=%v", status, runAfter, lastErr, err)
 	}
 }
+
+func TestWorkerDeferDoesNotConsumeAttempts(t *testing.T) {
+	sqlDB := setupJobsTestDB(t)
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	w := NewWorker(sqlDB, "w1")
+	w.SetNowForTest(func() time.Time { return now })
+
+	past := now.Add(-time.Minute).Format(time.RFC3339)
+	if _, err := sqlDB.Exec(
+		`INSERT INTO jobs (id, kind, payload_json, status, attempts, max_attempts, run_after_utc, created_utc)
+		 VALUES ('j-def', 'wait', '{}', 'queued', 0, 2, ?, ?)`, past, past,
+	); err != nil {
+		t.Fatal(err)
+	}
+	w.Register("wait", func(ctx context.Context, j Job) error {
+		return Defer(time.Hour, "waiting for Bitcoin confirmation")
+	})
+
+	for i := 0; i < 10; i++ {
+		if err := w.RunUntilIdle(context.Background()); err != nil {
+			t.Fatalf("pass %d: %v", i, err)
+		}
+		var status string
+		var attempts int
+		var runAfter, lastErr string
+		if err := sqlDB.QueryRow(`SELECT status, attempts, run_after_utc, COALESCE(last_error,'') FROM jobs WHERE id='j-def'`).
+			Scan(&status, &attempts, &runAfter, &lastErr); err != nil {
+			t.Fatal(err)
+		}
+		if status != "queued" || attempts != 0 || lastErr != "waiting for Bitcoin confirmation" {
+			t.Fatalf("pass %d: status=%q attempts=%d lastErr=%q", i, status, attempts, lastErr)
+		}
+		wantRun := now.Add(time.Hour).Format(time.RFC3339)
+		if runAfter != wantRun {
+			t.Fatalf("pass %d: run_after_utc=%q want %q", i, runAfter, wantRun)
+		}
+		now = now.Add(time.Hour)
+	}
+}

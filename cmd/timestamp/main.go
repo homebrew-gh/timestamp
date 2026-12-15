@@ -126,6 +126,10 @@ func runServe(args []string) int {
 			trustedList = append(trustedList, s)
 		}
 	}
+	otsCalendars := config.NormalizeOTSCalendars(splitCSVList(*otsCalendarsCSV))
+	if *otsEnabled && len(otsCalendars) == 0 {
+		otsCalendars = append([]string(nil), config.DefaultOTSCalendars...)
+	}
 	cfg := config.Config{
 		DataDir:                  absData,
 		ListenAddr:               *listen,
@@ -136,7 +140,7 @@ func runServe(args []string) int {
 		TranscribeLocal:          *transcribeLocal,
 		AllowRemoteTranscription: *allowRemoteTx,
 		OTSEnabled:               *otsEnabled,
-		OTSCalendars:             splitCSVList(*otsCalendarsCSV),
+		OTSCalendars:             otsCalendars,
 		OutboundAllowedHosts:     splitCSVList(*allowedHostsCSV),
 	}
 	if err := config.EnsureLayout(cfg.DataDir); err != nil {

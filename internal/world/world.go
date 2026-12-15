@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -200,7 +201,23 @@ func (openMeteoAdapter) Capture(ctx context.Context, client *http.Client, cfg ma
 		}
 		rawURL = "https://api.open-meteo.com/v1/forecast?" + q.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	q := u.Query()
+	q.Set("start_date", utcDate)
+	q.Set("end_date", utcDate)
+	if q.Get("daily") == "" {
+		q.Set("daily", "temperature_2m_max,temperature_2m_min,precipitation_sum")
+	}
+	if q.Get("timezone") == "" {
+		q.Set("timezone", "UTC")
+	}
+	u.RawQuery = q.Encode()
+	reqURL := u.String()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -216,13 +233,80 @@ func (openMeteoAdapter) Capture(ctx context.Context, client *http.Client, cfg ma
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("openmeteo status %d", resp.StatusCode)
 	}
+
+	var parsed struct {
+		DailyUnits struct {
+			TempMax string `json:"temperature_2m_max"`
+			TempMin string `json:"temperature_2m_min"`
+			Precip  string `json:"precipitation_sum"`
+		} `json:"daily_units"`
+		Daily struct {
+			Time    []string   `json:"time"`
+			TempMax []*float64 `json:"temperature_2m_max"`
+			TempMin []*float64 `json:"temperature_2m_min"`
+			Precip  []*float64 `json:"precipitation_sum"`
+		} `json:"daily"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode openmeteo JSON: %w", err)
+	}
+	if len(parsed.Daily.Time) == 0 {
+		return nil, fmt.Errorf("openmeteo response missing daily time series for %s", utcDate)
+	}
+	idx := -1
+	for i, d := range parsed.Daily.Time {
+		if strings.TrimSpace(d) == utcDate {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		if len(parsed.Daily.Time) == 1 {
+			idx = 0
+		} else {
+			return nil, fmt.Errorf("openmeteo date %s not present in response", utcDate)
+		}
+	}
+
+	maxUnit := strings.TrimSpace(parsed.DailyUnits.TempMax)
+	if maxUnit == "" {
+		maxUnit = "°C"
+	}
+	minUnit := strings.TrimSpace(parsed.DailyUnits.TempMin)
+	if minUnit == "" {
+		minUnit = maxUnit
+	}
+	precipUnit := strings.TrimSpace(parsed.DailyUnits.Precip)
+	if precipUnit == "" {
+		precipUnit = "mm"
+	}
+
+	var parts []string
+	if idx < len(parsed.Daily.TempMax) && parsed.Daily.TempMax[idx] != nil {
+		parts = append(parts, fmt.Sprintf("High %.1f%s", *parsed.Daily.TempMax[idx], maxUnit))
+	}
+	if idx < len(parsed.Daily.TempMin) && parsed.Daily.TempMin[idx] != nil {
+		prefix := "low"
+		if len(parts) == 0 {
+			prefix = "Low"
+		}
+		parts = append(parts, fmt.Sprintf("%s %.1f%s", prefix, *parsed.Daily.TempMin[idx], minUnit))
+	}
+	if idx < len(parsed.Daily.Precip) && parsed.Daily.Precip[idx] != nil {
+		prefix := "precipitation"
+		if len(parts) == 0 {
+			prefix = "Precipitation"
+		}
+		parts = append(parts, fmt.Sprintf("%s %.1f %s", prefix, *parsed.Daily.Precip[idx], precipUnit))
+	}
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("openmeteo response had no daily metrics for %s", utcDate)
+	}
+	summary := strings.Join(parts, ", ")
+
 	label := "Local weather"
 	if l, _ := cfg["label"].(string); strings.TrimSpace(l) != "" {
 		label = strings.TrimSpace(l)
-	}
-	summary := strings.TrimSpace(string(body))
-	if len(summary) > 512 {
-		summary = summary[:512]
 	}
 	return []archive.WorldItemManifest{{
 		ID:         deterministicWorldID("openmeteo", utcDate, label),
@@ -231,7 +315,7 @@ func (openMeteoAdapter) Capture(ctx context.Context, client *http.Client, cfg ma
 		Headline:   fmt.Sprintf("%s (%s)", label, utcDate),
 		Summary:    &summary,
 		SourceName: "Open-Meteo",
-		SourceURL:  &rawURL,
+		SourceURL:  &reqURL,
 	}}, nil
 }
 

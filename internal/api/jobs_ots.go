@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/homebrew-gh/timestamp/internal/archive"
 	"github.com/homebrew-gh/timestamp/internal/jobs"
 	"github.com/homebrew-gh/timestamp/internal/ots"
@@ -27,9 +28,12 @@ func (s *Server) handleJobOTSStamp(ctx context.Context, j jobs.Job) error {
 	if err := json.Unmarshal([]byte(j.PayloadJSON), &p); err != nil || p.EntryID == "" {
 		return jobs.Permanent(errors.New("invalid ots_stamp payload"))
 	}
-	calendars := s.cfg.OTSCalendars
-	if len(calendars) == 0 || !s.cfg.OTSEnabled {
+	if !s.cfg.OTSEnabled {
 		return nil
+	}
+	calendars := s.cfg.OTSCalendars
+	if len(calendars) == 0 {
+		return jobs.Permanent(errors.New("no OTS calendars configured"))
 	}
 
 	var archiveSlug, relpath, curSHA, encMode string
@@ -114,12 +118,20 @@ func (s *Server) handleJobOTSUpgrade(ctx context.Context, j jobs.Job) error {
 	upgraded, block, changed, err := ots.Upgrade(ctx, s.OutboundClient(false), rawOTS)
 	if err != nil {
 		if errors.Is(err, ots.ErrNotUpgradedYet) {
-			return jobs.Transient(err)
+			if createdAt, pErr := time.Parse(time.RFC3339, j.CreatedUTC); pErr == nil {
+				if s.now().UTC().Sub(createdAt) >= 7*24*time.Hour {
+					return jobs.Permanent(errors.New("not anchored after 7 days"))
+				}
+			}
+			return jobs.Defer(time.Hour, "waiting for Bitcoin confirmation")
 		}
-		return jobs.Permanent(err)
+		if errors.Is(err, ots.ErrInvalidOTS) {
+			return jobs.Permanent(err)
+		}
+		return jobs.Transient(err)
 	}
 	if block == nil && !changed {
-		return jobs.Transient(ots.ErrNotUpgradedYet)
+		return jobs.Defer(time.Hour, "waiting for Bitcoin confirmation")
 	}
 	verStr := s.now().UTC().Format(time.RFC3339)
 	return s.commitOTSState(ctx, j.ID, p.EntryID, archDir, entryDir, curSHA, "verified", block, &verStr, upgraded)
@@ -218,7 +230,7 @@ func (s *Server) commitOTSState(
 		_, _ = tx.ExecContext(ctx,
 			`INSERT INTO jobs (id, kind, dedupe_key, payload_json, status, attempts, max_attempts, run_after_utc, created_utc)
 			 VALUES (?, 'ots_upgrade', ?, ?, 'queued', 0, 10, ?, ?) ON CONFLICT DO NOTHING`,
-			entryID+"-ots-up-"+nowStr, "ots_upgrade:"+entryID, fmt.Sprintf(`{"entry_id":%q}`, entryID), nowStr, nowStr,
+			uuid.NewString(), "ots_upgrade:"+entryID, fmt.Sprintf(`{"entry_id":%q}`, entryID), nowStr, nowStr,
 		)
 	}
 	if err := s.worker.FinishFencedDoneTx(ctx, tx, jobID); err != nil {

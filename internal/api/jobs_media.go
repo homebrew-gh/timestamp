@@ -34,8 +34,26 @@ func (s *Server) RunJobsUntilIdle(ctx context.Context) error {
 	return s.worker.RunUntilIdle(ctx)
 }
 
-// StartWorker runs the background job worker polling loop until ctx is cancelled (cmd/timestamp serve only).
+// StartWorker runs the scheduler (startup + every minute) and background job worker loop
+// until ctx is cancelled (cmd/timestamp serve only).
 func (s *Server) StartWorker(ctx context.Context) {
+	go func() {
+		if err := s.RunSchedulerOnce(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "startup scheduler error: %v\n", err)
+		}
+		ticker := time.NewTicker(1 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := s.RunSchedulerOnce(ctx); err != nil {
+					fmt.Fprintf(os.Stderr, "scheduler error: %v\n", err)
+				}
+			}
+		}
+	}()
 	go s.worker.RunLoop(ctx, 2*time.Second)
 }
 

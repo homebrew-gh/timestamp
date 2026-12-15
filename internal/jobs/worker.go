@@ -72,6 +72,24 @@ func Transient(err error) error {
 	return &TransientError{Err: err}
 }
 
+// DeferError reschedules a job for Delay without counting this run against max_attempts.
+type DeferError struct {
+	Delay time.Duration
+	Msg   string
+}
+
+func (e *DeferError) Error() string {
+	if e.Msg != "" {
+		return e.Msg
+	}
+	return "job deferred"
+}
+
+// Defer reschedules the current job for now + delay without consuming an attempt.
+func Defer(delay time.Duration, msg string) error {
+	return &DeferError{Delay: delay, Msg: msg}
+}
+
 // ErrLeaseLost is returned when another worker reclaimed the job or the lease expired.
 var ErrLeaseLost = errors.New("job lease lost")
 
@@ -297,6 +315,31 @@ func (w *Worker) RunOne(ctx context.Context, j Job) error {
 
 	if errors.Is(runErr, ErrLeaseLost) {
 		return nil
+	}
+
+	var def *DeferError
+	if errors.As(runErr, &def) {
+		delay := def.Delay
+		if delay < 0 {
+			delay = 0
+		}
+		nextRun := w.now().UTC().Add(delay).Format(time.RFC3339)
+		msg := def.Error()
+		if len(msg) > 1000 {
+			msg = msg[:1000]
+		}
+		_, err := w.db.ExecContext(ctx,
+			`UPDATE jobs
+			    SET status = 'queued',
+			        attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+			        run_after_utc = ?,
+			        leased_by = NULL,
+			        lease_expires_utc = NULL,
+			        last_error = ?
+			  WHERE id = ? AND status = 'running' AND leased_by = ?`,
+			nextRun, msg, j.ID, w.id,
+		)
+		return err
 	}
 
 	var perm *PermanentError

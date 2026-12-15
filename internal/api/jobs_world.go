@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/homebrew-gh/timestamp/internal/archive"
 	"github.com/homebrew-gh/timestamp/internal/jobs"
 	"github.com/homebrew-gh/timestamp/internal/world"
@@ -23,15 +24,39 @@ type worldJobPayload struct {
 	UTCDate   string `json:"utc_date"`
 }
 
+// RunSchedulerOnce executes one scheduler pass at the server clock (SCHEMA.md §10.8, §10.9).
+// It queues world_capture for yesterday's UTC date unless a job for that date already exists in any status.
+func (s *Server) RunSchedulerOnce(ctx context.Context) error {
+	now := s.now().UTC()
+	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+	dedupeKey := "world_capture:" + yesterday
+	payload := fmt.Sprintf(`{"utc_date":%q}`, yesterday)
+	nowStr := now.Format(time.RFC3339)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var cnt int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE dedupe_key = ?`, dedupeKey).Scan(&cnt); err != nil {
+		return err
+	}
+	if cnt == 0 {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO jobs (id, kind, dedupe_key, payload_json, status, attempts, max_attempts, run_after_utc, created_utc)
+			 VALUES (?, 'world_capture', ?, ?, 'queued', 0, 5, ?, ?)
+			 ON CONFLICT DO NOTHING`,
+			uuid.NewString(), dedupeKey, payload, nowStr, nowStr,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Server) handleJobWorldCapture(ctx context.Context, j jobs.Job) error {
-	return s.runWorldCaptureOrPromote(ctx, j)
-}
-
-func (s *Server) handleJobWorldPromote(ctx context.Context, j jobs.Job) error {
-	return s.runWorldCaptureOrPromote(ctx, j)
-}
-
-func (s *Server) runWorldCaptureOrPromote(ctx context.Context, j jobs.Job) error {
 	var p worldJobPayload
 	if j.PayloadJSON != "" {
 		_ = json.Unmarshal([]byte(j.PayloadJSON), &p)
@@ -113,17 +138,196 @@ func (s *Server) runWorldCaptureOrPromote(ctx context.Context, j jobs.Job) error
 		if len(collected) == 0 {
 			continue
 		}
-		if err := s.commitWorldDayForArchive(ctx, j.ID, ta.id, ta.slug, yearStr, utcDate, collected); err != nil {
+
+		var entryCnt int
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM entries WHERE archive_id = ? AND deleted_utc IS NULL AND date_start <= ? AND date_end >= ?`,
+			ta.id, utcDate, utcDate,
+		).Scan(&entryCnt); err != nil {
+			return jobs.Transient(err)
+		}
+		if entryCnt > 0 {
+			if err := s.commitWorldDayForArchive(ctx, j.ID, ta.id, ta.slug, yearStr, utcDate, collected, false); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := s.stageWorldDay(ta.id, utcDate, collected); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func (s *Server) stageWorldDay(archiveID, utcDate string, newItems []archive.WorldItemManifest) error {
+	stageAbs, err := archive.SafeJoinInside(s.cfg.StagingWorldDir(), filepath.Join(utcDate, archiveID+".json"))
+	if err != nil {
+		return jobs.Permanent(err)
+	}
+	var curDay archive.WorldDayFile
+	if prevRaw, err := os.ReadFile(stageAbs); err == nil {
+		_ = archive.DecodeJSONUseNumber(prevRaw, &curDay)
+	}
+	merged := mergeWorldItems(curDay.Items, newItems)
+	nowStr := s.now().UTC().Format(time.RFC3339)
+	dayFile := archive.WorldDayFile{
+		UTCDate:    utcDate,
+		UpdatedUTC: nowStr,
+		Items:      merged,
+	}
+	dayBytes, err := archive.MarshalCanonical(dayFile)
+	if err != nil {
+		return jobs.Permanent(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(stageAbs), 0o755); err != nil {
+		return jobs.Transient(err)
+	}
+	if err := archive.WriteFileAtomic(stageAbs, dayBytes, 0o644); err != nil {
+		return jobs.Transient(err)
+	}
+	return nil
+}
+
+func (s *Server) handleJobWorldPromote(ctx context.Context, j jobs.Job) error {
+	var p worldJobPayload
+	if j.PayloadJSON != "" {
+		if err := json.Unmarshal([]byte(j.PayloadJSON), &p); err != nil {
+			return jobs.Permanent(fmt.Errorf("invalid world_promote payload: %w", err))
+		}
+	}
+	if p.ArchiveID == "" || p.UTCDate == "" {
+		return jobs.Permanent(errors.New("world_promote payload missing archive_id or utc_date"))
+	}
+	tDate, err := time.Parse("2006-01-02", p.UTCDate)
+	if err != nil {
+		return jobs.Permanent(fmt.Errorf("invalid world utc_date %q", p.UTCDate))
+	}
+	yearStr := tDate.Format("2006")
+
+	slug := p.Slug
+	if slug == "" {
+		err := s.db.QueryRowContext(ctx, `SELECT slug FROM archives WHERE id = ?`, p.ArchiveID).Scan(&slug)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return jobs.Transient(err)
+		}
+	}
+
+	stageAbs, err := archive.SafeJoinInside(s.cfg.StagingWorldDir(), filepath.Join(p.UTCDate, p.ArchiveID+".json"))
+	if err != nil {
+		return jobs.Permanent(err)
+	}
+	raw, err := os.ReadFile(stageAbs)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return jobs.Transient(err)
+	}
+	var dayFile archive.WorldDayFile
+	if err := archive.DecodeJSONUseNumber(raw, &dayFile); err != nil {
+		return jobs.Permanent(fmt.Errorf("corrupt staged world file %s: %w", stageAbs, err))
+	}
+	if len(dayFile.Items) > 0 {
+		if err := s.commitWorldDayForArchive(ctx, j.ID, p.ArchiveID, slug, yearStr, p.UTCDate, dayFile.Items, true); err != nil {
+			return err
+		}
+	}
+	_ = os.Remove(stageAbs)
+	_ = os.Remove(filepath.Dir(stageAbs))
+	return nil
+}
+
+// enqueueWorldPromoteForEntryInTx queues world_promote jobs for any staged world files
+// whose UTC date falls inside the entry's date_about range (SCHEMA.md §10.9).
+func (s *Server) enqueueWorldPromoteForEntryInTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	archiveID, slug string,
+	m archive.EntryManifest,
+	st archive.EntryState,
+	now time.Time,
+) error {
+	if st.DeletedUTC != nil || (m.Encryption != nil && m.Encryption.Mode != "" && m.Encryption.Mode != "none") {
+		return nil
+	}
+	dateStart := strings.TrimSpace(m.Times.DateAbout.DateStart)
+	dateEnd := strings.TrimSpace(m.Times.DateAbout.DateEnd)
+	dateSort := strings.TrimSpace(m.Times.DateAbout.DateSort)
+	if dateStart == "" {
+		dateStart = dateSort
+	}
+	if dateEnd == "" {
+		dateEnd = dateSort
+	}
+	if dateStart == "" || dateEnd == "" || dateStart > dateEnd {
+		return nil
+	}
+	stageRoot := s.cfg.StagingWorldDir()
+	dateDirs, err := os.ReadDir(stageRoot)
+	if err != nil {
+		return nil
+	}
+	nowStr := now.UTC().Format(time.RFC3339)
+	for _, de := range dateDirs {
+		if !de.IsDir() {
+			continue
+		}
+		d := de.Name()
+		if _, pErr := time.Parse("2006-01-02", d); pErr != nil {
+			continue
+		}
+		if d < dateStart || d > dateEnd {
+			continue
+		}
+		stageAbs, jErr := archive.SafeJoinInside(stageRoot, filepath.Join(d, archiveID+".json"))
+		if jErr != nil {
+			continue
+		}
+		fi, sErr := os.Stat(stageAbs)
+		if sErr != nil || fi.IsDir() {
+			continue
+		}
+		payload := fmt.Sprintf(`{"archive_id":%q,"slug":%q,"utc_date":%q}`, archiveID, slug, d)
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO jobs (id, kind, dedupe_key, payload_json, status, attempts, max_attempts, run_after_utc, created_utc)
+			 VALUES (?, 'world_promote', ?, ?, 'queued', 0, 5, ?, ?)
+			 ON CONFLICT DO NOTHING`,
+			uuid.NewString(), "world_promote:"+archiveID+":"+d, payload, nowStr, nowStr,
+		); err != nil {
+			return fmt.Errorf("enqueue world_promote (%s/%s): %w", archiveID, d, err)
+		}
+	}
+	return nil
+}
+
+func mergeWorldItems(existing, incoming []archive.WorldItemManifest) []archive.WorldItemManifest {
+	byID := make(map[string]archive.WorldItemManifest, len(existing)+len(incoming))
+	for _, it := range existing {
+		if it.ID != "" {
+			byID[it.ID] = it
+		}
+	}
+	for _, it := range incoming {
+		if it.ID != "" {
+			byID[it.ID] = it
+		}
+	}
+	merged := make([]archive.WorldItemManifest, 0, len(byID))
+	for _, it := range byID {
+		merged = append(merged, it)
+	}
+	sort.Slice(merged, func(i, j int) bool { return merged[i].ID < merged[j].ID })
+	return merged
+}
+
 func (s *Server) commitWorldDayForArchive(
 	ctx context.Context,
 	jobID, archiveID, slug, yearStr, utcDate string,
 	newItems []archive.WorldItemManifest,
+	finishJob bool,
 ) error {
 	archDir := filepath.Join(s.cfg.DataDir, "archives", slug)
 	defer s.locker.LockArchive(archDir)()
@@ -153,22 +357,7 @@ func (s *Server) commitWorldDayForArchive(
 		_ = archive.DecodeJSONUseNumber(prevRaw, &curDay)
 	}
 
-	byID := make(map[string]archive.WorldItemManifest, len(curDay.Items)+len(newItems))
-	for _, it := range curDay.Items {
-		if it.ID != "" {
-			byID[it.ID] = it
-		}
-	}
-	for _, it := range newItems {
-		if it.ID != "" {
-			byID[it.ID] = it
-		}
-	}
-	merged := make([]archive.WorldItemManifest, 0, len(byID))
-	for _, it := range byID {
-		merged = append(merged, it)
-	}
-	sort.Slice(merged, func(i, j int) bool { return merged[i].ID < merged[j].ID })
+	merged := mergeWorldItems(curDay.Items, newItems)
 
 	nowStr := s.now().UTC().Format(time.RFC3339)
 	dayFile := archive.WorldDayFile{
@@ -254,7 +443,7 @@ func (s *Server) commitWorldDayForArchive(
 		return jobs.Transient(err)
 	}
 
-	if jobID != "" {
+	if finishJob && jobID != "" {
 		if err := s.worker.FinishFencedDoneTx(ctx, tx, jobID); err != nil {
 			rollbackDisk()
 			return err

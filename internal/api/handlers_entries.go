@@ -508,6 +508,9 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 	if err := archive.EnqueueEntryJobsInTx(ctx, tx, m, st, shaHex, s.cfg.OTSEnabled, s.now().UTC()); err != nil {
 		return archive.EntryManifest{}, archive.EntryState{}, "", false, err
 	}
+	if err := s.enqueueWorldPromoteForEntryInTx(ctx, tx, acc.ArchiveID, acc.Slug, m, st, s.now().UTC()); err != nil {
+		return archive.EntryManifest{}, archive.EntryState{}, "", false, err
+	}
 	if deleteDraftID != "" {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drafts WHERE id = ? AND user_id = ?`, deleteDraftID, p.UserID); err != nil {
 			return archive.EntryManifest{}, archive.EntryState{}, "", false, err
@@ -819,6 +822,9 @@ func (s *Server) reviseEntryCore(
 		return archive.EntryManifest{}, err
 	}
 	if err := archive.EnqueueEntryJobsInTx(ctx, tx, next, st, newSHA, s.cfg.OTSEnabled, s.now().UTC()); err != nil {
+		return archive.EntryManifest{}, err
+	}
+	if err := s.enqueueWorldPromoteForEntryInTx(ctx, tx, acc.ArchiveID, acc.Slug, next, st, s.now().UTC()); err != nil {
 		return archive.EntryManifest{}, err
 	}
 	if narrowedFromWider {
@@ -1145,6 +1151,10 @@ func (s *Server) handleRestoreEntry(w http.ResponseWriter, r *http.Request, p *a
 		s.writeError(w, err)
 		return
 	}
+	if err := s.enqueueWorldPromoteForEntryInTx(r.Context(), tx, acc.ArchiveID, acc.Slug, m, st, s.now().UTC()); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		s.writeError(w, err)
 		return
@@ -1344,6 +1354,10 @@ func (s *Server) handleShareEntry(w http.ResponseWriter, r *http.Request, p *aut
 		return
 	}
 	if err := archive.EnqueueEntryJobsInTx(r.Context(), tx, copied, st, resultSHA, s.cfg.OTSEnabled, s.now().UTC()); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if err := s.enqueueWorldPromoteForEntryInTx(r.Context(), tx, acc.ArchiveID, acc.Slug, copied, st, s.now().UTC()); err != nil {
 		s.writeError(w, err)
 		return
 	}

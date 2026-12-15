@@ -13,8 +13,11 @@ import (
 	"github.com/homebrew-gh/timestamp/internal/jobs"
 )
 
+const worldStagingTTL = 14 * 24 * time.Hour
+
 // handleJobCleanup removes expired ('uploading'/'complete') uploads unless referenced in
-// any draft's upload_ids_json, plus orphan staging files >24h old with no uploads row (SCHEMA.md §10.3).
+// any draft's upload_ids_json, plus orphan upload staging files >24h old with no uploads row
+// (SCHEMA.md §10.3), and staged world files >= 14 days old (SCHEMA.md §10.9).
 func (s *Server) handleJobCleanup(ctx context.Context, _ jobs.Job) error {
 	now := s.now().UTC()
 	nowStr := now.Format(time.RFC3339)
@@ -79,31 +82,59 @@ func (s *Server) handleJobCleanup(ctx context.Context, _ jobs.Job) error {
 
 	// Clean up orphan files in staging/uploads older than 24h with no DB row.
 	stagingDir := s.cfg.StagingUploadsDir()
-	entries, err := os.ReadDir(stagingDir)
-	if err != nil {
-		return nil
-	}
-	existing := map[string]bool{}
-	allRows, qErr := s.db.QueryContext(ctx, `SELECT id FROM uploads`)
-	if qErr == nil {
-		for allRows.Next() {
-			var id string
-			if allRows.Scan(&id) == nil {
-				existing[id] = true
+	if entries, err := os.ReadDir(stagingDir); err == nil {
+		existing := map[string]bool{}
+		allRows, qErr := s.db.QueryContext(ctx, `SELECT id FROM uploads`)
+		if qErr == nil {
+			for allRows.Next() {
+				var id string
+				if allRows.Scan(&id) == nil {
+					existing[id] = true
+				}
+			}
+			_ = allRows.Close()
+		}
+		for _, de := range entries {
+			if de.IsDir() || existing[de.Name()] || protected[de.Name()] {
+				continue
+			}
+			info, err := de.Info()
+			if err != nil {
+				continue
+			}
+			if now.Sub(info.ModTime().UTC()) >= uploadTTL {
+				_ = os.Remove(filepath.Join(stagingDir, de.Name()))
 			}
 		}
-		_ = allRows.Close()
 	}
-	for _, de := range entries {
-		if de.IsDir() || existing[de.Name()] || protected[de.Name()] {
-			continue
-		}
-		info, err := de.Info()
-		if err != nil {
-			continue
-		}
-		if now.Sub(info.ModTime().UTC()) >= uploadTTL {
-			_ = os.Remove(filepath.Join(stagingDir, de.Name()))
+
+	// Clean up staged world day files older than 14 days (SCHEMA.md §10.9).
+	worldStageDir := s.cfg.StagingWorldDir()
+	if dateDirs, err := os.ReadDir(worldStageDir); err == nil {
+		for _, dd := range dateDirs {
+			if !dd.IsDir() {
+				continue
+			}
+			dayDir := filepath.Join(worldStageDir, dd.Name())
+			files, rErr := os.ReadDir(dayDir)
+			if rErr != nil {
+				continue
+			}
+			for _, f := range files {
+				if f.IsDir() {
+					continue
+				}
+				info, iErr := f.Info()
+				if iErr != nil {
+					continue
+				}
+				if now.Sub(info.ModTime().UTC()) >= worldStagingTTL {
+					_ = os.Remove(filepath.Join(dayDir, f.Name()))
+				}
+			}
+			if rem, rErr := os.ReadDir(dayDir); rErr == nil && len(rem) == 0 {
+				_ = os.Remove(dayDir)
+			}
 		}
 	}
 	return nil

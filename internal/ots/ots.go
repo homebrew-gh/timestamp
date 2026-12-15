@@ -46,12 +46,22 @@ type Proof struct {
 	Ops    []byte // raw timestamp tree bytes after initial 32-byte digest
 }
 
+// PendingLoc records the location and commitment of one PendingAttestation inside Proof.Ops.
+type PendingLoc struct {
+	Calendar   string
+	Msg        []byte
+	Start      int
+	End        int
+	InForkHead bool
+}
+
 // AttestationInfo summarizes Bitcoin blocks and pending calendar URLs found inside Ops.
 type AttestationInfo struct {
 	Status          string // "none", "pending", "verified"
 	BTCBlock        *int64
 	PendingCalendar []string
 	PendingMsg      [][]byte
+	PendingLocs     []PendingLoc
 }
 
 // Parse decodes a binary .ots file.
@@ -96,9 +106,12 @@ func (p *Proof) Inspect() (AttestationInfo, error) {
 	if p == nil || len(p.Ops) == 0 {
 		return info, ErrInvalidOTS
 	}
-	r := bytes.NewReader(p.Ops)
-	if err := walkOps(r, append([]byte(nil), p.Digest[:]...), &info); err != nil {
+	pos := 0
+	if err := walkOpsSlice(p.Ops, &pos, false, append([]byte(nil), p.Digest[:]...), &info); err != nil {
 		return info, err
+	}
+	if pos != len(p.Ops) {
+		return info, fmt.Errorf("%w: trailing bytes in ops", ErrInvalidOTS)
 	}
 	if info.BTCBlock != nil {
 		info.Status = "verified"
@@ -108,32 +121,36 @@ func (p *Proof) Inspect() (AttestationInfo, error) {
 	return info, nil
 }
 
-func walkOps(r *bytes.Reader, curMsg []byte, info *AttestationInfo) error {
+func walkOpsSlice(ops []byte, pos *int, inForkHead bool, curMsg []byte, info *AttestationInfo) error {
 	for {
-		tag, err := r.ReadByte()
-		if err != nil {
+		if *pos >= len(ops) {
 			return fmt.Errorf("%w: unexpected EOF in ops", ErrInvalidOTS)
 		}
+		tagStart := *pos
+		tag := ops[*pos]
+		*pos++
 		switch tag {
 		case opFork:
 			msgCopy := append([]byte(nil), curMsg...)
-			if err := walkOps(r, msgCopy, info); err != nil {
+			if err := walkOpsSlice(ops, pos, true, msgCopy, info); err != nil {
 				return err
 			}
-			// Continue loop on the second branch with curMsg.
+			// Continue loop on the remaining branch with curMsg (not a fork head).
+			inForkHead = false
 		case opAttest:
-			var attTag [8]byte
-			if _, err := io.ReadFull(r, attTag[:]); err != nil {
+			if *pos+8 > len(ops) {
 				return fmt.Errorf("%w: truncated attestation tag", ErrInvalidOTS)
 			}
-			payloadLen, err := readVarUint(r)
-			if err != nil || payloadLen > 1<<20 {
+			var attTag [8]byte
+			copy(attTag[:], ops[*pos:*pos+8])
+			*pos += 8
+			payloadLen, err := readVarUintAt(ops, pos)
+			if err != nil || payloadLen > 1<<20 || uint64(len(ops)-*pos) < payloadLen {
 				return fmt.Errorf("%w: invalid attestation payload length", ErrInvalidOTS)
 			}
-			payload := make([]byte, payloadLen)
-			if _, err := io.ReadFull(r, payload); err != nil {
-				return fmt.Errorf("%w: truncated attestation payload", ErrInvalidOTS)
-			}
+			payload := ops[*pos : *pos+int(payloadLen)]
+			*pos += int(payloadLen)
+			attEnd := *pos
 			if bytes.Equal(attTag[:], BitcoinTag) {
 				pr := bytes.NewReader(payload)
 				height, err := readVarUint(pr)
@@ -151,52 +168,74 @@ func walkOps(r *bytes.Reader, curMsg []byte, info *AttestationInfo) error {
 					if _, err := io.ReadFull(pr, uriBytes); err == nil {
 						u := strings.TrimSpace(string(uriBytes))
 						if u != "" {
+							msgCopy := append([]byte(nil), curMsg...)
 							info.PendingCalendar = append(info.PendingCalendar, u)
-							info.PendingMsg = append(info.PendingMsg, append([]byte(nil), curMsg...))
+							info.PendingMsg = append(info.PendingMsg, msgCopy)
+							info.PendingLocs = append(info.PendingLocs, PendingLoc{
+								Calendar:   u,
+								Msg:        msgCopy,
+								Start:      tagStart,
+								End:        attEnd,
+								InForkHead: inForkHead,
+							})
 						}
 					}
 				}
 			}
 			return nil
 		case opAppend:
-			arg, err := readVarBytes(r)
+			arg, err := readVarBytesAt(ops, pos)
 			if err != nil {
 				return err
 			}
 			curMsg = append(append([]byte(nil), curMsg...), arg...)
+			inForkHead = false
 		case opPrepend:
-			arg, err := readVarBytes(r)
+			arg, err := readVarBytesAt(ops, pos)
 			if err != nil {
 				return err
 			}
 			curMsg = append(append([]byte(nil), arg...), curMsg...)
+			inForkHead = false
 		case opReverse:
 			for i, j := 0, len(curMsg)-1; i < j; i, j = i+1, j-1 {
 				curMsg[i], curMsg[j] = curMsg[j], curMsg[i]
 			}
+			inForkHead = false
 		case opHexlify:
 			curMsg = []byte(hex.EncodeToString(curMsg))
+			inForkHead = false
 		case opSHA256:
 			sum := sha256.Sum256(curMsg)
 			curMsg = sum[:]
+			inForkHead = false
 		case opSHA1, opRIPEMD, opKeccak:
 			// Unknown/unsupported hash transform in lightweight verifier; skip path cleanly without crashing.
 			curMsg = append([]byte(nil), curMsg...)
+			inForkHead = false
 		default:
 			return fmt.Errorf("%w: unknown op tag 0x%x", ErrInvalidOTS, tag)
 		}
 	}
 }
 
-// Stamp submits a 32-byte SHA-256 digest to one of calendarURLs via client and returns
-// the resulting .ots Proof bytes.
+// Stamp submits a 32-byte SHA-256 digest to every calendar in calendarURLs via client and
+// merges all valid calendar responses into a single forked .ots Proof (SCHEMA.md §10.9).
 func Stamp(ctx context.Context, client *http.Client, calendarURLs []string, digest [32]byte) (*Proof, []byte, error) {
 	if len(calendarURLs) == 0 {
 		return nil, nil, errors.New("no OTS calendars configured")
 	}
+	var validOps [][]byte
 	var lastErr error
-	for _, base := range calendarURLs {
-		u := strings.TrimRight(strings.TrimSpace(base), "/") + "/digest"
+	for _, rawBase := range calendarURLs {
+		base := strings.TrimRight(strings.TrimSpace(rawBase), "/")
+		if base == "" {
+			continue
+		}
+		if !strings.Contains(base, "://") {
+			base = "https://" + base
+		}
+		u := base + "/digest"
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(digest[:]))
 		if err != nil {
 			lastErr = err
@@ -219,17 +258,33 @@ func Stamp(ctx context.Context, client *http.Client, calendarURLs []string, dige
 			lastErr = fmt.Errorf("calendar %s returned status %d", base, resp.StatusCode)
 			continue
 		}
-		p := &Proof{Digest: digest, Ops: body}
-		if _, err := p.Inspect(); err != nil {
+		candidate := &Proof{Digest: digest, Ops: body}
+		if _, err := candidate.Inspect(); err != nil {
 			lastErr = err
 			continue
 		}
-		return p, p.Marshal(), nil
+		validOps = append(validOps, body)
 	}
-	return nil, nil, lastErr
+	if len(validOps) == 0 {
+		if lastErr == nil {
+			lastErr = errors.New("no OTS calendars configured")
+		}
+		return nil, nil, lastErr
+	}
+	mergedOps, err := mergeOpTrees(validOps)
+	if err != nil {
+		return nil, nil, err
+	}
+	p := &Proof{Digest: digest, Ops: mergedOps}
+	if _, err := p.Inspect(); err != nil {
+		return nil, nil, err
+	}
+	return p, p.Marshal(), nil
 }
 
-// Upgrade queries a pending calendar for a Bitcoin block attestation and splices it into p.
+// Upgrade queries every pending calendar for a Bitcoin block attestation and splices the
+// first valid Bitcoin attestation into p. Returns ErrNotUpgradedYet when pending calendars
+// report not-yet-anchored (HTTP 404).
 func Upgrade(ctx context.Context, client *http.Client, rawOTS []byte) ([]byte, *int64, bool, error) {
 	p, err := Parse(rawOTS)
 	if err != nil {
@@ -242,49 +297,184 @@ func Upgrade(ctx context.Context, client *http.Client, rawOTS []byte) ([]byte, *
 	if info.BTCBlock != nil {
 		return rawOTS, info.BTCBlock, false, nil
 	}
-	if len(info.PendingCalendar) == 0 || len(info.PendingMsg) == 0 {
+	if len(info.PendingLocs) == 0 {
 		return rawOTS, nil, false, ErrNotUpgradedYet
 	}
 
-	for i, cal := range info.PendingCalendar {
-		commitHex := hex.EncodeToString(info.PendingMsg[i])
-		u := strings.TrimRight(cal, "/") + "/timestamp/" + commitHex
+	gotNotYet := false
+	var lastErr error
+	for _, loc := range info.PendingLocs {
+		commitHex := hex.EncodeToString(loc.Msg)
+		u := strings.TrimRight(loc.Calendar, "/") + "/timestamp/" + commitHex
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
+			lastErr = err
 			continue
 		}
 		req.Header.Set("Accept", "application/vnd.opentimestamps.v1")
 		resp, err := client.Do(req)
 		if err != nil {
+			lastErr = err
 			continue
 		}
 		calOps, rErr := outbound.ReadBodyLimited(resp.Body, outbound.MaxBodyOTSBytes)
 		_ = resp.Body.Close()
-		if rErr != nil || resp.StatusCode != http.StatusOK || len(calOps) == 0 {
+		if rErr != nil {
+			lastErr = rErr
 			continue
 		}
-		// Calendar /timestamp/<commitment> returns the op subtree starting from pending msg.
-		// Wrap it cleanly as a fork alongside existing ops or direct Bitcoin attestation proof if valid.
-		candidate := spliceProofOps(p, calOps)
+		if resp.StatusCode == http.StatusNotFound {
+			gotNotYet = true
+			continue
+		}
+		if resp.StatusCode != http.StatusOK || len(calOps) == 0 {
+			lastErr = fmt.Errorf("calendar %s /timestamp returned status %d", loc.Calendar, resp.StatusCode)
+			continue
+		}
+		// Splice calOps cleanly at this pending attestation node without breaking prefix ops or creating 0xff 0xff.
+		candidate, sErr := splicePendingAt(p, loc, calOps)
+		if sErr != nil {
+			lastErr = sErr
+			continue
+		}
 		cp, err := Parse(candidate)
 		if err != nil {
+			lastErr = err
 			continue
 		}
 		cInfo, err := cp.Inspect()
 		if err == nil && cInfo.BTCBlock != nil {
 			return candidate, cInfo.BTCBlock, true, nil
 		}
+		if err != nil {
+			lastErr = err
+		}
+	}
+	if gotNotYet {
+		return rawOTS, nil, false, ErrNotUpgradedYet
+	}
+	if lastErr != nil {
+		return rawOTS, nil, false, lastErr
 	}
 	return rawOTS, nil, false, ErrNotUpgradedYet
 }
 
-func spliceProofOps(p *Proof, calOps []byte) []byte {
-	var combined bytes.Buffer
-	combined.WriteByte(opFork)
-	combined.Write(calOps)
-	combined.Write(p.Ops)
-	np := &Proof{Digest: p.Digest, Ops: combined.Bytes()}
-	return np.Marshal()
+func splicePendingAt(p *Proof, loc PendingLoc, calOps []byte) ([]byte, error) {
+	branches, err := splitRootBranches(calOps)
+	if err != nil {
+		return nil, err
+	}
+	origAtt := p.Ops[loc.Start:loc.End]
+	var repl bytes.Buffer
+	if loc.InForkHead {
+		repl.Write(branches[0])
+		for _, b := range branches[1:] {
+			repl.WriteByte(opFork)
+			repl.Write(b)
+		}
+		repl.WriteByte(opFork)
+		repl.Write(origAtt)
+	} else {
+		for _, b := range branches {
+			repl.WriteByte(opFork)
+			repl.Write(b)
+		}
+		repl.Write(origAtt)
+	}
+	var newOps bytes.Buffer
+	newOps.Write(p.Ops[:loc.Start])
+	newOps.Write(repl.Bytes())
+	newOps.Write(p.Ops[loc.End:])
+	np := &Proof{Digest: p.Digest, Ops: newOps.Bytes()}
+	return np.Marshal(), nil
+}
+
+func mergeOpTrees(trees [][]byte) ([]byte, error) {
+	var allBranches [][]byte
+	for _, t := range trees {
+		branches, err := splitRootBranches(t)
+		if err != nil {
+			return nil, err
+		}
+		allBranches = append(allBranches, branches...)
+	}
+	if len(allBranches) == 0 {
+		return nil, ErrInvalidOTS
+	}
+	if len(allBranches) == 1 {
+		return append([]byte(nil), allBranches[0]...), nil
+	}
+	var buf bytes.Buffer
+	for i := 0; i < len(allBranches)-1; i++ {
+		buf.WriteByte(opFork)
+		buf.Write(allBranches[i])
+	}
+	buf.Write(allBranches[len(allBranches)-1])
+	return buf.Bytes(), nil
+}
+
+func splitRootBranches(ops []byte) ([][]byte, error) {
+	if len(ops) == 0 {
+		return nil, ErrInvalidOTS
+	}
+	pos := 0
+	var branches [][]byte
+	for pos < len(ops) && ops[pos] == opFork {
+		pos++
+		bStart := pos
+		if err := skipOneBranch(ops, &pos); err != nil {
+			return nil, err
+		}
+		branches = append(branches, ops[bStart:pos])
+	}
+	if pos >= len(ops) {
+		return nil, ErrInvalidOTS
+	}
+	bStart := pos
+	if err := skipOneBranch(ops, &pos); err != nil {
+		return nil, err
+	}
+	branches = append(branches, ops[bStart:pos])
+	if pos != len(ops) {
+		return nil, fmt.Errorf("%w: trailing bytes in ops", ErrInvalidOTS)
+	}
+	return branches, nil
+}
+
+func skipOneBranch(ops []byte, pos *int) error {
+	for {
+		if *pos >= len(ops) {
+			return fmt.Errorf("%w: unexpected EOF in ops", ErrInvalidOTS)
+		}
+		tag := ops[*pos]
+		*pos++
+		switch tag {
+		case opFork:
+			if err := skipOneBranch(ops, pos); err != nil {
+				return err
+			}
+		case opAttest:
+			if *pos+8 > len(ops) {
+				return fmt.Errorf("%w: truncated attestation tag", ErrInvalidOTS)
+			}
+			*pos += 8
+			payloadLen, err := readVarUintAt(ops, pos)
+			if err != nil || payloadLen > 1<<20 || uint64(len(ops)-*pos) < payloadLen {
+				return fmt.Errorf("%w: invalid attestation payload length", ErrInvalidOTS)
+			}
+			*pos += int(payloadLen)
+			return nil
+		case opAppend, opPrepend:
+			n, err := readVarUintAt(ops, pos)
+			if err != nil || n > 1<<20 || uint64(len(ops)-*pos) < n {
+				return ErrInvalidOTS
+			}
+			*pos += int(n)
+		case opReverse, opHexlify, opSHA256, opSHA1, opRIPEMD, opKeccak:
+		default:
+			return fmt.Errorf("%w: unknown op tag 0x%x", ErrInvalidOTS, tag)
+		}
+	}
 }
 
 // BuildTestPendingProof builds a valid binary .ots proof with a pending attestation (for tests).
@@ -342,15 +532,34 @@ func writeVarUint(b *bytes.Buffer, v uint64) {
 	}
 }
 
-func readVarBytes(r *bytes.Reader) ([]byte, error) {
-	n, err := readVarUint(r)
-	if err != nil || n > 1<<20 {
+func readVarUintAt(b []byte, pos *int) (uint64, error) {
+	var v uint64
+	var shift uint
+	for {
+		if *pos >= len(b) {
+			return 0, io.EOF
+		}
+		cur := b[*pos]
+		*pos++
+		v |= uint64(cur&0x7f) << shift
+		if (cur & 0x80) == 0 {
+			return v, nil
+		}
+		shift += 7
+		if shift > 63 {
+			return 0, ErrInvalidOTS
+		}
+	}
+}
+
+func readVarBytesAt(b []byte, pos *int) ([]byte, error) {
+	n, err := readVarUintAt(b, pos)
+	if err != nil || n > 1<<20 || uint64(len(b)-*pos) < n {
 		return nil, ErrInvalidOTS
 	}
 	buf := make([]byte, n)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return nil, err
-	}
+	copy(buf, b[*pos:*pos+int(n)])
+	*pos += int(n)
 	return buf, nil
 }
 
