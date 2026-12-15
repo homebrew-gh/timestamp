@@ -20,6 +20,7 @@ A failure message starts with the finding it guards, e.g. `[R3-N1]`. Look that I
    - No reader (reindex, startup reconcile, restore, export) deletes a file that parses, or moves one anywhere except into the folder its own manifest names (SCHEMA §0 rule 4). Quarantine *copies*, and only files that can't be parsed at all. Leftover `.trash-*` folders from an interrupted hard delete are the one thing a reader removes.
    - A file that parses but doesn't fully validate is indexed read-only (entries) or left alone with its database rows kept (catalog files), as SCHEMA §6 specifies.
    - **No single record can stop recovery:** every per-record failure, constraint violations included, is a warning that skips that record.
+   - **No entry is ever skipped or hidden because its import ID collides with another's.** The later one is indexed without the import ID (SCHEMA §6, "Duplicate import IDs on disk").
 2. **Live database == rebuilt database.**
    - After any sequence of API operations, deleting the database and running `timestamp reindex` must give identical contents in every disk-derived table (apart from documented fields such as `change_seq` and `sync_epoch`).
    - So every writer must go through the shared indexer.
@@ -128,12 +129,12 @@ Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting
 
 | Rule | Tests |
 |---|---|
-| 1 | `TestInvStoreParseableEntriesNeverLeaveArchives` (api and archive), `TestInvStoreOnlyUnparseableIsQuarantined`, `TestInvStoreExportSurvivesOddEntries`, `TestInvStoreExportManifestHashes`, `TestDrillRestore`, `TestDrillUpgrade`, `TestInvStoreUnparseableCanonicalFilesQuarantineCopies`, `TestInvStoreUndecodableCanonicalFilesLeftInPlace`, `TestInvStoreUndecodableCatalogFilesKeptAndWritesRefused`, `TestInvStoreFutureValuesNeverAbortReindex` |
+| 1 | `TestInvStoreParseableEntriesNeverLeaveArchives` (api and archive), `TestInvStoreOnlyUnparseableIsQuarantined`, `TestInvStoreExportSurvivesOddEntries`, `TestInvStoreExportManifestHashes`, `TestDrillRestore`, `TestDrillUpgrade`, `TestInvStoreUnparseableCanonicalFilesQuarantineCopies`, `TestInvStoreUndecodableCanonicalFilesLeftInPlace`, `TestInvStoreUndecodableCatalogFilesKeptAndWritesRefused`, `TestInvStoreFutureValuesNeverAbortReindex`, `TestInvStoreDuplicateImportIDsOnDiskNeverHideEntries` |
 | 2 | `TestInvStoreLiveEqualsRebuiltRichScenario`, `TestInvStoreDBOnlyStateSurvivesReindex`, `TestDrillSIGKILLLoop`, `TestInvStoreFailureInjectionDiskUnchanged`, `TestInvStoreConcurrentCatalogWritesKeepAcknowledged` |
 | 3 | `TestInvPrivInvalidInputRejectedWithoutDiskChanges`, `TestInvPrivValidFuzzyDatesAccepted`, `TestInvStoreFailureInjectionDiskUnchanged`, `TestInvStoreFailedShareLeavesFamilyTreeUnchanged`, `TestInvStoreConcurrentCatalogWritesKeepAcknowledged` |
-| 4 | `TestInvStoreUnknownFieldsSurviveRewrites`, `TestInvStoreCatalogRewritesKeepUnknownAndLinks` |
+| 4 | `TestInvStoreUnknownFieldsSurviveRewrites`, `TestInvStoreCatalogRewritesKeepUnknownAndLinks`, `TestInvStoreShareKeepsUnknownFields` |
 | 5 | `TestInvStoreReconcileConvergesEntries`, `TestInvStoreReconcileConvergesCatalog`, `TestInvStoreReconcileNoChurnOnDuplicateArrays`, `TestInvStoreUncommittedTrashSurvivesReindexAndRestore`, `TestInvStoreEmptyRevisionsLeftoverCleaned`, `TestDrillSIGKILLLoop` |
-| 6 | `TestInvStoreDuplicateFoldersHighestRevisionWins`, `TestInvStoreDuplicateFolderNextEditHitsCurrent`, `TestInvStoreArchiveJSONFallbackKeepsMembers`, `TestInvStoreDuplicateTieNarrowestWins`, `TestInvStoreSameEntryIDInTwoArchives` |
+| 6 | `TestInvStoreDuplicateFoldersHighestRevisionWins`, `TestInvStoreDuplicateFolderNextEditHitsCurrent`, `TestInvStoreArchiveJSONFallbackKeepsMembers`, `TestInvStoreDuplicateTieNarrowestWins`, `TestInvStoreSameEntryIDInTwoArchives`, `TestInvStoreDuplicateImportIDsOnDiskNeverHideEntries` |
 | 7 | `TestInvStoreOneServeProcessPerDataDir`, `TestInvStoreRelativeAndAbsoluteDataDir`, `TestInvStorePathTraversalRefused`, `TestInvStoreUsernameExports`, `TestInvStorePrivateUserNamedExportsIndexed`, `TestInvStoreExportsNeverIndexed`, `TestInvStoreEntryFoldersOnlyAtExactDepth` |
 | 8 | `TestInvPrivHiddenEqualsMissingSweep`, `TestInvPrivSweepCoversEveryRoute`, `TestInvPrivR4MediaIDsServerAssigned`, `TestInvPrivR4HardDeleteOfOthersSoftDeletedIsMissing`, `TestInvAuthR4MalformedJSONHidesGoTypes` |
 | 9 | `TestInvPrivReadPathsNeverRevealHidden`, `TestInvStoreExportPerPersonRules`, `TestInvPrivR4FamilyEntryLinksNeverExposeHiddenRecords` |

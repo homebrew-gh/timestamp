@@ -190,3 +190,186 @@ func TestInvStoreDuplicateFolderNextEditHitsCurrent(t *testing.T) {
 		t.Errorf("[R3-N3] current folder is at revision %v after the edit, want 3", m["revision"])
 	}
 }
+
+// TestInvStoreShareKeepsUnknownFields: rule 4 on the share path (R5-D5). Sharing
+// builds a new stamped entry.json from the private source; every field the
+// code doesn't know, at any depth, must come across with its exact value, and
+// again on a re-share. Media items are copied under new media IDs, so their
+// unknown fields must follow the item, not the old ID. Exact 64-bit integers
+// and decimal spellings in extensions must survive byte for byte.
+func TestInvStoreShareKeepsUnknownFields(t *testing.T) {
+	r := invStoreNewRig(t)
+	src := r.mustCreate(map[string]any{"visibility": "private", "title": "src",
+		"media": []any{invStoreMedia("0195a8b3-1111-7000-8000-0000000005d5", "immich:asset:5d5")}})
+	// What a newer client or a bolt-on app could have written into the
+	// stamped file: unknown fields at the top level, nested in times, inside
+	// a media item and a source, plus exact numbers in extensions.
+	invStoreEditJSON(t, filepath.Join(r.entryDir(src), "entry.json"), func(m map[string]any) {
+		m["certainty"] = "keep-top-level"
+		m["times"].(map[string]any)["date_about"].(map[string]any)["calendar"] = "keep-nested-times"
+		media := m["media"].([]any)
+		media[0].(map[string]any)["exif_camera"] = "keep-media-item"
+		m["sources"] = []any{map[string]any{"citation": "c", "page": "keep-source-item"}}
+		m["extensions"] = map[string]any{"org.example": map[string]any{"big_id": json.Number("9007199254740993"), "f": json.Number("1.50"), "note": "keep-extension"}}
+	})
+	if w := r.restart(); len(w) > 0 {
+		t.Logf("restart warnings: %v", w)
+	}
+	var ro int
+	_ = r.db.QueryRow(`SELECT read_only FROM entries WHERE id=?`, src).Scan(&ro)
+	if ro != 0 {
+		t.Fatalf("[RULE-4] unknown fields alone made the source read-only; unknown fields are not invalid (SCHEMA §6)")
+	}
+
+	want := []string{"keep-top-level", "keep-nested-times", "keep-media-item", "keep-source-item", "keep-extension", "1.50", "9007199254740993"}
+	check := func(stage, copyID string) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(r.entryDir(copyID), "entry.json"))
+		if err != nil {
+			t.Fatalf("%s: read shared copy: %v", stage, err)
+		}
+		s := string(raw) // "1.50" must keep its exact spelling, not become 1.5
+		for _, k := range want {
+			if !strings.Contains(s, k) {
+				t.Errorf("[R5-D5] %s: the shared copy's entry.json lost %s (rule 4: unknown fields survive every share)", stage, k)
+			}
+		}
+		if strings.Contains(string(raw), "9007199254740992") || strings.Contains(string(raw), "9.007199254740993e") {
+			t.Errorf("[R5-D5] %s: the 64-bit integer in extensions was re-encoded as a float", stage)
+		}
+		// The unknown media field must sit on the copy's media item (new ID), not vanish with the old one.
+		var m map[string]any
+		_ = archive.DecodeJSONUseNumber(raw, &m)
+		items, _ := m["media"].([]any)
+		found := false
+		for _, it := range items {
+			if mi, ok := it.(map[string]any); ok && mi["exif_camera"] == "keep-media-item" {
+				found = true
+				if mi["id"] == "0195a8b3-1111-7000-8000-0000000005d5" {
+					t.Errorf("[R5-D5] %s: the shared copy reuses the source's media ID", stage)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("[R5-D5] %s: no media item in the shared copy carries the source item's unknown field", stage)
+		}
+	}
+
+	code, res := r.do("POST", "/entries/"+src+"/share", map[string]any{"expected_revision": 1})
+	r.mustOK("share", code, res, 201)
+	copyID, _ := res["id"].(string)
+	if copyID == "" {
+		t.Fatalf("share returned no id: %v", res)
+	}
+	check("share", copyID)
+
+	// Re-share after the owner revises the source: the copy is revised and must keep them all.
+	code, res = r.do("PATCH", "/entries/"+src, map[string]any{"expected_revision": 1, "body": "revised before re-share"})
+	r.mustOK("revise source", code, res, 200)
+	code, res = r.do("POST", "/entries/"+src+"/share", map[string]any{"expected_revision": 2})
+	r.mustOK("re-share", code, res, 200, 201)
+	check("re-share", copyID)
+
+	if n := r.assertLiveEqualsRebuilt("[RULE-2]"); n != 0 {
+		t.Errorf("[RULE-2] %d rows differ between live and rebuilt after sharing an entry with unknown fields", n)
+	}
+}
+
+// TestInvStoreDuplicateImportIDsOnDiskNeverHideEntries: two entries of one
+// owner carrying the same external_id on disk (a hand edit, a restore, or data
+// from before the uniqueness rule). SCHEMA §6, "Duplicate import IDs on disk":
+// neither is skipped or hidden; the one whose manifest_relpath sorts first
+// keeps the ID, the other is indexed with external_id NULL and a warning; the
+// choice depends only on disk, so startup and a fresh rebuild agree; an
+// importer retrying the ID gets the winner.
+//
+// The case is built so the winner is NOT the entry that already held the ID:
+// "late" is created first with the ID, then "early" (which sorts first) gains
+// the same ID by a disk edit. Reconcile must move the ID to "early".
+func TestInvStoreDuplicateImportIDsOnDiskNeverHideEntries(t *testing.T) {
+	r := invStoreNewRig(t)
+	const ext = "immich:asset:dup-1"
+	// Two family entries on the same date: their folder names differ only by
+	// UUIDv7, which is time-ordered, so the first created sorts first.
+	early := r.mustCreate(map[string]any{"visibility": "family", "title": "early"})
+	late := r.mustCreate(map[string]any{"visibility": "family", "title": "late", "external_id": ext})
+	if !(r.relOf(early) < r.relOf(late)) {
+		t.Fatalf("setup: expected %s to sort before %s", r.relOf(early), r.relOf(late))
+	}
+	invStoreEditJSON(t, filepath.Join(r.entryDir(early), "entry.json"), func(m map[string]any) {
+		m["external_id"] = ext
+	})
+
+	verify := func(stage string, extOf func(id string) (string, bool), warnings []string) {
+		t.Helper()
+		e, eok := extOf(early)
+		l, lok := extOf(late)
+		if !eok || !lok {
+			t.Errorf("[RULE-1] %s: an entry with a colliding import ID was skipped (early indexed=%v, late indexed=%v)", stage, eok, lok)
+			return
+		}
+		if e != ext || l != "" {
+			t.Errorf("[RULE-6] %s: the entry that sorts first must keep the import ID and the later one get NULL; got early=%q late=%q", stage, e, l)
+		}
+		if warnings == nil {
+			return // a stable restart need not warn again
+		}
+		named := false
+		for _, w := range warnings {
+			if strings.Contains(w, early) && strings.Contains(w, late) {
+				named = true
+			}
+		}
+		if !named {
+			t.Errorf("[RULE-1] %s: no warning names both entries of the duplicate import ID (warnings: %v)", stage, warnings)
+		}
+	}
+	liveExt := func(id string) (string, bool) {
+		var v *string
+		if err := r.db.QueryRow(`SELECT external_id FROM entries WHERE id=? AND deleted_utc IS NULL`, id).Scan(&v); err != nil {
+			return "", false
+		}
+		if v == nil {
+			return "", true
+		}
+		return *v, true
+	}
+
+	warns := r.restart()
+	verify("startup reconcile", liveExt, warns)
+	for _, id := range []string{early, late} {
+		if code, res := r.do("GET", "/entries/"+id, nil); code != 200 {
+			t.Errorf("[RULE-1] after restart the owner can't read entry %s: %d %v", id, code, res)
+		}
+	}
+
+	fresh, rep := invStoreFreshReindex(t, r.absData)
+	freshExt := func(id string) (string, bool) {
+		var v *string
+		if err := fresh.QueryRow(`SELECT external_id FROM entries WHERE id=?`, id).Scan(&v); err != nil {
+			return "", false
+		}
+		if v == nil {
+			return "", true
+		}
+		return *v, true
+	}
+	verify("fresh rebuild", freshExt, rep.Warnings)
+	if n := r.assertLiveEqualsRebuilt("[RULE-2]"); n != 0 {
+		t.Errorf("[RULE-2] %d rows differ between live and rebuilt with a duplicate import ID on disk", n)
+	}
+
+	// An importer retrying the ID converges on the winner, and nothing new is created.
+	before := r.count(`SELECT COUNT(*) FROM entries`)
+	code, res := r.do("POST", "/entries", invStoreEntry(map[string]any{"visibility": "family", "title": "retry", "external_id": ext}))
+	if code != 200 || res["id"] != early {
+		t.Errorf("[RULE-10] importer retry of a duplicated import ID -> %d id=%v, want 200 with the winning entry %s", code, res["id"], early)
+	}
+	if after := r.count(`SELECT COUNT(*) FROM entries`); after != before {
+		t.Errorf("[RULE-10] importer retry created %d new entries", after-before)
+	}
+
+	// A second restart changes nothing (rule 5).
+	r.restart()
+	verify("second restart", liveExt, nil)
+}
