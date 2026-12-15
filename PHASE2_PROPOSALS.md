@@ -243,3 +243,16 @@ Every Phase 2 outbound HTTP client (`rss`, `openmeteo`, `citadelwire`, `TRANSCRI
   - When a request passes the per-IP request limit, `POST /api/v1/auth/password-reset` **always returns `202 Accepted` with an identical response body** whether the email belongs to an account, has `email_reset_allowed = 0`, is unverified, or has exceeded the 3/hour per-address send cap (silently suppressing the email when over cap).
 - **Email verification & channel verification sends:** Enforce the same 3-per-address-per-hour ceiling and per-IP rate limit on outbound verification emails.
 - **`POST /api/v1/auth/password-reset/confirm`:** Goes through the single password limiter (`SCHEMA.md §8`, Security mechanism 1) and revokes all existing sessions, tokens, and trusted devices on success (`INVARIANTS.md` rule 15).
+
+---
+
+## 8. Conflict: Phase 1 Step-Up Guard vs Phase 2 `/api/v1/admin/credentials`
+
+- **Observed failure:** Running `go test -count=1 ./...` fails exclusively on `TestInvAuthR4AdminCredentialRoutesNeedOwnStepUp` (`internal/api/inv_auth_r4_stepup_test.go:60-65`):
+  - The Phase 1 guard inspects every registered route whose lowercase pattern contains `"/admin/"`, `"role"`, or `"/members"`, and reports `[R4-A3] route ... looks like an admin credential or role change but has no step-up case in TestInvAuthR4AdminCredentialRoutesNeedOwnStepUp; add one` for `GET`, `POST`, `PUT`, and `DELETE /api/v1/admin/credentials` / `/{id}`.
+- **Why both protected tests cannot pass unmodified:**
+  - `internal/api/inv_auth_r4_stepup_test.go` is a protected `inv_*_test.go` file (`AGENTS.md` forbids modifying `inv_*_test.go` without explicit authorization).
+  - At the same time, `SCHEMA.md` §8 ("Server credentials", lines 1276–1281) specifies that `GET/POST/PUT/DELETE /api/v1/admin/credentials*` require only an admin session (`invAuthClassAdmin` / `withHumanAuth` admin role check) with no step-up proof, and protected Phase 2 test `TestInvP2SecCredentialsEncryptedAndBoundToRow` (`internal/api/inv_p2_secrets_test.go:335, 369, 459`) calls `GET`, `POST`, and `PUT` with a plain admin `Bearer` token and no `current_password` or `X-TimeStamp-Step-Up` header.
+- **Proposed fixes (awaiting user authorization):**
+  - **Option A (Recommended — matches `SCHEMA.md` §8 & `inv_p2_secrets_test.go`):** Keep `/api/v1/admin/credentials*` gated by human admin session auth without step-up, and update `TestInvAuthR4AdminCredentialRoutesNeedOwnStepUp` so `INVARIANTS.md` rule 14 continues to guard *account* credential/role admin routes (`/api/v1/admin/users/...`) while listing `GET/POST/PUT/DELETE /api/v1/admin/credentials*` (external integration secrets, not user sign-in credentials) outside the R4 step-up requirement (or checking non-admin `403`/token `401` only).
+  - **Option B:** Require R4 step-up (`s.verifyStepUp`) on `POST/PUT/DELETE /api/v1/admin/credentials*`, exclude read-only `GET /api/v1/admin/credentials` in `inv_auth_r4_stepup_test.go`, and update `TestInvP2SecCredentialsEncryptedAndBoundToRow` + `inv_auth_routes_test.go` (`ctrlSkip: true`) to supply `current_password` step-up.

@@ -361,18 +361,17 @@ BEGIN
   SELECT RAISE(ABORT, 'an active account needs a password or at least one Nostr key');
 END;
 
--- [db] One-time Nostr sign-in challenges and signup tickets. Each is used once and expires
--- within minutes. A 'signup' ticket is issued after an invited key has proved itself at
--- /auth/nostr/verify, so the person can choose their username before the account exists.
+-- [db] One-time Nostr sign-in challenges, signup tickets, and email recovery/verification tokens.
+-- Migration 0005 extends purpose to include 'password_reset' and 'email_verify' (with the tus uploads table).
 CREATE TABLE auth_challenges (
-  challenge TEXT PRIMARY KEY,                    -- random, 32 bytes hex
-  purpose TEXT NOT NULL CHECK (purpose IN ('sign_in', 'add_key', 'signup', 'step_up')),
-  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,  -- set for 'add_key' and 'step_up'
+  challenge TEXT PRIMARY KEY,                    -- random, 32 bytes hex or SHA-256 hash of email token
+  purpose TEXT NOT NULL CHECK (purpose IN ('sign_in', 'add_key', 'signup', 'step_up', 'password_reset', 'email_verify')),
+  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,  -- set for 'add_key', 'step_up', 'password_reset', 'email_verify'
   pubkey TEXT CHECK (pubkey IS NULL OR (length(pubkey) = 64 AND pubkey NOT GLOB '*[^0-9a-f]*')),  -- 'signup': the key that proved itself
   invitation_id TEXT REFERENCES invitations(id) ON DELETE CASCADE,                               -- 'signup': the invitation it answers
   expires_utc TEXT NOT NULL,
   used_utc TEXT,
-  CHECK (purpose NOT IN ('add_key', 'step_up') OR user_id IS NOT NULL),
+  CHECK (purpose NOT IN ('add_key', 'step_up', 'password_reset', 'email_verify') OR user_id IS NOT NULL),
   CHECK (purpose <> 'signup' OR (pubkey IS NOT NULL AND invitation_id IS NOT NULL))
 );
 
@@ -415,6 +414,8 @@ CREATE TABLE auth_tokens (
   created_utc TEXT NOT NULL,
   CHECK (kind NOT IN ('mcp', 'peer_app') OR scopes_json NOT LIKE '%"write"%'),
   -- Emailed links do one thing only: no scopes, and they always expire (an hour for resets).
+  -- The 'password_reset' and 'email_verify' kinds are reserved here by migration 00001 but unused:
+  -- emailed reset and verification links are stored hashed in auth_challenges (migration 0005).
   CHECK (kind NOT IN ('password_reset', 'email_verify') OR (scopes_json = '[]' AND expires_utc IS NOT NULL))
 );
 
@@ -1158,6 +1159,7 @@ These four mechanisms are specified here so they are built once, the same way, e
 - A key being added can never sign its own step-up.
 - A failed step-up answers exactly `403` with one identical body whatever the reason (no proof, wrong password, wrong key, stale challenge), on admin routes too. When the password limiter refuses the attempt before checking it, the answer is the limiter's `429`.
 - After a credential change the acting session survives; every other session that depended on the changed credential ends (INVARIANTS rule 15).
+- **Server credentials don't need step-up.** `/api/v1/admin/credentials*` (integration API keys and the SMTP password, not anyone's sign-in) need only an admin session, so changing a setting never asks for a password. Every other admin route that changes a password, a key, a role or a membership does. The guard test lists such exemptions by name, with a reason.
 - **No role-change route exists yet.** Any route added that changes roles or membership is an admin credential route and needs the step-up above.
 
 **4. Import IDs (`external_id`) and other client-chosen IDs.**
@@ -1184,6 +1186,7 @@ These four mechanisms are specified here so they are built once, the same way, e
 - `POST /api/v1/auth/login` — username or email + password → session cookie or Bearer token
 - `POST /api/v1/auth/password-reset` — `{ email }`; always answers `202` so it can't be used to find accounts; sends a link only if the account allows email reset
 - `POST /api/v1/auth/password-reset/confirm` — `{ token, new_password }`
+- `POST /api/v1/auth/email-verify/confirm` — `{ token }` from the link sent when a person sets or changes their email → `200 {"status":"ok"}`; the pending email becomes the account's verified email. An unknown, used or expired token, or one with no pending email, is `400`; an address another account has already verified is `409`. Same per-address request-rate limit as password reset; a cookie request needs the same Origin and JSON checks as other cookie writes
 - `GET/POST/DELETE /api/v1/me/nostr-keys` — list, add (signed `add_key` challenge from the new key) or remove keys; removing one ends its sessions, and the last way in can't be removed
 - `GET/POST/DELETE /api/v1/archives/{slug}/invitations` — invite by email (sends a link) or by npub; archive owners only
 - `POST /api/v1/invitations/accept` — `{ token, username, display_name, password }` for an email invitation, or `{ signup_ticket, username, display_name }` for an npub invitation; creates the account, its first sign-in method and its archive membership in one transaction.
@@ -1474,7 +1477,7 @@ These are the mechanisms Phase 2 adds, agreed in `PHASE2_PROPOSALS.md` and `PHAS
 
 - `POST /api/v1/auth/password-reset` goes through the per-address request-rate limiter (`429` when over). Past that, it always answers the same `202` with the same body, whatever the email: unknown, unverified, `email_reset_allowed = 0`, or over the send cap.
 - **Send cap:** at most 3 emails per normalized address per hour, counting reset links, email-verification links and email channel tests together. Over the cap, nothing is sent and the answer doesn't change. The cap's memory is bounded the same way as the request-rate map (§8, mechanism 1).
-- `POST /api/v1/auth/password-reset/confirm` checks the token, then sets the password. The token works once and expires after an hour. On success every session, minted token and trusted device of that account is revoked (rule 15).
+- `POST /api/v1/auth/password-reset/confirm` checks the token (stored as its SHA-256 in `auth_challenges`, purpose `password_reset`), then sets the password. The token works once and expires after an hour. On success every session, minted token and trusted device of that account is revoked (rule 15).
 
 ### 10.8 Test seams
 

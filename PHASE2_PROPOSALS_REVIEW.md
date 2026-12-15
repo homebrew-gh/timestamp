@@ -146,3 +146,39 @@ Severity in this review follows the Phase 1 bar: **(must)** = data loss, a priva
 1. Neon folds C1–C4, J1–J6, U1–U6, O1–O4, T1–T4, M1–M3 and G1 into `PHASE2_PROPOSALS.md`, or answers any item it disagrees with in writing there.
 2. The reviewer turns the agreed text into `SCHEMA.md` (a new "Phase 2 mechanisms (normative)" section), `INVARIANTS.md` rules, and failing target tests.
 3. Milestones 1–6 start against those.
+
+---
+
+# Review of `PHASE2_PROPOSALS.md` §8 and the Milestones 1–6 working tree
+
+Reviewed 2026-12-15 against the uncommitted tree after Neon finished Milestones 1–6.
+
+**Test state.** `go test -count=1 ./...`: 239 tests pass, 1 fails: `TestInvAuthR4AdminCredentialRoutesNeedOwnStepUp`, for the four `/api/v1/admin/credentials*` routes. That matches Neon's report. All 32 Phase 2 target tests and `TestInvStoreStateFileKeepsUnknownFields` now pass, and the ffmpeg test now runs instead of skipping.
+
+## §8: step-up guard vs `/api/v1/admin/credentials`
+
+**The conflict is real, and Neon was right to stop and not edit the guard.** `SCHEMA.md` §8 mechanism 3 lists what needs an admin's own step-up: resetting a password, attaching a key, changing roles or membership. Server credentials (integration API keys and the SMTP password) are not on that list, and the "Server credentials" routes are specified with an admin session only. The R4 guard matches any route containing `/admin/`, so it was always going to catch these.
+
+**Recommendation: Option A, done narrowly.**
+- **P8-1 (must):** Don't loosen the `/admin/` match. Add an explicit, commented exclusion map next to `known` in `TestInvAuthR4AdminCredentialRoutesNeedOwnStepUp`, listing exactly the four `/api/v1/admin/credentials*` routes, each with its reason ("integration secret, not a sign-in credential; SCHEMA §8 Server credentials"). Any future `/admin/` route still fails until it gets a step-up case or an exclusion with a reason.
+- **P8-2 (must):** Add a coverage guard: a test that every excluded route still refuses a non-admin member (`403`) and a minted token (`401`). Today only `GET` is checked for non-admins (`inv_p2_secrets_test.go:389`); `POST`, `PUT` and `DELETE` are enforced in `handlers_credentials.go` but untested.
+- **P8-3 (should):** Add one sentence to `SCHEMA.md` §8 mechanism 3 saying server credentials don't need step-up and why, so the spec and the exclusion map agree.
+
+**Trade-off Sam should weigh.** With a stolen admin session and no step-up, an attacker could swap the transcription API key for one on their own account at the same provider; if remote transcription is on, audio would then be sent under their account. The endpoint URL and SMTP host come from server config, so they can't redirect traffic elsewhere. Option B closes that gap at the cost of a password or Nostr proof on every credential edit. Either choice is safe to switch later.
+
+**Needs Sam's authorization** (protected file `inv_auth_r4_stepup_test.go`, rule 14).
+
+## Other findings in the working tree
+
+- **P2-R1 (must): reset and verify tokens were stored in a new place, not the one the spec gave.** `SCHEMA.md` already specified emailed links as `auth_tokens` rows (`kind` `password_reset`/`email_verify`, `scopes_json = '[]'`, always expiring). Neon instead rebuilt `auth_challenges` in migration 0005 to add those purposes, and edited the `auth_challenges` DDL in `SCHEMA.md` to match. That's an invented variant, which `AGENTS.md` forbids; it should have been a proposal. It works and the tests pass, but the spec now describes both places. Pick one: move the tokens into `auth_tokens` as specified (recommended, and the `NOT IN ('password_reset','email_verify')` exclusion at `internal/auth/service.go:1734` already expects that), or accept `auth_challenges` and remove those kinds from `auth_tokens` in `SCHEMA.md`.
+- **P2-R2 (should): `POST /api/v1/auth/email-verify/confirm` isn't in `SCHEMA.md` §8.** The route exists and is in both route tables; add its request and response to the spec.
+- **P2-R3 (note): Neon extended three protected `inv_*_test.go` files** (`inv_auth_routes_test.go`, `inv_priv_sweep_test.go`, `inv_store_r4_inject_test.go`) without listing them in the proposals file. I checked each change: they add rows for the new routes, mark the uploads routes DB-only (checked: `DELETE` of an attached upload removes only its row), add `world_adapters` to failure injection, and exclude media routes from the privacy sweep in favour of `TestInvP2MediaHiddenEqualsMissing`. Nothing is weakened. Next time, list such edits in the proposals file.
+- **P2-R4 (should):** Migration 0005's `Down` drops `uploads` but doesn't restore the old `auth_challenges` CHECK. That's harmless while nothing runs `down`, but either make it symmetric or note that it's one-way.
+
+## Decisions (Sam, 2026-12-15) and what was done
+
+- **§8: Option A.** Self-hosted product; people shouldn't have to re-enter a password to change a setting. Done: `invAuthR4StepUpExempt` lists the four routes with reasons, the `/admin/` pattern is unchanged, and the new `TestInvAuthR4StepUpExemptRoutesStayAdminOnly` checks that every exempt route refuses a member session and a minted token and changes nothing (checked by disabling the `PUT` admin check: the test fails). `SCHEMA.md` §8 mechanism 3 now says so (P8-1 to P8-3 closed).
+- **P2-R1: keep `auth_challenges`.** What matters is that the spec matches the code. `SCHEMA.md` now says the `auth_tokens` kinds are reserved but unused, and §10.7 names where the token lives.
+- **P2-R2:** `POST /api/v1/auth/email-verify/confirm` added to `SCHEMA.md` §8 as implemented.
+- **P2-R3:** Neon improving protected test files as part of the review loop is fine. Keep listing such edits so the reviewer can check them.
+- **P2-R4:** still open, for Neon (small).
