@@ -169,3 +169,73 @@ func TestPasswordNostrAuthInvitesAndKeyRotation(t *testing.T) {
 		t.Fatalf("LoginPassword: %v", err)
 	}
 }
+
+func TestR5A3_TrustedDeviceFailureWindowResetsAfter15Min(t *testing.T) {
+	ctx := context.Background()
+	sqlDB, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer sqlDB.Close()
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	svc := NewService(sqlDB)
+	svc.WithClock(func() time.Time { return now })
+
+	if _, err := svc.BootstrapAdmin(ctx, "sam", "Sam", "sam@example.com", "admin-pass-123", ""); err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+	devLabel := "Living Room Browser"
+	sess, err := svc.LoginPasswordWithDevice(ctx, "sam", "admin-pass-123", &devLabel)
+	if err != nil || sess.DeviceCookieValue == "" {
+		t.Fatalf("LoginPasswordWithDevice: err=%v dev=%q", err, sess.DeviceCookieValue)
+	}
+	devID, ok := svc.LookupValidTrustedDevice(ctx, sess.DeviceCookieValue, sess.User.ID)
+	if !ok || devID == "" {
+		t.Fatalf("LookupValidTrustedDevice failed")
+	}
+
+	const limit = 4
+	// limit-1 failures inside window 1 do NOT revoke device.
+	for i := 0; i < limit-1; i++ {
+		if rev := svc.RecordTrustedDeviceFailure(ctx, devID, limit); rev {
+			t.Fatalf("failure %d/%d inside window should not revoke", i+1, limit)
+		}
+	}
+
+	// Advance 16 minutes (> 15m window): window must reset on next failure.
+	now = now.Add(16 * time.Minute)
+	if rev := svc.RecordTrustedDeviceFailure(ctx, devID, limit); rev {
+		t.Fatalf("[R5-A3] failure after 16m window reset revoked device")
+	}
+	var fails int
+	if err := sqlDB.QueryRow(`SELECT failed_attempts FROM trusted_devices WHERE id = ?`, devID).Scan(&fails); err != nil {
+		t.Fatalf("query trusted_device: %v", err)
+	}
+	if fails != 1 {
+		t.Fatalf("[R5-A3] expected failed_attempts reset to 1 after 15m window, got %d", fails)
+	}
+
+	// TouchTrustedDevice clears failed_attempts and window_start_utc.
+	svc.TouchTrustedDevice(ctx, devID)
+	var winStart *string
+	if err := sqlDB.QueryRow(`SELECT failed_attempts, window_start_utc FROM trusted_devices WHERE id = ?`, devID).Scan(&fails, &winStart); err != nil {
+		t.Fatalf("query after touch: %v", err)
+	}
+	if fails != 0 || winStart != nil {
+		t.Fatalf("[R5-A3] expected TouchTrustedDevice to clear fails/window_start_utc, got fails=%d winStart=%v", fails, winStart)
+	}
+
+	// Reaching limit failures within one 15m window revokes the device.
+	for i := 0; i < limit-1; i++ {
+		if rev := svc.RecordTrustedDeviceFailure(ctx, devID, limit); rev {
+			t.Fatalf("failure %d/%d should not revoke yet", i+1, limit)
+		}
+	}
+	if rev := svc.RecordTrustedDeviceFailure(ctx, devID, limit); !rev {
+		t.Fatalf("[R5-A3] %d failures inside 15m window did not revoke device", limit)
+	}
+	if _, stillOK := svc.LookupValidTrustedDevice(ctx, sess.DeviceCookieValue, sess.User.ID); stillOK {
+		t.Fatalf("[R5-A3] revoked device still valid")
+	}
+}

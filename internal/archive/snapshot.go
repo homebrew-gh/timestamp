@@ -58,6 +58,8 @@ func (s *EntryDirSnapshot) Rollback(currentDir, origDir string) {
 		_ = os.MkdirAll(filepath.Dir(origDir), 0o755)
 		if err := os.Rename(currentDir, origDir); err != nil {
 			targetDir = currentDir
+		} else {
+			_ = os.Remove(filepath.Dir(filepath.Clean(currentDir)))
 		}
 	} else if targetDir == "" {
 		targetDir = currentDir

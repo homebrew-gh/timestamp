@@ -1,0 +1,497 @@
+index|idx_auth_tokens_pubkey|auth_tokens|CREATE INDEX idx_auth_tokens_pubkey ON auth_tokens (signed_in_with_pubkey) WHERE signed_in_with_pubkey IS NOT NULL
+index|idx_credentials_adapter|credentials|CREATE UNIQUE INDEX idx_credentials_adapter ON credentials (archive_id, adapter) WHERE adapter IS NOT NULL
+index|idx_drafts_self_edit|drafts|CREATE UNIQUE INDEX idx_drafts_self_edit ON drafts (user_id, record_type, target_id)
+  WHERE target_id IS NOT NULL AND drafted_by IS NULL
+index|idx_drafts_user|drafts|CREATE INDEX idx_drafts_user ON drafts (user_id, archive_id, updated_utc)
+index|idx_entities_external_id_archive|entities|CREATE UNIQUE INDEX idx_entities_external_id_archive
+    ON entities (archive_id, external_id)
+ WHERE external_id IS NOT NULL AND visibility = 'archive'
+index|idx_entities_external_id_private|entities|CREATE UNIQUE INDEX idx_entities_external_id_private
+    ON entities (archive_id, owner_user_id, external_id)
+ WHERE external_id IS NOT NULL AND visibility = 'private'
+index|idx_entries_archive_timeline|entries|CREATE INDEX idx_entries_archive_timeline ON entries (archive_id, date_sort, id) WHERE deleted_utc IS NULL
+index|idx_entries_change_seq|entries|CREATE UNIQUE INDEX idx_entries_change_seq ON entries (archive_id, change_seq)
+index|idx_entries_external_id|entries|CREATE UNIQUE INDEX idx_entries_external_id
+    ON entries (archive_id, owner_user_id, external_id)
+ WHERE external_id IS NOT NULL AND deleted_utc IS NULL
+index|idx_entries_shared_event|entries|CREATE INDEX idx_entries_shared_event ON entries (shared_event_id) WHERE shared_event_id IS NOT NULL
+index|idx_entries_shared_from|entries|CREATE INDEX idx_entries_shared_from ON entries (shared_from_entry_id) WHERE shared_from_entry_id IS NOT NULL
+index|idx_entries_visibility|entries|CREATE INDEX idx_entries_visibility ON entries (archive_id, visibility, owner_user_id) WHERE deleted_utc IS NULL
+index|idx_entry_removals_archive|entry_removals|CREATE INDEX idx_entry_removals_archive ON entry_removals (archive_id, change_seq)
+index|idx_jobs_dedupe|jobs|CREATE UNIQUE INDEX idx_jobs_dedupe ON jobs (dedupe_key) WHERE dedupe_key IS NOT NULL AND status IN ('queued', 'running')
+index|idx_jobs_queue|jobs|CREATE INDEX idx_jobs_queue ON jobs (status, run_after_utc)
+index|idx_media_entry|media_assets|CREATE INDEX idx_media_entry ON media_assets (entry_id)
+index|idx_notification_channels_user|notification_channels|CREATE INDEX idx_notification_channels_user ON notification_channels (user_id) WHERE enabled = 1
+index|idx_record_links_to|record_links|CREATE INDEX idx_record_links_to ON record_links (to_ref)
+index|idx_record_links_unique|record_links|CREATE UNIQUE INDEX idx_record_links_unique ON record_links
+  (coalesce(from_entry_id, ''), coalesce(from_entity_id, ''), coalesce(from_event_id, ''), to_ref, relation)
+index|idx_shared_events_visibility|shared_events|CREATE INDEX idx_shared_events_visibility ON shared_events (archive_id, visibility, owner_user_id)
+index|idx_trusted_devices_user|trusted_devices|CREATE INDEX idx_trusted_devices_user ON trusted_devices (user_id, last_used_utc)
+index|idx_user_nostr_keys_user|user_nostr_keys|CREATE INDEX idx_user_nostr_keys_user ON user_nostr_keys (user_id)
+index|idx_users_verified_email|users|CREATE UNIQUE INDEX idx_users_verified_email
+    ON users (email)
+ WHERE email IS NOT NULL AND email_verified_utc IS NOT NULL
+table|archive_members|archive_members|CREATE TABLE archive_members (
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL DEFAULT 'contributor' CHECK (role IN ('owner', 'contributor', 'reader')),
+  PRIMARY KEY (archive_id, user_id)
+)
+table|archive_preferences|archive_preferences|CREATE TABLE archive_preferences (
+  archive_id TEXT PRIMARY KEY REFERENCES archives(id) ON DELETE CASCADE,
+  prefs_json TEXT NOT NULL DEFAULT '{}',
+  updated_utc TEXT NOT NULL
+)
+table|archives|archives|CREATE TABLE archives (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'family' CHECK (kind IN ('family', 'personal', 'research', 'case')),
+  disk_dir TEXT NOT NULL,
+  world_context_enabled INTEGER NOT NULL DEFAULT 1,
+  created_utc TEXT NOT NULL
+)
+table|auth_challenges|auth_challenges|CREATE TABLE "auth_challenges" (
+  challenge TEXT PRIMARY KEY,
+  purpose TEXT NOT NULL CHECK (purpose IN ('sign_in', 'add_key', 'signup', 'step_up')),
+  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  pubkey TEXT CHECK (pubkey IS NULL OR (length(pubkey) = 64 AND pubkey NOT GLOB '*[^0-9a-f]*')),
+  invitation_id TEXT REFERENCES invitations(id) ON DELETE CASCADE,
+  expires_utc TEXT NOT NULL,
+  used_utc TEXT,
+  CHECK (purpose NOT IN ('add_key', 'step_up') OR user_id IS NOT NULL),
+  CHECK (purpose <> 'signup' OR (pubkey IS NOT NULL AND invitation_id IS NOT NULL))
+)
+table|auth_tokens|auth_tokens|CREATE TABLE auth_tokens (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL CHECK (kind IN ('session', 'device_tv', 'mcp', 'api', 'peer_app', 'password_reset', 'email_verify')),
+  label TEXT NOT NULL,
+  archive_ids_json TEXT NOT NULL DEFAULT '["*"]',
+  allowed_visibilities_json TEXT NOT NULL DEFAULT '["family","public"]',
+  scopes_json TEXT NOT NULL DEFAULT '["read"]',
+  signed_in_with_pubkey TEXT,
+  expires_utc TEXT,
+  last_used_utc TEXT,
+  created_utc TEXT NOT NULL, trusted_device_id TEXT REFERENCES trusted_devices(id) ON DELETE SET NULL,
+  CHECK (kind NOT IN ('mcp', 'peer_app') OR scopes_json NOT LIKE '%"write"%'),
+  CHECK (kind NOT IN ('password_reset', 'email_verify') OR (scopes_json = '[]' AND expires_utc IS NOT NULL))
+)
+table|credentials|credentials|CREATE TABLE credentials (
+  id TEXT PRIMARY KEY,
+  owner_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  archive_id TEXT REFERENCES archives(id) ON DELETE CASCADE,
+  adapter TEXT,
+  kind TEXT NOT NULL,
+  label TEXT NOT NULL,
+  secret_encrypted BLOB NOT NULL,
+  created_utc TEXT NOT NULL,
+  last_used_utc TEXT,
+  CHECK (adapter IS NULL OR archive_id IS NOT NULL)
+)
+table|device_pairings|device_pairings|CREATE TABLE device_pairings (
+  user_code TEXT PRIMARY KEY,
+  device_code_hash TEXT NOT NULL UNIQUE,
+  interval_sec INTEGER NOT NULL DEFAULT 5,
+  device_name TEXT NOT NULL,
+  client_kind TEXT NOT NULL CHECK (client_kind IN ('appletv', 'roku', 'mobile', 'desktop')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'claimed', 'expired')),
+  approved_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  issued_token_id TEXT REFERENCES auth_tokens(id) ON DELETE SET NULL,
+  failed_polls INTEGER NOT NULL DEFAULT 0,
+  expires_utc TEXT NOT NULL,
+  created_utc TEXT NOT NULL
+)
+table|drafts|drafts|CREATE TABLE drafts (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  record_type TEXT NOT NULL CHECK (record_type IN ('entry', 'entity', 'shared_event', 'link')),
+  target_id TEXT,
+  base_revision INTEGER,
+  content_json TEXT NOT NULL,
+  content_encrypted INTEGER NOT NULL DEFAULT 0 CHECK (content_encrypted IN (0, 1)),
+  upload_ids_json TEXT NOT NULL DEFAULT '[]',
+  drafted_by TEXT CHECK (drafted_by IS NULL OR drafted_by GLOB 'agent:?*' OR drafted_by GLOB 'importer:?*'),
+  drafted_by_token_id TEXT REFERENCES auth_tokens(id) ON DELETE SET NULL,
+  note TEXT,
+  created_utc TEXT NOT NULL,
+  updated_utc TEXT NOT NULL,
+  CHECK (record_type = 'entry' OR base_revision IS NULL),
+  CHECK (record_type <> 'entry' OR (target_id IS NULL) = (base_revision IS NULL)),
+  CHECK (record_type <> 'link' OR target_id IS NULL),
+  CHECK (drafted_by IS NULL OR content_encrypted = 0)
+)
+table|entities|entities|CREATE TABLE "entities" (
+  id TEXT PRIMARY KEY,
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL DEFAULT 'person',
+  visibility TEXT NOT NULL DEFAULT 'archive' CHECK (visibility IN ('archive', 'private')),
+  owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
+  short_name TEXT,
+  birth_date_sort TEXT,
+  birth_date_start TEXT,
+  birth_date_end TEXT,
+  birth_date_precision TEXT,
+  birth_date_label TEXT,
+  death_date_sort TEXT,
+  death_date_start TEXT,
+  death_date_end TEXT,
+  death_date_precision TEXT,
+  death_date_label TEXT,
+  linked_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  nostr_pubkey TEXT,
+  notes TEXT,
+  external_id TEXT,
+  extensions_json TEXT NOT NULL DEFAULT '{}',
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  drafted_by TEXT,
+  created_utc TEXT NOT NULL,
+  CHECK (visibility = 'archive' OR owner_user_id IS NOT NULL)
+)
+table|entity_links|entity_links|CREATE TABLE entity_links (
+  id TEXT PRIMARY KEY,
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  from_entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  to_entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  relation TEXT NOT NULL,
+  start_date TEXT,
+  end_date TEXT,
+  notes TEXT
+, visibility TEXT NOT NULL DEFAULT 'archive' CHECK (visibility IN ('archive', 'private')), owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL)
+table|entity_same_as|entity_same_as|CREATE TABLE entity_same_as (
+  entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  same_as_entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  PRIMARY KEY (entity_id, same_as_entity_id),
+  CHECK (entity_id < same_as_entity_id)
+)
+table|entries|entries|CREATE TABLE "entries" (
+  id TEXT PRIMARY KEY,
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  author_entity_id TEXT REFERENCES entities(id) ON DELETE SET NULL,
+  shared_event_id TEXT REFERENCES shared_events(id) ON DELETE SET NULL,
+  entry_type TEXT NOT NULL,
+  provenance TEXT NOT NULL DEFAULT 'typed',
+  visibility TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private', 'family', 'after_death', 'public')),
+  shared_from_entry_id TEXT REFERENCES entries(id) ON DELETE SET NULL,
+  shared_from_sha256 TEXT,
+  unlock_at_utc TEXT,
+  encryption_mode TEXT NOT NULL DEFAULT 'none',
+  encrypted_payload_relpath TEXT,
+  recorded_utc TEXT NOT NULL,
+  recorded_timezone TEXT NOT NULL,
+  date_sort TEXT NOT NULL,
+  date_start TEXT NOT NULL,
+  date_end TEXT NOT NULL,
+  date_precision TEXT NOT NULL DEFAULT 'exact',
+  date_timezone TEXT NOT NULL,
+  date_display_label TEXT,
+  title TEXT,
+  body TEXT,
+  caption TEXT,
+  location_label TEXT,
+  location_lat REAL,
+  location_lon REAL,
+  tags_json TEXT,
+  sources_json TEXT,
+  ots_status TEXT NOT NULL DEFAULT 'none',
+  ots_btc_block INTEGER,
+  ots_verified_utc TEXT,
+  external_id TEXT,
+  extensions_json TEXT NOT NULL DEFAULT '{}',
+  manifest_relpath TEXT NOT NULL,
+  manifest_sha256 TEXT NOT NULL,
+  current_revision INTEGER NOT NULL DEFAULT 1,
+  read_only INTEGER NOT NULL DEFAULT 0 CHECK (read_only IN (0, 1)),
+  deleted_utc TEXT,
+  change_seq INTEGER NOT NULL
+)
+table|entries_fts|entries_fts|CREATE VIRTUAL TABLE entries_fts USING fts5(
+  entry_id UNINDEXED,
+  archive_id UNINDEXED,
+  title,
+  body,
+  caption,
+  transcript_text,
+  location_label,
+  tags_text,
+  world_text
+)
+table|entries_fts_config|entries_fts_config|CREATE TABLE 'entries_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID
+table|entries_fts_content|entries_fts_content|CREATE TABLE 'entries_fts_content'(id INTEGER PRIMARY KEY, c0, c1, c2, c3, c4, c5, c6, c7, c8)
+table|entries_fts_data|entries_fts_data|CREATE TABLE 'entries_fts_data'(id INTEGER PRIMARY KEY, block BLOB)
+table|entries_fts_docsize|entries_fts_docsize|CREATE TABLE 'entries_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB)
+table|entries_fts_idx|entries_fts_idx|CREATE TABLE 'entries_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID
+table|entry_entities|entry_entities|CREATE TABLE entry_entities (
+  entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+  entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  role TEXT NOT NULL DEFAULT 'mentioned',
+  PRIMARY KEY (entry_id, entity_id, role)
+)
+table|entry_removals|entry_removals|CREATE TABLE entry_removals (
+  change_seq INTEGER PRIMARY KEY,
+  entry_id TEXT NOT NULL,
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  was_visibility TEXT NOT NULL CHECK (was_visibility IN ('private', 'family', 'after_death', 'public')),
+  reason TEXT NOT NULL CHECK (reason IN ('hard_delete', 'narrowed')),
+  removed_utc TEXT NOT NULL
+)
+table|entry_revisions|entry_revisions|CREATE TABLE entry_revisions (
+  id TEXT PRIMARY KEY,
+  entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL,
+  manifest_relpath TEXT NOT NULL,
+  manifest_sha256 TEXT NOT NULL,
+  ots_proof_relpath TEXT,
+  created_utc TEXT NOT NULL,
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  drafted_by TEXT,
+  UNIQUE (entry_id, version)
+)
+table|entry_world_pins|entry_world_pins|CREATE TABLE entry_world_pins (
+  entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+  world_item_id TEXT NOT NULL REFERENCES world_items(id) ON DELETE CASCADE,
+  pinned_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_utc TEXT NOT NULL,
+  PRIMARY KEY (entry_id, world_item_id)
+)
+table|invitations|invitations|CREATE TABLE invitations (
+  id TEXT PRIMARY KEY,
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  role TEXT NOT NULL DEFAULT 'contributor' CHECK (role IN ('owner', 'contributor', 'reader')),
+  email TEXT CHECK (email IS NULL OR email = lower(email)),
+  token_hash TEXT UNIQUE,
+  nostr_pubkey TEXT CHECK (nostr_pubkey IS NULL OR (length(nostr_pubkey) = 64 AND nostr_pubkey NOT GLOB '*[^0-9a-f]*')),
+  invited_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  expires_utc TEXT NOT NULL,
+  accepted_utc TEXT,
+  accepted_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_utc TEXT NOT NULL,
+  CHECK ((email IS NOT NULL AND token_hash IS NOT NULL) OR nostr_pubkey IS NOT NULL)
+)
+table|jobs|jobs|CREATE TABLE jobs (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  dedupe_key TEXT,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'done', 'failed')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  run_after_utc TEXT NOT NULL,
+  leased_by TEXT,
+  lease_expires_utc TEXT,
+  last_error TEXT,
+  created_utc TEXT NOT NULL
+)
+table|legacy_config|legacy_config|CREATE TABLE legacy_config (
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  veto_window_days INTEGER NOT NULL DEFAULT 21 CHECK (veto_window_days BETWEEN 7 AND 90),
+  required_approvals INTEGER NOT NULL DEFAULT 1 CHECK (required_approvals BETWEEN 1 AND 3),
+  release_to_visibility TEXT NOT NULL DEFAULT 'family' CHECK (release_to_visibility IN ('family', 'public')),
+  updated_utc TEXT NOT NULL,
+  PRIMARY KEY (archive_id, user_id)
+)
+table|legacy_release_approvals|legacy_release_approvals|CREATE TABLE legacy_release_approvals (
+  request_id TEXT NOT NULL REFERENCES legacy_release_requests(id) ON DELETE CASCADE,
+  round INTEGER NOT NULL DEFAULT 1 CHECK (round IN (1, 2)),
+  steward_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  approved_utc TEXT NOT NULL,
+  PRIMARY KEY (request_id, round, steward_user_id)
+)
+table|legacy_release_requests|legacy_release_requests|CREATE TABLE legacy_release_requests (
+  id TEXT PRIMARY KEY,
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  target_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  requested_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'awaiting_approvals'
+    CHECK (status IN ('awaiting_approvals', 'pending_veto', 'paused', 'vetoed', 'released', 'withdrawn')),
+  round INTEGER NOT NULL DEFAULT 1 CHECK (round IN (1, 2)),
+  veto_window_ends_utc TEXT,
+  paused_utc TEXT,
+  pause_reason TEXT,
+  remaining_veto_sec INTEGER,
+  vetoed_utc TEXT,
+  released_utc TEXT,
+  created_utc TEXT NOT NULL
+)
+table|legacy_stewards|legacy_stewards|CREATE TABLE legacy_stewards (
+  archive_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  steward_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  PRIMARY KEY (archive_id, user_id, steward_user_id),
+  FOREIGN KEY (archive_id, user_id) REFERENCES legacy_config(archive_id, user_id) ON DELETE CASCADE,
+  CHECK (user_id <> steward_user_id)
+)
+table|media_assets|media_assets|CREATE TABLE "media_assets" (
+  id TEXT PRIMARY KEY,
+  entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+  role TEXT NOT NULL DEFAULT 'primary',
+  origin TEXT NOT NULL DEFAULT 'local',
+  external_ref TEXT,
+  original_relpath TEXT,
+  proxy_relpath TEXT,
+  thumb_400_relpath TEXT,
+  thumb_1080_relpath TEXT,
+  words_relpath TEXT,
+  vtt_relpath TEXT,
+  transcript_status TEXT NOT NULL DEFAULT 'none' CHECK (transcript_status IN ('none', 'pending', 'ready', 'failed', 'skipped_encrypted')),
+  transcript_model TEXT,
+  transcript_text TEXT,
+  mime TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  duration_sec REAL,
+  width INTEGER,
+  height INTEGER,
+  capture_note TEXT
+)
+table|notification_channels|notification_channels|CREATE TABLE notification_channels (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('email', 'nostr_dm', 'shoutrrr', 'webhook')),
+  label TEXT NOT NULL,
+  config_json TEXT NOT NULL,
+  events_json TEXT NOT NULL DEFAULT '["legacy","backup_failure"]',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  verified_utc TEXT,
+  last_success_utc TEXT,
+  last_error TEXT,
+  created_utc TEXT NOT NULL
+)
+table|record_backlinks|record_backlinks|CREATE TABLE record_backlinks (
+  to_ref TEXT NOT NULL CHECK (to_ref GLOB 'timestamp:?*:?*'),
+  from_ref TEXT NOT NULL CHECK (from_ref GLOB '?*:?*:?*'),
+  relation TEXT NOT NULL DEFAULT 'related',
+  received_from_token_id TEXT REFERENCES auth_tokens(id) ON DELETE SET NULL,
+  received_utc TEXT NOT NULL,
+  PRIMARY KEY (to_ref, from_ref, relation)
+)
+table|record_links|record_links|CREATE TABLE record_links (
+  id TEXT PRIMARY KEY,
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  from_entry_id TEXT REFERENCES entries(id) ON DELETE CASCADE,
+  from_entity_id TEXT REFERENCES entities(id) ON DELETE CASCADE,
+  from_event_id TEXT REFERENCES shared_events(id) ON DELETE CASCADE,
+  to_ref TEXT NOT NULL CHECK (to_ref GLOB '?*:?*:?*'),
+  relation TEXT NOT NULL DEFAULT 'related',
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_utc TEXT NOT NULL,
+  CHECK ((from_entry_id IS NOT NULL) + (from_entity_id IS NOT NULL) + (from_event_id IS NOT NULL) = 1)
+)
+table|server_meta|server_meta|CREATE TABLE server_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+)
+table|shared_events|shared_events|CREATE TABLE "shared_events" (
+  id TEXT PRIMARY KEY,
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  visibility TEXT NOT NULL DEFAULT 'archive' CHECK (visibility IN ('archive', 'private')),
+  owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  title TEXT NOT NULL,
+  date_sort TEXT NOT NULL,
+  date_start TEXT NOT NULL,
+  date_end TEXT NOT NULL,
+  date_precision TEXT NOT NULL DEFAULT 'exact',
+  summary TEXT,
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  drafted_by TEXT,
+  CHECK (visibility = 'archive' OR owner_user_id IS NOT NULL)
+)
+table|trusted_devices|trusted_devices|CREATE TABLE trusted_devices (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  label TEXT NOT NULL,
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
+  window_start_utc TEXT,
+  created_utc TEXT NOT NULL,
+  last_used_utc TEXT NOT NULL,
+  expires_utc TEXT NOT NULL
+)
+table|user_nostr_keys|user_nostr_keys|CREATE TABLE user_nostr_keys (
+  pubkey TEXT PRIMARY KEY CHECK (length(pubkey) = 64 AND pubkey NOT GLOB '*[^0-9a-f]*'),
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  label TEXT NOT NULL,
+  added_utc TEXT NOT NULL,
+  last_used_utc TEXT
+)
+table|user_preferences|user_preferences|CREATE TABLE user_preferences (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  prefs_json TEXT NOT NULL DEFAULT '{}',
+  updated_utc TEXT NOT NULL,
+  PRIMARY KEY (user_id, archive_id)
+)
+table|users|users|CREATE TABLE "users" (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  email TEXT CHECK (email IS NULL OR (email = lower(email) AND email LIKE '%_@_%')),
+  email_verified_utc TEXT,
+  email_reset_allowed INTEGER NOT NULL DEFAULT 1 CHECK (email_reset_allowed IN (0, 1)),
+  password_hash TEXT,
+  backup_age_recipient TEXT CHECK (backup_age_recipient IS NULL OR backup_age_recipient GLOB 'age1*'),
+  backup_key_confirmed_utc TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'unclaimed', 'disabled')),
+  role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
+  created_utc TEXT NOT NULL,
+  pending_email TEXT,
+  CHECK (backup_age_recipient IS NULL OR backup_key_confirmed_utc IS NOT NULL)
+)
+table|world_adapters|world_adapters|CREATE TABLE world_adapters (
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  adapter TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  config_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY (archive_id, adapter)
+)
+table|world_days|world_days|CREATE TABLE world_days (
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  utc_date TEXT NOT NULL,
+  snapshot_relpath TEXT NOT NULL,
+  updated_utc TEXT NOT NULL,
+  PRIMARY KEY (archive_id, utc_date)
+)
+table|world_items|world_items|CREATE TABLE world_items (
+  id TEXT PRIMARY KEY,
+  archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+  utc_date TEXT NOT NULL,
+  item_time TEXT,
+  adapter TEXT NOT NULL,
+  edition TEXT,
+  topic TEXT NOT NULL,
+  headline TEXT NOT NULL,
+  summary TEXT,
+  ai_generated INTEGER NOT NULL DEFAULT 0,
+  source_name TEXT NOT NULL,
+  source_url TEXT,
+  archive_url TEXT,
+  provenance_json TEXT,
+  FOREIGN KEY (archive_id, utc_date) REFERENCES world_days(archive_id, utc_date) ON DELETE CASCADE
+)
+table|world_staging|world_staging|CREATE TABLE world_staging (
+  utc_date TEXT NOT NULL,
+  adapter TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  fetched_utc TEXT NOT NULL,
+  expires_utc TEXT NOT NULL,
+  PRIMARY KEY (utc_date, adapter)
+)
+trigger|trg_keep_one_signin_key|user_nostr_keys|CREATE TRIGGER trg_keep_one_signin_key BEFORE DELETE ON user_nostr_keys
+WHEN (SELECT status FROM users WHERE id = OLD.user_id) = 'active'
+ AND (SELECT password_hash FROM users WHERE id = OLD.user_id) IS NULL
+ AND (SELECT count(*) FROM user_nostr_keys WHERE user_id = OLD.user_id) = 1
+BEGIN
+  SELECT RAISE(ABORT, 'an active account needs a password or at least one Nostr key');
+END
+trigger|trg_keep_one_signin_user|users|CREATE TRIGGER trg_keep_one_signin_user BEFORE UPDATE OF password_hash, status ON users
+WHEN NEW.password_hash IS NULL AND NEW.status = 'active'
+ AND NOT EXISTS (SELECT 1 FROM user_nostr_keys WHERE user_id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'an active account needs a password or at least one Nostr key');
+END

@@ -484,6 +484,13 @@ func loadArchiveFromDisk(dataDir, archDir, slug string, existingDB ArchiveManife
 		loaded.entries = append(loaded.entries, le)
 	}
 
+	sort.Slice(loaded.entries, func(i, j int) bool {
+		if loaded.entries[i].relManifestPath != loaded.entries[j].relManifestPath {
+			return loaded.entries[i].relManifestPath < loaded.entries[j].relManifestPath
+		}
+		return loaded.entries[i].manifest.ID < loaded.entries[j].manifest.ID
+	})
+
 	return loaded, nil
 }
 
@@ -953,8 +960,14 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 			entFiles = append(entFiles, entFileSpec{file: a.privateEnts[u], forcePrivate: true, ownerOverride: u})
 		}
 
+		type collectedEntity struct {
+			ent       EntityManifest
+			vis       string
+			ownerName *string
+		}
+		var collectedEnts []collectedEntity
 		seenEntityIDs := map[string]bool{}
-		seenExternalEntIDs := map[string]bool{}
+		seenExternalEntIDs := map[string]string{}
 		seenEventIDs := map[string]bool{}
 		seenEntityLinkIDs := map[string]bool{}
 		for _, ef := range entFiles {
@@ -972,41 +985,53 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 					vis = "private"
 					ownerName = &ef.ownerOverride
 				}
-				if ent.ExternalID != nil && *ent.ExternalID != "" {
-					var extKey string
-					if vis == "archive" {
-						extKey = "archive:" + *ent.ExternalID
-					} else {
-						extKey = "private:" + deref(ownerName) + ":" + *ent.ExternalID
-					}
-					if seenExternalEntIDs[extKey] {
-						report.Warnings = append(report.Warnings, fmt.Sprintf("nulled duplicate entity external_id %q on %s", *ent.ExternalID, ent.ID))
-						ent.ExternalID = nil
-					} else {
-						seenExternalEntIDs[extKey] = true
-					}
-				}
 				seenEntityIDs[ent.ID] = true
-				if ent.CreatedUTC == "" {
-					ent.CreatedUTC = time.Now().UTC().Format(time.RFC3339)
+				collectedEnts = append(collectedEnts, collectedEntity{ent: ent, vis: vis, ownerName: ownerName})
+			}
+		}
+		sort.Slice(collectedEnts, func(i, j int) bool {
+			return collectedEnts[i].ent.ID < collectedEnts[j].ent.ID
+		})
+		for _, item := range collectedEnts {
+			ent := item.ent
+			vis := item.vis
+			ownerName := item.ownerName
+			if ent.ExternalID != nil && *ent.ExternalID != "" {
+				var extKey string
+				if vis == "archive" {
+					extKey = "archive:" + *ent.ExternalID
+				} else {
+					extKey = "private:" + deref(ownerName) + ":" + *ent.ExternalID
 				}
-				if spErr := withSavepoint(ctx, tx, "sp_entity", func() error {
-					return insertEntityRow(ctx, tx, a.manifest.ID, ent, vis, ownerName, userIDs)
-				}); spErr != nil {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped entity %s: %v", ent.ID, spErr))
-					continue
-				}
-				report.Entities++
-				for _, ln := range ent.Links {
-					if ValidateSuiteRef(ln.Ref) != nil {
-						report.Warnings = append(report.Warnings, fmt.Sprintf("skipped invalid entity link ref %q on %s", ln.Ref, ent.ID))
-						continue
-					}
-					_ = withSavepoint(ctx, tx, "sp_ent_rlink", func() error {
-						return insertRecordLink(ctx, tx, a.manifest.ID, nil, &ent.ID, nil, ln, ent.CreatedByUsername, ent.CreatedUTC, userIDs)
-					})
+				if winnerID, dup := seenExternalEntIDs[extKey]; dup {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("nulled duplicate entity external_id %q on %s (kept on %s)", *ent.ExternalID, ent.ID, winnerID))
+					ent.ExternalID = nil
+				} else {
+					seenExternalEntIDs[extKey] = ent.ID
 				}
 			}
+			if ent.CreatedUTC == "" {
+				ent.CreatedUTC = time.Now().UTC().Format(time.RFC3339)
+			}
+			warnUnknownEntityValues(ent, vis, &report.Warnings)
+			if spErr := withSavepoint(ctx, tx, "sp_entity", func() error {
+				return insertEntityRow(ctx, tx, a.manifest.ID, ent, vis, ownerName, userIDs)
+			}); spErr != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("skipped entity %s: %v", ent.ID, spErr))
+				continue
+			}
+			report.Entities++
+			for _, ln := range ent.Links {
+				if ValidateSuiteRef(ln.Ref) != nil {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped invalid entity link ref %q on %s", ln.Ref, ent.ID))
+					continue
+				}
+				_ = withSavepoint(ctx, tx, "sp_ent_rlink", func() error {
+					return insertRecordLink(ctx, tx, a.manifest.ID, nil, &ent.ID, nil, ln, ent.CreatedByUsername, ent.CreatedUTC, userIDs)
+				})
+			}
+		}
+		for _, ef := range entFiles {
 			for _, el := range ef.file.EntityLinks {
 				if seenEntityLinkIDs[el.ID] || el.ID == "" {
 					continue
@@ -1069,6 +1094,7 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 					vis = "private"
 					ownerName = &ef.ownerOverride
 				}
+				warnUnknownSharedEventValues(ev, vis, &report.Warnings)
 				if spErr := withSavepoint(ctx, tx, "sp_event", func() error {
 					return insertSharedEventRow(ctx, tx, a.manifest.ID, ev, vis, ownerName, userIDs)
 				}); spErr != nil {
@@ -1180,7 +1206,7 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 		}
 
 		// Entries, revisions, media, entity mentions, links, pins, FTS5 via shared IndexEntryInTx.
-		seenExternalEntryIDs := map[string]bool{}
+		seenExternalEntryIDs := map[string]string{}
 		for _, le := range a.entries {
 			if winningEntryArch[le.manifest.ID] != a.manifest.ID {
 				report.Warnings = append(report.Warnings, fmt.Sprintf("skipped duplicate entry %s across archives (kept in %s)", le.manifest.ID, winningEntryArch[le.manifest.ID]))
@@ -1190,11 +1216,11 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 			ownerUID := userIDs[m.OwnerUsername]
 			if m.ExternalID != nil && *m.ExternalID != "" && le.state.DeletedUTC == nil {
 				extKey := ownerUID + ":" + *m.ExternalID
-				if seenExternalEntryIDs[extKey] {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("nulled duplicate entry external_id %q on %s", *m.ExternalID, m.ID))
+				if winnerID, dup := seenExternalEntryIDs[extKey]; dup {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("nulled duplicate entry external_id %q on %s (kept on %s)", *m.ExternalID, m.ID, winnerID))
 					m.ExternalID = nil
 				} else {
-					seenExternalEntryIDs[extKey] = true
+					seenExternalEntryIDs[extKey] = m.ID
 				}
 			}
 			actorUID := userIDs[m.Revision.CreatedByUsername]
@@ -1470,6 +1496,52 @@ func insertSharedEventRow(ctx context.Context, tx *sql.Tx, archiveID string, ev 
 		return fmt.Errorf("insert shared_event %s: %w", ev.ID, err)
 	}
 	return nil
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func warnUnknownEntityValues(ent EntityManifest, vis string, warnings *[]string) {
+	if warnings == nil {
+		return
+	}
+	if ent.Kind != "" && !validEntityKind[ent.Kind] {
+		*warnings = append(*warnings, fmt.Sprintf("unknown entity kind %q on %s", ent.Kind, ent.ID))
+	}
+	if vis != "" && !validEntityVis[vis] {
+		*warnings = append(*warnings, fmt.Sprintf("unknown entity visibility %q on %s", vis, ent.ID))
+	}
+	if ent.Birth != nil && ent.Birth.Precision != nil && *ent.Birth.Precision != "" && !validBirthPrec[*ent.Birth.Precision] {
+		*warnings = append(*warnings, fmt.Sprintf("unknown entity birth precision %q on %s", *ent.Birth.Precision, ent.ID))
+	}
+	if ent.Death != nil && ent.Death.Precision != nil && *ent.Death.Precision != "" && !validBirthPrec[*ent.Death.Precision] {
+		*warnings = append(*warnings, fmt.Sprintf("unknown entity death precision %q on %s", *ent.Death.Precision, ent.ID))
+	}
+	if ent.NostrPubkey != nil && *ent.NostrPubkey != "" && !isLowerHex64(*ent.NostrPubkey) {
+		*warnings = append(*warnings, fmt.Sprintf("invalid entity nostr_pubkey %q on %s", *ent.NostrPubkey, ent.ID))
+	}
+}
+
+func warnUnknownSharedEventValues(ev SharedEventManifest, vis string, warnings *[]string) {
+	if warnings == nil {
+		return
+	}
+	if ev.DatePrecision != "" && !validPrecisions[ev.DatePrecision] {
+		*warnings = append(*warnings, fmt.Sprintf("unknown shared_event date_precision %q on %s", ev.DatePrecision, ev.ID))
+	}
+	if vis != "" && !validEntityVis[vis] {
+		*warnings = append(*warnings, fmt.Sprintf("unknown shared_event visibility %q on %s", vis, ev.ID))
+	}
 }
 
 func insertRecordLink(ctx context.Context, tx *sql.Tx, archiveID string, entryID, entityID, eventID *string, ln RecordLink, createdBy *string, createdUTC string, userIDs map[string]string) error {

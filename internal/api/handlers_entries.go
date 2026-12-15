@@ -350,7 +350,7 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 	committed := false
 	defer func() {
 		if !committed {
-			_ = os.RemoveAll(entryDir)
+			_ = archive.RemoveEntryDirAndEmptyYear(entryDir)
 		}
 	}()
 	// Reload canonical entry.json so assigned ID / normalized fields match disk verbatim.
@@ -601,7 +601,7 @@ func (s *Server) reviseEntryCore(
 		return archive.EntryManifest{}, archive.ErrReadOnlyEntry
 	}
 	next := parsedCur.Manifest
-	if next.Encryption != nil && next.Encryption.Mode != "" && next.Encryption.Mode != "none" {
+	if next.Encryption != nil && next.Encryption.Mode != "none" {
 		return archive.EntryManifest{}, fmt.Errorf("%w: encrypted entries cannot be modified via JSON patch in Phase 1", auth.ErrValidation)
 	}
 
@@ -1182,7 +1182,7 @@ func (s *Server) handleShareEntry(w http.ResponseWriter, r *http.Request, p *aut
 	defer func() {
 		if !committed {
 			if isNewSharedDir {
-				_ = os.RemoveAll(destDir)
+				_ = archive.RemoveEntryDirAndEmptyYear(destDir)
 			} else if sharedSnap != nil {
 				sharedSnap.Rollback(destDir, destDir)
 			}

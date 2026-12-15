@@ -2,11 +2,17 @@ package db
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
+
+	"github.com/pressly/goose/v3"
 )
 
 func TestOpenMigrationsTriggersConstraintsAndBackup(t *testing.T) {
@@ -103,5 +109,205 @@ func TestOpenMigrationsTriggersConstraintsAndBackup(t *testing.T) {
 	var count int
 	if err := backupDB.QueryRow(`SELECT count(*) FROM users`).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("expected 2 users in backup DB, got %d (%v)", count, err)
+	}
+}
+
+func dumpSchemaMaster(t *testing.T, sqlDB *sql.DB) string {
+	t.Helper()
+	rows, err := sqlDB.Query(`
+		SELECT type, name, tbl_name, COALESCE(sql, '')
+		  FROM sqlite_master
+		 WHERE name NOT LIKE 'goose_%'
+		   AND name NOT LIKE 'sqlite_%'
+		 ORDER BY type, name, tbl_name`)
+	if err != nil {
+		t.Fatalf("query sqlite_master: %v", err)
+	}
+	defer rows.Close()
+	var b strings.Builder
+	for rows.Next() {
+		var tp, nm, tbl, s string
+		if err := rows.Scan(&tp, &nm, &tbl, &s); err != nil {
+			t.Fatalf("scan sqlite_master: %v", err)
+		}
+		fmt.Fprintf(&b, "%s|%s|%s|%s\n", tp, nm, tbl, s)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows sqlite_master: %v", err)
+	}
+	return b.String()
+}
+
+func TestMigrations0003_0004SchemaMatchesLegacy(t *testing.T) {
+	wantRaw, err := os.ReadFile(filepath.Join("testdata", "legacy_sqlite_master.txt"))
+	if err != nil {
+		t.Fatalf("read legacy schema golden: %v", err)
+	}
+	sqlDB, err := Open(filepath.Join(t.TempDir(), "fresh.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer sqlDB.Close()
+
+	got := dumpSchemaMaster(t, sqlDB)
+	if got != string(wantRaw) {
+		t.Fatalf("[R5-D4] sqlite_master after migrations 0003/0004 differs from legacy output.\nwant len=%d got len=%d", len(wantRaw), len(got))
+	}
+
+	// Migrations must execute with goose-owned transactions and zero foreign key violations.
+	rows, err := sqlDB.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		t.Fatalf("foreign_key_check: %v", err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		t.Fatalf("[R5-D4] unexpected foreign_key_check violation after Open")
+	}
+}
+
+func TestMigration0004DeduplicatesExternalIDsFromV3(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v3.db")
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", filepath.ToSlash(dbPath))
+	rawDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	rawDB.SetMaxOpenConns(1)
+
+	// Migrate only up to version 3 (00001..0003).
+	sub, err := fs.Sub(migrationsFS, "migrations")
+	if err != nil {
+		t.Fatalf("fs.Sub: %v", err)
+	}
+	v3FS := fstest.MapFS{}
+	for _, name := range []string{"00001_v01_schema.sql", "0002_rereview_fixes.sql", "0003_round4_invariants.sql"} {
+		data, rErr := fs.ReadFile(sub, name)
+		if rErr != nil {
+			t.Fatalf("read %s: %v", name, rErr)
+		}
+		// Strip NO TRANSACTION if present so test stays valid both before/after fix.
+		cleaned := strings.ReplaceAll(string(data), "-- +goose NO TRANSACTION\n", "")
+		cleaned = strings.ReplaceAll(cleaned, "PRAGMA foreign_keys = OFF;\n", "")
+		cleaned = strings.ReplaceAll(cleaned, "BEGIN IMMEDIATE;\n", "")
+		cleaned = strings.ReplaceAll(cleaned, "COMMIT;\n", "")
+		cleaned = strings.ReplaceAll(cleaned, "PRAGMA foreign_keys = ON;\n", "")
+		v3FS[name] = &fstest.MapFile{Data: []byte(cleaned)}
+	}
+	if _, err := rawDB.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
+		t.Fatalf("fk off: %v", err)
+	}
+	provider, err := goose.NewProvider(goose.DialectSQLite3, rawDB, v3FS)
+	if err != nil {
+		t.Fatalf("goose v3 provider: %v", err)
+	}
+	if _, err := provider.UpTo(context.Background(), 3); err != nil {
+		t.Fatalf("migrate up to v3: %v", err)
+	}
+	if _, err := rawDB.Exec(`PRAGMA foreign_keys = ON`); err != nil {
+		t.Fatalf("fk on: %v", err)
+	}
+
+	// Seed users, archive, colliding v3 entries (private vs family, same owner + external_id;
+	// private sorts later than family in plain byte order, even though private was created first),
+	// and colliding v3 archive entities (different created_by_user_id).
+	stmts := []string{
+		`INSERT INTO users (id, username, display_name, status, role, created_utc) VALUES ('u1','sam','Sam','active','admin','2026-12-13T00:00:00Z')`,
+		`INSERT INTO users (id, username, display_name, status, role, created_utc) VALUES ('u2','kate','Kate','active','member','2026-12-13T00:00:00Z')`,
+		`INSERT INTO archives (id, slug, title, kind, disk_dir, world_context_enabled, created_utc) VALUES ('a1','family','Family','family','archives/family',1,'2026-12-13T00:00:00Z')`,
+		`INSERT INTO entries (id, archive_id, owner_user_id, entry_type, visibility, recorded_utc, recorded_timezone, date_sort, date_start, date_end, date_precision, date_timezone, external_id, manifest_relpath, manifest_sha256, change_seq) VALUES
+			('e_priv','a1','u1','text','private','2026-12-13T00:00:00Z','UTC','1990-01-01','1990-01-01','1990-01-01','exact','UTC','ext-1','private/sam/1990/1990-01-01_e_priv/entry.json','sha1',1),
+			('e_fam','a1','u1','text','family','2026-12-13T00:00:00Z','UTC','1990-01-01','1990-01-01','1990-01-01','exact','UTC','ext-1','family/1990/1990-01-01_e_fam/entry.json','sha2',2)`,
+		`INSERT INTO entities (id, archive_id, kind, visibility, name, external_id, created_by_user_id, created_utc) VALUES
+			('ent_b','a1','person','archive','Bob B','gedcom:I1','u2','2026-12-13T00:00:00Z'),
+			('ent_a','a1','person','archive','Bob A','gedcom:I1','u1','2026-12-13T00:00:00Z')`,
+	}
+	for _, s := range stmts {
+		if _, err := rawDB.Exec(s); err != nil {
+			t.Fatalf("seed v3 db (%s): %v", s, err)
+		}
+	}
+	_ = rawDB.Close()
+
+	// Opening with embedded migrations must succeed through 0004 and resolve collisions per SCHEMA §6.
+	upgraded, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("[R5-D4] Open upgrading v3 DB with duplicate external_id through 0004 failed: %v", err)
+	}
+	defer upgraded.Close()
+
+	var famExt, privExt sql.NullString
+	if err := upgraded.QueryRow(`SELECT external_id FROM entries WHERE id = 'e_fam'`).Scan(&famExt); err != nil {
+		t.Fatalf("query e_fam: %v", err)
+	}
+	if err := upgraded.QueryRow(`SELECT external_id FROM entries WHERE id = 'e_priv'`).Scan(&privExt); err != nil {
+		t.Fatalf("query e_priv: %v", err)
+	}
+	if !famExt.Valid || famExt.String != "ext-1" || privExt.Valid {
+		t.Fatalf("[R5-D4] entry external_id winner mismatch: family=%v, private=%v", famExt, privExt)
+	}
+
+	var entAExt, entBExt sql.NullString
+	if err := upgraded.QueryRow(`SELECT external_id FROM entities WHERE id = 'ent_a'`).Scan(&entAExt); err != nil {
+		t.Fatalf("query ent_a: %v", err)
+	}
+	if err := upgraded.QueryRow(`SELECT external_id FROM entities WHERE id = 'ent_b'`).Scan(&entBExt); err != nil {
+		t.Fatalf("query ent_b: %v", err)
+	}
+	if !entAExt.Valid || entAExt.String != "gedcom:I1" || entBExt.Valid {
+		t.Fatalf("[R5-D4] entity external_id winner mismatch: ent_a=%v, ent_b=%v", entAExt, entBExt)
+	}
+}
+
+func TestMigration0003And0004OwnedTransactionsAndFKCheck(t *testing.T) {
+	sub, err := fs.Sub(migrationsFS, "migrations")
+	if err != nil {
+		t.Fatalf("fs.Sub: %v", err)
+	}
+	// Verify 0003 and 0004 do not opt out of goose transactions.
+	for _, name := range []string{"0003_round4_invariants.sql", "0004_round5_mechanisms.sql"} {
+		b, err := fs.ReadFile(sub, name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		s := string(b)
+		if strings.Contains(s, "NO TRANSACTION") || strings.Contains(s, "BEGIN IMMEDIATE") {
+			t.Fatalf("[R5-D4] %s must let goose own the transaction (found NO TRANSACTION or BEGIN IMMEDIATE)", name)
+		}
+	}
+
+	// Verify a mid-migration failure inside a broken migration 0005 rolls back cleanly inside goose's transaction.
+	dbPath := filepath.Join(t.TempDir(), "rollback.db")
+	sqlDB, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_ = sqlDB.Close()
+
+	badFS := fstest.MapFS{}
+	entries, _ := fs.ReadDir(sub, ".")
+	for _, de := range entries {
+		data, _ := fs.ReadFile(sub, de.Name())
+		badFS[de.Name()] = &fstest.MapFile{Data: data}
+	}
+	badFS["0005_broken.sql"] = &fstest.MapFile{Data: []byte("-- +goose Up\nCREATE TABLE should_roll_back (id TEXT PRIMARY KEY);\nTHIS IS INVALID SQL;\n")}
+
+	migDB, err := openMigrationDB(dbPath)
+	if err != nil {
+		t.Fatalf("openMigrationDB: %v", err)
+	}
+	defer migDB.Close()
+	prov, err := goose.NewProvider(goose.DialectSQLite3, migDB, badFS)
+	if err != nil {
+		t.Fatalf("goose provider: %v", err)
+	}
+	if _, err := prov.Up(context.Background()); err == nil {
+		t.Fatalf("expected 0005_broken.sql to fail")
+	}
+	var exists int
+	if err := migDB.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'should_roll_back'`).Scan(&exists); err != nil {
+		t.Fatalf("check rollback table: %v", err)
+	}
+	if exists != 0 {
+		t.Fatalf("[R5-D4] partial DDL from failed migration survived rollback")
 	}
 }

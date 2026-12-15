@@ -54,7 +54,7 @@ func Open(dbPath string) (*sql.DB, error) {
 		return nil, fmt.Errorf("ping sqlite %s: %w", dbPath, err)
 	}
 
-	if err := migrate(sqlDB); err != nil {
+	if err := migratePath(dbPath); err != nil {
 		_ = sqlDB.Close()
 		return nil, err
 	}
@@ -73,7 +73,77 @@ func Open(dbPath string) (*sql.DB, error) {
 	return sqlDB, nil
 }
 
-func migrate(sqlDB *sql.DB) error {
+// openMigrationDB opens a dedicated single-connection SQLite handle with
+// foreign_keys=OFF outside any transaction so goose-owned table-rebuild
+// migrations run atomically inside SQLite transactions (R5-D4).
+func openMigrationDB(dbPath string) (*sql.DB, error) {
+	migDSN := fmt.Sprintf(
+		"file:%s?_pragma=journal_mode(WAL)&_pragma=foreign_keys(OFF)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)",
+		filepath.ToSlash(dbPath),
+	)
+	migDB, err := sql.Open("sqlite", migDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite migration connection %s: %w", dbPath, err)
+	}
+	migDB.SetMaxOpenConns(1)
+	if err := migDB.Ping(); err != nil {
+		_ = migDB.Close()
+		return nil, fmt.Errorf("ping sqlite migration connection %s: %w", dbPath, err)
+	}
+	if _, err := migDB.Exec(`PRAGMA foreign_keys = OFF;`); err != nil {
+		_ = migDB.Close()
+		return nil, fmt.Errorf("disable foreign_keys for migration: %w", err)
+	}
+	var fk int
+	if err := migDB.QueryRow(`PRAGMA foreign_keys;`).Scan(&fk); err != nil {
+		_ = migDB.Close()
+		return nil, fmt.Errorf("verify foreign_keys off: %w", err)
+	}
+	if fk != 0 {
+		_ = migDB.Close()
+		return nil, fmt.Errorf("expected foreign_keys=0 before migration, got %d", fk)
+	}
+	return migDB, nil
+}
+
+func migratePath(dbPath string) error {
+	migDB, err := openMigrationDB(dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = migDB.Close() }()
+
+	if err := migrateWithDB(migDB); err != nil {
+		return err
+	}
+	if _, err := migDB.Exec(`PRAGMA foreign_keys = ON;`); err != nil {
+		return fmt.Errorf("re-enable foreign_keys after migration: %w", err)
+	}
+	rows, err := migDB.Query(`PRAGMA foreign_key_check;`)
+	if err != nil {
+		return fmt.Errorf("post-migration foreign_key_check: %w", err)
+	}
+	var violation string
+	if rows.Next() {
+		var tbl, parent string
+		var rowid, fkid int64
+		if scanErr := rows.Scan(&tbl, &rowid, &parent, &fkid); scanErr == nil {
+			violation = fmt.Sprintf("table=%s rowid=%d parent=%s fkid=%d", tbl, rowid, parent, fkid)
+		} else {
+			violation = fmt.Sprintf("scan error: %v", scanErr)
+		}
+	}
+	closeErr := rows.Close()
+	if violation != "" {
+		return fmt.Errorf("post-migration foreign_key_check failed (%s)", violation)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close foreign_key_check rows: %w", closeErr)
+	}
+	return nil
+}
+
+func migrateWithDB(sqlDB *sql.DB) error {
 	sub, err := fs.Sub(migrationsFS, "migrations")
 	if err != nil {
 		return fmt.Errorf("open embedded migrations: %w", err)

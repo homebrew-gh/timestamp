@@ -57,6 +57,7 @@ func ReconcileStartup(ctx context.Context, dataDir string, sqlDB *sql.DB, locker
 	}
 	sort.Slice(dirEntries, func(i, j int) bool { return dirEntries[i].Name() < dirEntries[j].Name() })
 	seenEntryArchInPass := map[string]string{}
+	mediaOwnerInPass := map[string]string{}
 
 	for _, de := range dirEntries {
 		if !de.IsDir() {
@@ -169,6 +170,16 @@ func ReconcileStartup(ctx context.Context, dataDir string, sqlDB *sql.DB, locker
 			byID[parsed.Manifest.ID] = append(byID[parsed.Manifest.ID], entryCandidate{dir: ed, parsed: parsed, raw: rawM})
 		}
 
+		type reconciledWinner struct {
+			cand               entryCandidate
+			dir                string
+			relManifest        string
+			state              EntryState
+			wantExternalID     *string
+			extCollisionWinner string
+			rawExternalID      string
+		}
+		var winners []reconciledWinner
 		for _, eid := range orderedIDs {
 			winner := chooseWinningEntryCandidate(byID[eid], &rep.Warnings)
 			var existingArch string
@@ -181,8 +192,126 @@ func ReconcileStartup(ctx context.Context, dataDir string, sqlDB *sql.DB, locker
 				continue
 			}
 			seenEntryArchInPass[eid] = archManifest.ID
-			if err := reconcileOneEntry(ctx, absDataDir, archDir, archManifest.ID, winner.dir, winner.parsed, winner.raw, sqlDB, locker, rep); err != nil {
-				rep.Warnings = append(rep.Warnings, fmt.Sprintf("reconcile %s: %v", winner.dir, err))
+
+			entryDir := winner.dir
+			if !winner.parsed.ReadOnly {
+				unlockMove := func() {}
+				if locker != nil {
+					unlockMove = locker.Lock(eid)
+				}
+				m := winner.parsed.Manifest
+				expectedBucket, bErr := VisibilityBucketDir(archDir, m.Visibility, m.OwnerUsername)
+				if bErr == nil {
+					relBucket, relErr := RelSlash(expectedBucket, entryDir)
+					if relErr != nil || relBucket == ".." || strings.HasPrefix(relBucket, "../") {
+						if moved, mvErr := MoveEntryForVisibility(archDir, entryDir, m.Visibility, m.OwnerUsername); mvErr == nil {
+							entryDir = moved
+							rep.FoldersMoved++
+						}
+					}
+				}
+				unlockMove()
+			}
+			relManifest, err := RelSlash(archDir, filepath.Join(entryDir, "entry.json"))
+			if err != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("reconcile %s: %v", entryDir, err))
+				continue
+			}
+			var st EntryState
+			statePath := filepath.Join(entryDir, "entry.state.json")
+			if rawSt, sErr := os.ReadFile(statePath); sErr == nil {
+				parsedSt, stCase, stErr := ParseEntryStateForIndex(rawSt)
+				if stCase == ParseCaseUnparseable {
+					_, _ = QuarantineFile(absDataDir, statePath)
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("quarantined unparseable entry.state.json %s: %v", statePath, stErr))
+				} else if stCase != ParseCaseValid {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("undecodable entry.state.json %s (kept on disk): %v", statePath, stErr))
+					st = parsedSt
+				} else {
+					st = parsedSt
+				}
+			}
+			winners = append(winners, reconciledWinner{
+				cand:        winner,
+				dir:         entryDir,
+				relManifest: filepath.ToSlash(relManifest),
+				state:       st,
+			})
+		}
+
+		sort.Slice(winners, func(i, j int) bool {
+			if winners[i].relManifest != winners[j].relManifest {
+				return winners[i].relManifest < winners[j].relManifest
+			}
+			return winners[i].cand.parsed.Manifest.ID < winners[j].cand.parsed.Manifest.ID
+		})
+
+		seenExternalExt := map[string]string{}
+		for i := range winners {
+			m := winners[i].cand.parsed.Manifest
+			if m.ExternalID != nil && *m.ExternalID != "" && winners[i].state.DeletedUTC == nil {
+				extKey := m.OwnerUsername + "\x00" + *m.ExternalID
+				if winID, dup := seenExternalExt[extKey]; dup {
+					winners[i].extCollisionWinner = winID
+					winners[i].rawExternalID = *m.ExternalID
+					winners[i].wantExternalID = nil
+				} else {
+					seenExternalExt[extKey] = m.ID
+					extVal := *m.ExternalID
+					winners[i].wantExternalID = &extVal
+				}
+			}
+			for _, med := range m.Media {
+				if med.ID == "" {
+					continue
+				}
+				if med.OriginalRelpath != nil && strings.TrimSpace(*med.OriginalRelpath) != "" {
+					if _, rErr := SafeJoinInside("/__entry__", *med.OriginalRelpath); rErr != nil {
+						continue
+					}
+				}
+				if _, owned := mediaOwnerInPass[med.ID]; !owned {
+					mediaOwnerInPass[med.ID] = m.ID
+				}
+			}
+		}
+
+		forceResync := map[string]bool{}
+		for i := range winners {
+			w := winners[i]
+			opts := reconcileEntryOpts{
+				relManifest:        w.relManifest,
+				state:              w.state,
+				wantExternalID:     w.wantExternalID,
+				extCollisionWinner: w.extCollisionWinner,
+				rawExternalID:      w.rawExternalID,
+				mediaOwnerInPass:   mediaOwnerInPass,
+				forceResync:        forceResync[w.cand.parsed.Manifest.ID],
+				displacedEntries:   forceResync,
+			}
+			if err := reconcileOneEntry(ctx, absDataDir, archDir, archManifest.ID, w.dir, w.cand.parsed, w.cand.raw, opts, sqlDB, locker, rep); err != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("reconcile %s: %v", w.dir, err))
+				reconcileFailClosedSafeguard(ctx, archManifest.ID, w.cand.parsed, w.state.DeletedUTC != nil, sqlDB, locker, rep)
+			}
+		}
+		if len(forceResync) > 0 {
+			for i := range winners {
+				w := winners[i]
+				if !forceResync[w.cand.parsed.Manifest.ID] {
+					continue
+				}
+				opts := reconcileEntryOpts{
+					relManifest:        w.relManifest,
+					state:              w.state,
+					wantExternalID:     w.wantExternalID,
+					extCollisionWinner: w.extCollisionWinner,
+					rawExternalID:      w.rawExternalID,
+					mediaOwnerInPass:   mediaOwnerInPass,
+					forceResync:        true,
+				}
+				if err := reconcileOneEntry(ctx, absDataDir, archDir, archManifest.ID, w.dir, w.cand.parsed, w.cand.raw, opts, sqlDB, locker, rep); err != nil {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("reconcile resync %s: %v", w.dir, err))
+				}
 			}
 		}
 	}
@@ -384,8 +513,14 @@ func reconcileArchiveCatalog(ctx context.Context, dataDir, archDir, archiveID st
 		}
 	}
 
+	type rcEntityItem struct {
+		ent       EntityManifest
+		vis       string
+		ownerName *string
+	}
+	var rcEnts []rcEntityItem
 	seenEnts := map[string]bool{}
-	seenExtEnts := map[string]bool{}
+	seenExtEnts := map[string]string{}
 	seenEvents := map[string]bool{}
 	seenLinks := map[string]bool{}
 
@@ -404,33 +539,64 @@ func reconcileArchiveCatalog(ctx context.Context, dataDir, archDir, archiveID st
 				vis = "private"
 				ownerName = &src.ownerOverride
 			}
-			if ent.ExternalID != nil && *ent.ExternalID != "" {
-				var extKey string
-				if vis == "archive" {
-					extKey = "archive:" + *ent.ExternalID
-				} else {
-					extKey = "private:" + deref(ownerName) + ":" + *ent.ExternalID
-				}
-				if seenExtEnts[extKey] {
-					ent.ExternalID = nil
-				} else {
-					seenExtEnts[extKey] = true
-				}
-			}
-			if ent.CreatedUTC == "" {
-				ent.CreatedUTC = nowStr
-			}
-			if ent.Kind == "" {
-				ent.Kind = "person"
-			}
-			if spErr := withSavepoint(ctx, tx, "sp_rc_ent", func() error {
-				return insertEntityRow(ctx, tx, archiveID, ent, vis, ownerName, userIDs)
-			}); spErr != nil {
-				rep.Warnings = append(rep.Warnings, fmt.Sprintf("reconcile skipped entity %s: %v", ent.ID, spErr))
-				continue
-			}
-			desiredEntIDs[ent.ID] = true
+			rcEnts = append(rcEnts, rcEntityItem{ent: ent, vis: vis, ownerName: ownerName})
 		}
+	}
+	sort.Slice(rcEnts, func(i, j int) bool {
+		return rcEnts[i].ent.ID < rcEnts[j].ent.ID
+	})
+	for _, item := range rcEnts {
+		ent := item.ent
+		vis := item.vis
+		ownerName := item.ownerName
+		if ent.ExternalID != nil && *ent.ExternalID != "" {
+			var extKey string
+			if vis == "archive" {
+				extKey = "archive:" + *ent.ExternalID
+			} else {
+				extKey = "private:" + deref(ownerName) + ":" + *ent.ExternalID
+			}
+			if winnerID, dup := seenExtEnts[extKey]; dup {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("nulled duplicate entity external_id %q on %s (kept on %s)", *ent.ExternalID, ent.ID, winnerID))
+				ent.ExternalID = nil
+			} else {
+				seenExtEnts[extKey] = ent.ID
+				if vis == "archive" {
+					var displacedID string
+					if qErr := tx.QueryRowContext(ctx,
+						`SELECT id FROM entities WHERE archive_id = ? AND visibility = 'archive' AND external_id = ? AND id != ? LIMIT 1`,
+						archiveID, *ent.ExternalID, ent.ID,
+					).Scan(&displacedID); qErr == nil && displacedID != "" {
+						_, _ = tx.ExecContext(ctx, `UPDATE entities SET external_id = NULL WHERE archive_id = ? AND visibility = 'archive' AND external_id = ? AND id != ?`, archiveID, *ent.ExternalID, ent.ID)
+					}
+				} else if uid := userIDs[deref(ownerName)]; uid != "" {
+					var displacedID string
+					if qErr := tx.QueryRowContext(ctx,
+						`SELECT id FROM entities WHERE archive_id = ? AND visibility = 'private' AND owner_user_id = ? AND external_id = ? AND id != ? LIMIT 1`,
+						archiveID, uid, *ent.ExternalID, ent.ID,
+					).Scan(&displacedID); qErr == nil && displacedID != "" {
+						_, _ = tx.ExecContext(ctx, `UPDATE entities SET external_id = NULL WHERE archive_id = ? AND visibility = 'private' AND owner_user_id = ? AND external_id = ? AND id != ?`, archiveID, uid, *ent.ExternalID, ent.ID)
+					}
+				}
+			}
+		}
+		if ent.CreatedUTC == "" {
+			ent.CreatedUTC = nowStr
+		}
+		if ent.Kind == "" {
+			ent.Kind = "person"
+		}
+		warnUnknownEntityValues(ent, vis, &rep.Warnings)
+		if spErr := withSavepoint(ctx, tx, "sp_rc_ent", func() error {
+			return insertEntityRow(ctx, tx, archiveID, ent, vis, ownerName, userIDs)
+		}); spErr != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("reconcile skipped entity %s: %v", ent.ID, spErr))
+			continue
+		}
+		desiredEntIDs[ent.ID] = true
+	}
+
+	for _, src := range sources {
 		for _, ev := range src.file.SharedEvents {
 			if seenEvents[ev.ID] || ev.ID == "" {
 				continue
@@ -445,6 +611,7 @@ func reconcileArchiveCatalog(ctx context.Context, dataDir, archDir, archiveID st
 				vis = "private"
 				ownerName = &src.ownerOverride
 			}
+			warnUnknownSharedEventValues(ev, vis, &rep.Warnings)
 			if spErr := withSavepoint(ctx, tx, "sp_rc_ev", func() error {
 				return insertSharedEventRow(ctx, tx, archiveID, ev, vis, ownerName, userIDs)
 			}); spErr != nil {
@@ -657,59 +824,45 @@ func reconcileArchiveCatalog(ctx context.Context, dataDir, archDir, archiveID st
 	return tx.Commit()
 }
 
-func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDir string, parsed ParsedEntry, rawM []byte, sqlDB *sql.DB, locker *EntryLocker, rep *ReconcileReport) error {
+type reconcileEntryOpts struct {
+	relManifest        string
+	state              EntryState
+	wantExternalID     *string
+	extCollisionWinner string
+	rawExternalID      string
+	mediaOwnerInPass   map[string]string
+	forceResync        bool
+	displacedEntries   map[string]bool
+}
+
+func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDir string, parsed ParsedEntry, rawM []byte, opts reconcileEntryOpts, sqlDB *sql.DB, locker *EntryLocker, rep *ReconcileReport) error {
 	m := parsed.Manifest
 	if locker != nil {
 		defer locker.Lock(m.ID)()
 	}
 
 	mSHA := SHA256Bytes(rawM)
-	if !parsed.ReadOnly {
-		expectedBucket, err := VisibilityBucketDir(archDir, m.Visibility, m.OwnerUsername)
-		if err != nil {
-			return err
-		}
-		relBucket, relErr := RelSlash(expectedBucket, entryDir)
-		if relErr != nil || relBucket == ".." || strings.HasPrefix(relBucket, "../") {
-			moved, mvErr := MoveEntryForVisibility(archDir, entryDir, m.Visibility, m.OwnerUsername)
-			if mvErr != nil {
-				return mvErr
-			}
-			entryDir = moved
-			rep.FoldersMoved++
+	relManifest := opts.relManifest
+	if relManifest == "" {
+		var rErr error
+		relManifest, rErr = RelSlash(archDir, filepath.Join(entryDir, "entry.json"))
+		if rErr != nil {
+			return rErr
 		}
 	}
 
-	relManifest, err := RelSlash(archDir, filepath.Join(entryDir, "entry.json"))
-	if err != nil {
-		return err
-	}
-
-	var st EntryState
-	statePath := filepath.Join(entryDir, "entry.state.json")
-	if rawSt, err := os.ReadFile(statePath); err == nil {
-		parsedSt, stCase, stErr := ParseEntryStateForIndex(rawSt)
-		if stCase == ParseCaseUnparseable {
-			_, _ = QuarantineFile(dataDir, statePath)
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("quarantined unparseable entry.state.json %s: %v", statePath, stErr))
-		} else if stCase != ParseCaseValid {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("undecodable entry.state.json %s (kept on disk): %v", statePath, stErr))
-			st = parsedSt
-		} else {
-			st = parsedSt
-		}
-	}
+	st := opts.state
 	normalizeEntryState(&st, m.ID, m.Revision.Version, mSHA)
 
-	var dbVis, dbRel, dbSHA, dbType, dbOTS string
-	var dbDel sql.NullString
+	var dbVis, dbRel, dbSHA, dbType, dbOTS, dbEncMode string
+	var dbDel, dbExt sql.NullString
 	var dbRev, dbRO int
 	var exists bool
-	err = sqlDB.QueryRowContext(ctx,
-		`SELECT visibility, manifest_relpath, manifest_sha256, current_revision, deleted_utc, entry_type, ots_status, read_only
+	err := sqlDB.QueryRowContext(ctx,
+		`SELECT visibility, manifest_relpath, manifest_sha256, current_revision, deleted_utc, entry_type, ots_status, read_only, external_id, encryption_mode
 		   FROM entries WHERE id = ?`,
 		m.ID,
-	).Scan(&dbVis, &dbRel, &dbSHA, &dbRev, &dbDel, &dbType, &dbOTS, &dbRO)
+	).Scan(&dbVis, &dbRel, &dbSHA, &dbRev, &dbDel, &dbType, &dbOTS, &dbRO, &dbExt, &dbEncMode)
 	if err == nil {
 		exists = true
 		diskOTS := st.OTS.Status
@@ -717,7 +870,18 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 			diskOTS = "none"
 		}
 		wantRO := boolToInt(parsed.ReadOnly)
-		if dbVis == parsed.EffectiveVisibility && dbRO == wantRO && dbRel == relManifest && dbSHA == mSHA && dbRev == m.Revision.Version &&
+		wantExtStr := ""
+		wantExtValid := opts.wantExternalID != nil
+		if wantExtValid {
+			wantExtStr = *opts.wantExternalID
+		}
+		extMatches := dbExt.Valid == wantExtValid && (!wantExtValid || dbExt.String == wantExtStr)
+		wantEncMode := "none"
+		if m.Encryption != nil && m.Encryption.Mode != "" {
+			wantEncMode = m.Encryption.Mode
+		}
+		if !opts.forceResync && extMatches && dbEncMode == wantEncMode &&
+			dbVis == parsed.EffectiveVisibility && dbRO == wantRO && dbRel == relManifest && dbSHA == mSHA && dbRev == m.Revision.Version &&
 			dbType == m.Type && dbDel.String == deref(st.DeletedUTC) && dbDel.Valid == (st.DeletedUTC != nil) && dbOTS == diskOTS {
 			var dbEnts, dbLinks, dbMeds, dbRevs int
 			_ = sqlDB.QueryRowContext(ctx,
@@ -758,6 +922,13 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 					}
 				}
 				uniqMedia[med.ID] = true
+			}
+			if opts.mediaOwnerInPass != nil {
+				for mid := range uniqMedia {
+					if opts.mediaOwnerInPass[mid] != m.ID {
+						delete(uniqMedia, mid)
+					}
+				}
 			}
 
 			// Compare entry_world_pins exact set so state-only pin/unpin changes converge (R2-B6).
@@ -865,16 +1036,50 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 		m.Revision.CreatedUTC,
 	)
 
-	// If an external_id collides or fails constraint on reconcile (R4-P1), clear external_id
-	// or fail-closed visibility update still succeeds so stale wider rows never stay exposed.
+	// Enforce SCHEMA §6 deterministic duplicate import IDs (manifest_relpath order) and
+	// Rule 11 / R5-D3 deterministic media asset ownership (first entry wins).
+	m.ExternalID = opts.wantExternalID
+	if opts.extCollisionWinner != "" {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("nulled duplicate entry external_id %q on %s (kept on %s)", opts.rawExternalID, m.ID, opts.extCollisionWinner))
+	}
 	if m.ExternalID != nil && *m.ExternalID != "" && st.DeletedUTC == nil {
 		var dupID string
 		if qErr := tx.QueryRowContext(ctx,
 			`SELECT id FROM entries WHERE archive_id = ? AND owner_user_id = ? AND external_id = ? AND deleted_utc IS NULL AND id != ? LIMIT 1`,
 			archiveID, ownerUID, *m.ExternalID, m.ID,
 		).Scan(&dupID); qErr == nil && dupID != "" {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("nulled colliding external_id %q on reconcile of %s", *m.ExternalID, m.ID))
-			m.ExternalID = nil
+			if _, uErr := tx.ExecContext(ctx,
+				`UPDATE entries SET external_id = NULL WHERE archive_id = ? AND owner_user_id = ? AND external_id = ? AND deleted_utc IS NULL AND id != ?`,
+				archiveID, ownerUID, *m.ExternalID, m.ID,
+			); uErr != nil {
+				return uErr
+			}
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("nulled duplicate entry external_id %q on %s (kept on %s)", *m.ExternalID, dupID, m.ID))
+		}
+	}
+
+	knownMediaIDs := map[string]bool{}
+	for _, med := range m.Media {
+		if med.ID == "" {
+			continue
+		}
+		if opts.mediaOwnerInPass != nil {
+			ownerID := opts.mediaOwnerInPass[med.ID]
+			if ownerID != "" && ownerID != m.ID {
+				knownMediaIDs[med.ID] = true
+				continue
+			}
+		}
+		// Claim ownership in SQLite if an earlier-displaced entry currently holds med.ID.
+		var curMediaEntry string
+		if qErr := tx.QueryRowContext(ctx, `SELECT entry_id FROM media_assets WHERE id = ? AND entry_id != ?`, med.ID, m.ID).Scan(&curMediaEntry); qErr == nil && curMediaEntry != "" {
+			if _, dErr := tx.ExecContext(ctx, `DELETE FROM media_assets WHERE id = ? AND entry_id != ?`, med.ID, m.ID); dErr != nil {
+				return dErr
+			}
+			if opts.displacedEntries != nil {
+				opts.displacedEntries[curMediaEntry] = true
+			}
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("reassigned duplicate media ID %s from %s to %s", med.ID, curMediaEntry, m.ID))
 		}
 	}
 
@@ -890,6 +1095,7 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 		ReadOnly:            parsed.ReadOnly,
 		OwnerUserID:         ownerUID,
 		ActorUserID:         ownerUID,
+		KnownMediaIDs:       knownMediaIDs,
 		Warnings:            &rep.Warnings,
 	}); err != nil {
 		return err
@@ -915,6 +1121,47 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 	}
 	rep.EntriesSynced++
 	return nil
+}
+
+func reconcileFailClosedSafeguard(ctx context.Context, archiveID string, parsed ParsedEntry, isDeleted bool, sqlDB *sql.DB, locker *EntryLocker, rep *ReconcileReport) {
+	m := parsed.Manifest
+	if locker != nil {
+		defer locker.Lock(m.ID)()
+	}
+	var dbVis string
+	var dbRO int
+	var dbOwner string
+	if err := sqlDB.QueryRowContext(ctx, `SELECT visibility, read_only, COALESCE(owner_user_id, '') FROM entries WHERE id = ?`, m.ID).Scan(&dbVis, &dbRO, &dbOwner); err != nil {
+		return
+	}
+	if !parsed.AccessFailClosed && !parsed.ReadOnly && dbVis == parsed.EffectiveVisibility {
+		return
+	}
+	tx, err := sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, _ = tx.ExecContext(ctx, `UPDATE entries SET visibility = ?, read_only = 1 WHERE id = ?`, parsed.EffectiveVisibility, m.ID)
+	if parsed.AccessFailClosed {
+		_, _ = tx.ExecContext(ctx, `UPDATE entries SET title = NULL, body = NULL, caption = NULL, location_label = NULL, location_lat = NULL, location_lon = NULL WHERE id = ?`, m.ID)
+		_, _ = tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE entry_id = ?`, m.ID)
+	}
+	if (dbVis == "family" || dbVis == "public") && (parsed.EffectiveVisibility == "private" || parsed.EffectiveVisibility == "after_death" || isDeleted) {
+		if seq, sErr := db.NextChangeSeq(ctx, tx); sErr == nil {
+			var ownerPtr *string
+			if dbOwner != "" {
+				ownerPtr = &dbOwner
+			}
+			_, _ = tx.ExecContext(ctx,
+				`INSERT INTO entry_removals (change_seq, entry_id, archive_id, owner_user_id, was_visibility, reason, removed_utc) VALUES (?, ?, ?, ?, ?, 'narrowed', ?)`,
+				seq, m.ID, archiveID, ownerPtr, dbVis, time.Now().UTC().Format(time.RFC3339),
+			)
+		}
+	}
+	if tx.Commit() == nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("fail-closed safeguard applied to %s (visibility=%s read_only=1)", m.ID, parsed.EffectiveVisibility))
+	}
 }
 
 func cleanTempFilesWithDB(ctx context.Context, root string, sqlDB *sql.DB, warnings *[]string) (int, error) {

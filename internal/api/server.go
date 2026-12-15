@@ -22,13 +22,14 @@ import (
 )
 
 const (
-	maxJSONBodyBytes      = 4 << 20 // 4 MiB
-	defaultPWLimitPerAddr = 20
-	defaultPWLimitPerAcct = 50
-	defaultPWLimitPerDev  = 5
-	pwAddrWindow          = 15 * time.Minute
-	pwAcctWindow          = 1 * time.Hour
-	pwDevWindow           = 15 * time.Minute
+	maxJSONBodyBytes          = 4 << 20 // 4 MiB
+	unknownAcctLimiterMaxKeys = 4096
+	defaultPWLimitPerAddr     = 20
+	defaultPWLimitPerAcct     = 50
+	defaultPWLimitPerDev      = 5
+	pwAddrWindow              = 15 * time.Minute
+	pwAcctWindow              = 1 * time.Hour
+	pwDevWindow               = 15 * time.Minute
 )
 
 // Server implements the TimeStamp /api/v1 HTTP surface.
@@ -40,6 +41,7 @@ type Server struct {
 	locker              *archive.EntryLocker
 	limiter             *rateLimiter
 	pwLimiter           *rateLimiter
+	unknownAcctLimiter  *rateLimiter
 	loopbackXFFWarnOnce sync.Once
 	rateLimitPerIP      int
 	pwLimitPerAddr      int
@@ -55,19 +57,22 @@ func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server 
 	if absDir, err := config.ResolveDataDir(cfg.DataDir); err == nil {
 		cfg.DataDir = absDir
 	}
+	unknownLim := newRateLimiter()
+	unknownLim.SetMaxKeys(unknownAcctLimiterMaxKeys)
 	s := &Server{
-		cfg:              cfg,
-		db:               sqlDB,
-		auth:             authSvc,
-		mux:              http.NewServeMux(),
-		locker:           archive.NewEntryLocker(),
-		limiter:          newRateLimiter(),
-		pwLimiter:        newUnboundedRateLimiter(),
-		rateLimitPerIP:   120,
-		pwLimitPerAddr:   defaultPWLimitPerAddr,
-		pwLimitPerAcct:   defaultPWLimitPerAcct,
-		pwLimitPerDevice: defaultPWLimitPerDev,
-		now:              func() time.Time { return time.Now().UTC() },
+		cfg:                cfg,
+		db:                 sqlDB,
+		auth:               authSvc,
+		mux:                http.NewServeMux(),
+		locker:             archive.NewEntryLocker(),
+		limiter:            newRateLimiter(),
+		pwLimiter:          newUnboundedRateLimiter(),
+		unknownAcctLimiter: unknownLim,
+		rateLimitPerIP:     120,
+		pwLimitPerAddr:     defaultPWLimitPerAddr,
+		pwLimitPerAcct:     defaultPWLimitPerAcct,
+		pwLimitPerDevice:   defaultPWLimitPerDev,
+		now:                func() time.Time { return time.Now().UTC() },
 	}
 	if rep, err := archive.ReconcileStartup(context.Background(), cfg.DataDir, sqlDB, s.locker); err != nil {
 		msg := fmt.Sprintf("startup reconcile warning: %v", err)
@@ -187,25 +192,46 @@ func (s *Server) reservePasswordCheck(r *http.Request, targetUserID, ident strin
 
 	ip := s.clientIPForRequest(r)
 	addrKey := "addr:" + ip
-	var acctKey string
+	var realAcctKey, unknownAcctKey string
 	if targetUserID != "" {
-		acctKey = "acct:uid:" + targetUserID
+		realAcctKey = "acct:uid:" + targetUserID
 	} else {
 		bucket, uid := s.resolveCanonicalLoginAccount(r.Context(), ident)
 		if uid != "" {
-			acctKey = "acct:uid:" + uid
+			realAcctKey = "acct:uid:" + uid
 		} else if bucket != "" {
-			acctKey = "acct:" + bucket
+			unknownAcctKey = "acct:" + bucket
 		}
 	}
 
-	tAddr, tAcct, ok := s.pwLimiter.ReserveTwo(addrKey, s.pwLimitPerAddr, pwAddrWindow, acctKey, s.pwLimitPerAcct, pwAcctWindow, now)
-	if !ok {
+	if realAcctKey != "" || unknownAcctKey == "" {
+		tAddr, tAcct, ok := s.pwLimiter.ReserveTwo(addrKey, s.pwLimitPerAddr, pwAddrWindow, realAcctKey, s.pwLimitPerAcct, pwAcctWindow, now)
+		if !ok {
+			return nil, ErrRateLimited
+		}
+		return func(refund bool) {
+			if refund {
+				s.pwLimiter.ReleaseTwo(addrKey, tAddr, realAcctKey, tAcct)
+			}
+		}, nil
+	}
+
+	// Nonexistent login identifiers are isolated in a bounded fail-closed limiter
+	// so rotating unknown usernames cannot bloat pwLimiter unboundedly (R5-A6),
+	// while keeping all real account buckets non-evicting (Rule 17).
+	tAddr, okAddr := s.pwLimiter.Reserve(addrKey, now, s.pwLimitPerAddr, pwAddrWindow)
+	if !okAddr {
+		return nil, ErrRateLimited
+	}
+	tUnknown, okUnknown := s.unknownAcctLimiter.Reserve(unknownAcctKey, now, s.pwLimitPerAcct, pwAcctWindow)
+	if !okUnknown {
+		s.pwLimiter.Release(addrKey, tAddr)
 		return nil, ErrRateLimited
 	}
 	return func(refund bool) {
 		if refund {
-			s.pwLimiter.ReleaseTwo(addrKey, tAddr, acctKey, tAcct)
+			s.pwLimiter.Release(addrKey, tAddr)
+			s.unknownAcctLimiter.Release(unknownAcctKey, tUnknown)
 		}
 	}, nil
 }

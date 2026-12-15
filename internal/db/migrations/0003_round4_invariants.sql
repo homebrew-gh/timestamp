@@ -1,13 +1,9 @@
--- +goose NO TRANSACTION
 -- +goose Up
 -- Round 4 invariants:
 --   R3-N15: partial unique index on verified users.email so unverified rows never squat
 --   R3-N1:  relax read-index CHECK constraints on entries & media_assets (Rule 9 read-only)
 --   R2-A4:  include visibility in idx_entries_external_id so scoped tokens cannot probe own private/legacy entries
 --   R3-N10: scope entities.external_id uniqueness per archive vs (archive, owner) for private
-
-PRAGMA foreign_keys = OFF;
-BEGIN IMMEDIATE;
 
 -- 1. Rebuild users without inline UNIQUE on email; recreate trigger and partial unique index.
 CREATE TABLE users_new (
@@ -191,13 +187,7 @@ CREATE UNIQUE INDEX idx_entities_external_id
     ON entities (archive_id, visibility, COALESCE(owner_user_id, created_by_user_id, ''), external_id)
  WHERE external_id IS NOT NULL;
 
-COMMIT;
-PRAGMA foreign_keys = ON;
-
 -- +goose Down
-PRAGMA foreign_keys = OFF;
-BEGIN IMMEDIATE;
-
 DROP INDEX IF EXISTS idx_entities_external_id;
 CREATE UNIQUE INDEX idx_entities_external_id ON entities (archive_id, external_id) WHERE external_id IS NOT NULL;
 
@@ -207,6 +197,3 @@ CREATE UNIQUE INDEX idx_entries_external_id
  WHERE external_id IS NOT NULL AND deleted_utc IS NULL;
 
 DROP INDEX IF EXISTS idx_users_verified_email;
-
-COMMIT;
-PRAGMA foreign_keys = ON;

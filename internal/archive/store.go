@@ -164,6 +164,12 @@ func WriteNewEntry(archiveDir string, m EntryManifest, st EntryState) (string, s
 	if err := os.MkdirAll(filepath.Join(entryDir, "revisions"), 0o755); err != nil {
 		return "", "", fmt.Errorf("create entry dir: %w", err)
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = RemoveEntryDirAndEmptyYear(entryDir)
+		}
+	}()
 
 	rawManifest, err := MarshalCanonical(m)
 	if err != nil {
@@ -183,6 +189,7 @@ func WriteNewEntry(archiveDir string, m EntryManifest, st EntryState) (string, s
 		return "", "", err
 	}
 
+	committed = true
 	return entryDir, manifestSHA, nil
 }
 
@@ -193,6 +200,10 @@ func WriteNewEntry(archiveDir string, m EntryManifest, st EntryState) (string, s
 //  3. Atomically rename entry.json.tmp-<rand> over entry.json, sync dir.
 //  4. Update entry.state.json for the new revision.
 func ReviseEntry(entryDir string, next EntryManifest, expectedRevision int) (string, error) {
+	return reviseEntryWithBaseRaw(entryDir, nil, next, expectedRevision)
+}
+
+func reviseEntryWithBaseRaw(entryDir string, baseRawOverride map[string]any, next EntryManifest, expectedRevision int) (string, error) {
 	curPath := filepath.Join(entryDir, "entry.json")
 	curBytes, err := os.ReadFile(curPath)
 	if err != nil {
@@ -242,9 +253,13 @@ func ReviseEntry(entryDir string, next EntryManifest, expectedRevision int) (str
 		return "", err
 	}
 
-	// Rule 9: merge next over curRaw using UseNumber so unknown top-level/nested
+	// Rule 9: merge next over baseRaw using UseNumber so unknown top-level/nested
 	// fields and exact 64-bit integer precision in extensions are preserved.
-	nextBytes, err := mergeEntryManifestPreservingUnknown(curRaw, next)
+	mergeBase := curRaw
+	if baseRawOverride != nil {
+		mergeBase = baseRawOverride
+	}
+	nextBytes, err := mergeEntryManifestPreservingUnknown(mergeBase, next)
 	if err != nil {
 		return "", err
 	}
@@ -358,6 +373,7 @@ func MoveEntryForVisibility(archiveDir, entryDir, newVisibility, ownerUsername s
 		return destDir, nil
 	}
 	if err := os.Rename(entryDir, destDir); err != nil {
+		_ = os.Remove(destParent)
 		return "", fmt.Errorf("move entry folder %s -> %s: %w", entryDir, destDir, err)
 	}
 	syncDir(destParent)
@@ -427,11 +443,15 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 	if parsedSrc.ReadOnly {
 		return "", EntryManifest{}, "", ErrReadOnlyEntry
 	}
+	var srcRaw map[string]any
+	if err := DecodeJSONUseNumber(srcBytes, &srcRaw); err != nil {
+		return "", EntryManifest{}, "", ErrReadOnlyEntry
+	}
 	var src EntryManifest
 	if err := DecodeJSONUseNumber(srcBytes, &src); err != nil {
 		return "", EntryManifest{}, "", ErrReadOnlyEntry
 	}
-	if src.Encryption != nil && src.Encryption.Mode != "" && src.Encryption.Mode != "none" {
+	if src.Encryption != nil && src.Encryption.Mode != "none" {
 		return "", EntryManifest{}, "", fmt.Errorf("%w: encrypted entries cannot be shared in Phase 1", ErrInvalid)
 	}
 	srcSHA := SHA256Bytes(srcBytes)
@@ -486,6 +506,8 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 	var plans []mediaCopyPlan
 	var inheritedLegacy []MediaManifest
 	newMedia := make([]MediaManifest, 0, len(src.Media))
+	mediaNewIDs := make([]string, len(src.Media))
+	mediaIDMap := make(map[string]string, len(src.Media))
 	newCorrections := map[string]string{}
 
 	bucket, err := VisibilityBucketDir(archiveDir, copied.Visibility, copied.OwnerUsername)
@@ -501,12 +523,16 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 		return "", EntryManifest{}, "", err
 	}
 
-	for _, m := range src.Media {
+	for idx, m := range src.Media {
 		mUUID, err := uuid.NewV7()
 		if err != nil {
 			return "", EntryManifest{}, "", err
 		}
 		newMID := mUUID.String()
+		mediaNewIDs[idx] = newMID
+		if m.ID != "" {
+			mediaIDMap[m.ID] = newMID
+		}
 		if corr, ok := src.TranscriptCorrections[m.ID]; ok {
 			newCorrections[newMID] = corr
 		}
@@ -556,7 +582,8 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 	if err := ValidateEntryManifestForRevise(&copied, inheritedLegacy); err != nil {
 		return "", EntryManifest{}, "", err
 	}
-	rawCopied, err := MarshalCanonical(copied)
+	shareBaseRaw := buildShareBaseRaw(srcRaw, nil, mediaNewIDs, mediaIDMap)
+	rawCopied, err := mergeEntryManifestPreservingUnknown(shareBaseRaw, copied)
 	if err != nil {
 		return "", EntryManifest{}, "", err
 	}
@@ -574,7 +601,7 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 	committed := false
 	defer func() {
 		if !committed {
-			_ = os.RemoveAll(destDir)
+			_ = RemoveEntryDirAndEmptyYear(destDir)
 		}
 	}()
 
@@ -607,11 +634,15 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 	if parsedSrc.ReadOnly {
 		return EntryManifest{}, "", nil, ErrReadOnlyEntry
 	}
+	var srcRaw map[string]any
+	if err := DecodeJSONUseNumber(srcBytes, &srcRaw); err != nil {
+		return EntryManifest{}, "", nil, ErrReadOnlyEntry
+	}
 	var src EntryManifest
 	if err := DecodeJSONUseNumber(srcBytes, &src); err != nil {
 		return EntryManifest{}, "", nil, ErrReadOnlyEntry
 	}
-	if src.Encryption != nil && src.Encryption.Mode != "" && src.Encryption.Mode != "none" {
+	if src.Encryption != nil && src.Encryption.Mode != "none" {
 		return EntryManifest{}, "", nil, fmt.Errorf("%w: encrypted entries cannot be shared in Phase 1", ErrInvalid)
 	}
 	srcSHA := SHA256Bytes(srcBytes)
@@ -627,11 +658,15 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 	if parsedDst.ReadOnly {
 		return EntryManifest{}, "", nil, ErrReadOnlyEntry
 	}
+	var dstRaw map[string]any
+	if err := DecodeJSONUseNumber(dstBytes, &dstRaw); err != nil {
+		return EntryManifest{}, "", nil, ErrReadOnlyEntry
+	}
 	var next EntryManifest
 	if err := DecodeJSONUseNumber(dstBytes, &next); err != nil {
 		return EntryManifest{}, "", nil, ErrReadOnlyEntry
 	}
-	if next.Encryption != nil && next.Encryption.Mode != "" && next.Encryption.Mode != "none" {
+	if next.Encryption != nil && next.Encryption.Mode != "none" {
 		return EntryManifest{}, "", nil, fmt.Errorf("%w: cannot overwrite an encrypted shared copy", ErrInvalid)
 	}
 	if next.Revision.Version != expectedSharedRev {
@@ -673,10 +708,12 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 	}
 	var linkPlans []mediaCopyPlan
 	newMedia := make([]MediaManifest, 0, len(src.Media))
+	mediaNewIDs := make([]string, len(src.Media))
+	mediaIDMap := make(map[string]string, len(src.Media))
 	newCorrections := map[string]string{}
 	existingCorrections := next.TranscriptCorrections
 	newDestMediaState := map[string]MediaState{}
-	for _, m := range src.Media {
+	for idx, m := range src.Media {
 		key := m.Origin + "|" + m.Role + "|" + m.SHA256
 		newMID := ""
 		if prev, ok := reuseByKey[key]; ok {
@@ -688,6 +725,10 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 				return EntryManifest{}, "", nil, err
 			}
 			newMID = mUUID.String()
+		}
+		mediaNewIDs[idx] = newMID
+		if m.ID != "" {
+			mediaIDMap[m.ID] = newMID
 		}
 		// R4-P7: preserve member corrections already made on the family copy even when
 		// the private source also has a correction for the same media item.
@@ -764,7 +805,8 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 		}
 	}
 
-	newSHA, err := ReviseEntry(sharedDir, next, expectedSharedRev)
+	shareBaseRaw := buildShareBaseRaw(srcRaw, dstRaw, mediaNewIDs, mediaIDMap)
+	newSHA, err := reviseEntryWithBaseRaw(sharedDir, shareBaseRaw, next, expectedSharedRev)
 	if err != nil {
 		return EntryManifest{}, "", nil, err
 	}
@@ -864,10 +906,139 @@ func mergeEntryManifestPreservingUnknown(curRaw map[string]any, next EntryManife
 		map[string]bool{"extensions": true},
 		map[string][]string{
 			"media":   {"id"},
-			"links":   {"ref"},
+			"links":   {"ref+relation", "ref"},
 			"sources": {"url", "citation"},
 		},
 	)
+}
+
+func cloneJSONValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			out[k] = cloneJSONValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i, val := range tv {
+			out[i] = cloneJSONValue(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func cloneJSONMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	cloned, _ := cloneJSONValue(m).(map[string]any)
+	return cloned
+}
+
+// buildShareBaseRaw constructs the merge base map for ShareEntryCopy (dstRaw == nil)
+// and ReviseSharedCopy (dstRaw != nil), carrying unknown fields and exact json.Number
+// formatting across shares while remapping media IDs and keeping shared-only fields isolated.
+func buildShareBaseRaw(srcRaw, dstRaw map[string]any, mediaNewIDs []string, mediaIDMap map[string]string) map[string]any {
+	remappedMedia := remapMediaSliceRaw(srcRaw["media"], mediaNewIDs, mediaIDMap)
+	if dstRaw == nil {
+		base := cloneJSONMap(srcRaw)
+		if base == nil {
+			return nil
+		}
+		delete(base, "revision")
+		delete(base, "external_id")
+		delete(base, "encryption")
+		if remappedMedia != nil {
+			base["media"] = remappedMedia
+		}
+		return base
+	}
+
+	base := cloneJSONMap(dstRaw)
+	if base == nil {
+		base = map[string]any{}
+	}
+	skipCopy := map[string]bool{
+		"id": true, "archive_id": true, "visibility": true, "owner_username": true,
+		"revision": true, "external_id": true, "shared_from": true,
+		"author_entity_id": true, "shared_event_id": true,
+		"encryption": true, "transcript_corrections": true,
+	}
+	for k, v := range srcRaw {
+		if skipCopy[k] {
+			continue
+		}
+		switch k {
+		case "times", "location", "unlock":
+			oldSub, _ := base[k].(map[string]any)
+			srcSub, okSrc := v.(map[string]any)
+			if okSrc && oldSub != nil {
+				base[k] = mergeMapPreservingUnknown(oldSub, cloneJSONMap(srcSub))
+			} else {
+				base[k] = cloneJSONValue(v)
+			}
+		case "extensions":
+			base[k] = cloneJSONValue(v)
+		case "media":
+			dstMedia, _ := base["media"].([]any)
+			if len(dstMedia) > 0 && len(remappedMedia) > 0 {
+				base["media"] = mergeArrayByKeyPreservingUnknown(dstMedia, remappedMedia, []string{"id"})
+			} else if remappedMedia != nil {
+				base["media"] = remappedMedia
+			}
+		case "links":
+			dstArr, _ := base[k].([]any)
+			srcArr, _ := cloneJSONValue(v).([]any)
+			if len(dstArr) > 0 && len(srcArr) > 0 {
+				base[k] = mergeArrayByKeyPreservingUnknown(dstArr, srcArr, []string{"ref+relation", "ref"})
+			} else {
+				base[k] = srcArr
+			}
+		case "sources":
+			dstArr, _ := base[k].([]any)
+			srcArr, _ := cloneJSONValue(v).([]any)
+			if len(dstArr) > 0 && len(srcArr) > 0 {
+				base[k] = mergeArrayByKeyPreservingUnknown(dstArr, srcArr, []string{"url", "citation"})
+			} else {
+				base[k] = srcArr
+			}
+		default:
+			base[k] = cloneJSONValue(v)
+		}
+	}
+	return base
+}
+
+func remapMediaSliceRaw(rawMedia any, mediaNewIDs []string, mediaIDMap map[string]string) []any {
+	items, ok := rawMedia.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]any, len(items))
+	for i, item := range items {
+		m, okM := item.(map[string]any)
+		if !okM {
+			out[i] = cloneJSONValue(item)
+			continue
+		}
+		cloned := cloneJSONMap(m)
+		newID := ""
+		if oldID, okID := cloned["id"].(string); okID {
+			newID = mediaIDMap[oldID]
+		}
+		if newID == "" && i < len(mediaNewIDs) {
+			newID = mediaNewIDs[i]
+		}
+		if newID != "" {
+			cloned["id"] = newID
+		}
+		out[i] = cloned
+	}
+	return out
 }
 
 func mergeStructOverRaw(

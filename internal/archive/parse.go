@@ -150,23 +150,48 @@ func ParseEntryForIndex(raw []byte) ParsedEntry {
 	}
 
 	if eRaw, hasEnc := rawMap["encryption"]; hasEnc && eRaw != nil {
-		eObj, okObj := eRaw.(map[string]any)
-		if !okObj {
+		failEnc := func(warn string) {
 			res.AccessFailClosed = true
 			res.ReadOnly = true
-			res.Warnings = append(res.Warnings, "invalid encryption object")
+			res.Warnings = append(res.Warnings, warn)
+			if m.Encryption == nil {
+				m.Encryption = &EncryptionInfo{Mode: "invalid"}
+			} else if m.Encryption.Mode == "" || m.Encryption.Mode == "none" {
+				m.Encryption.Mode = "invalid"
+			}
+		}
+		eObj, okObj := eRaw.(map[string]any)
+		if !okObj {
+			failEnc("invalid encryption object")
 		} else {
-			modeStr, _ := eObj["mode"].(string)
-			payloadRel, _ := eObj["payload_relpath"].(string)
-			if modeStr != "" && modeStr != "none" && modeStr != "age-scrypt-v1" {
-				res.AccessFailClosed = true
-				res.ReadOnly = true
-				res.Warnings = append(res.Warnings, fmt.Sprintf("unknown encryption mode %q", modeStr))
-			} else if modeStr == "age-scrypt-v1" {
-				if _, err := SafeJoinInside("/__entry__", payloadRel); err != nil {
-					res.AccessFailClosed = true
-					res.ReadOnly = true
-					res.Warnings = append(res.Warnings, fmt.Sprintf("unsafe encrypted payload_relpath: %v", err))
+			for k, v := range eObj {
+				if k != "mode" && k != "payload_relpath" && k != "payload_sha256" && v != nil {
+					failEnc(fmt.Sprintf("unsupported encryption field %q", k))
+				}
+			}
+			modeStr, okMode := eObj["mode"].(string)
+			modeStr = strings.TrimSpace(modeStr)
+			if !okMode || modeStr == "" {
+				failEnc("missing or invalid encryption.mode")
+			} else if modeStr == "none" {
+				if pr, ok := eObj["payload_relpath"]; ok && pr != nil && strings.TrimSpace(fmt.Sprint(pr)) != "" {
+					failEnc("encryption.mode \"none\" must not specify payload_relpath")
+				} else if ps, ok := eObj["payload_sha256"]; ok && ps != nil && strings.TrimSpace(fmt.Sprint(ps)) != "" {
+					failEnc("encryption.mode \"none\" must not specify payload_sha256")
+				}
+			} else if modeStr != "age-scrypt-v1" {
+				failEnc(fmt.Sprintf("unknown encryption mode %q", modeStr))
+			} else {
+				payloadRel, okPR := eObj["payload_relpath"].(string)
+				if !okPR || strings.TrimSpace(payloadRel) == "" {
+					failEnc("encrypted entry missing payload_relpath")
+				} else if _, err := SafeJoinInside("/__entry__", payloadRel); err != nil {
+					failEnc(fmt.Sprintf("unsafe encrypted payload_relpath: %v", err))
+				}
+				if shaRaw, hasSHA := eObj["payload_sha256"]; hasSHA && shaRaw != nil {
+					if _, okSHA := shaRaw.(string); !okSHA {
+						failEnc("invalid encrypted payload_sha256")
+					}
 				}
 			}
 		}
@@ -451,14 +476,17 @@ func extractLenientEntryManifest(m map[string]any) EntryManifest {
 			out.SharedFrom = &s
 		}
 	}
-	if enc, ok := m["encryption"].(map[string]any); ok {
+	if rawEnc, hasEnc := m["encryption"]; hasEnc && rawEnc != nil {
 		var e EncryptionInfo
-		e.Mode, _ = enc["mode"].(string)
-		e.PayloadRelpath, _ = enc["payload_relpath"].(string)
-		e.PayloadSHA256, _ = enc["payload_sha256"].(string)
-		if e.Mode != "" || e.PayloadRelpath != "" {
-			out.Encryption = &e
+		if enc, ok := rawEnc.(map[string]any); ok {
+			e.Mode, _ = enc["mode"].(string)
+			e.PayloadRelpath, _ = enc["payload_relpath"].(string)
+			e.PayloadSHA256, _ = enc["payload_sha256"].(string)
 		}
+		if strings.TrimSpace(e.Mode) == "" {
+			e.Mode = "invalid"
+		}
+		out.Encryption = &e
 	}
 	if t, ok := m["times"].(map[string]any); ok {
 		out.Times.RecordedUTC, _ = t["recorded_utc"].(string)

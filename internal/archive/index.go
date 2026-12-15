@@ -106,6 +106,9 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 	var encPayload *string
 	if m.Encryption != nil {
 		encMode = m.Encryption.Mode
+		if strings.TrimSpace(encMode) == "" {
+			encMode = "invalid"
+		}
 		p := m.Encryption.PayloadRelpath
 		encPayload = &p
 	}

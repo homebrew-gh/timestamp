@@ -1,4 +1,3 @@
--- +goose NO TRANSACTION
 -- +goose Up
 -- Round 5 (SCHEMA.md §4, §6, §8 Security mechanisms):
 --   1. trusted_devices table + auth_tokens.trusted_device_id
@@ -6,9 +5,6 @@
 --   3. entries: read_only flag, relaxed encryption_mode/ots_status CHECKs, 3-column idx_entries_external_id
 --   4. entities & shared_events: relaxed CHECKs for Rule 1/R4-S2 + dual archive/private idx_entities_external_id
 --   5. entity_links: visibility + owner_user_id columns (Rule 11/R4-P3)
-
-PRAGMA foreign_keys = OFF;
-BEGIN IMMEDIATE;
 
 -- 1. Trusted devices (§8, Security mechanisms, 2).
 CREATE TABLE IF NOT EXISTS trusted_devices (
@@ -110,7 +106,19 @@ SELECT
   date_precision, date_timezone, date_display_label,
   title, body, caption, location_label, location_lat, location_lon,
   tags_json, sources_json, ots_status, ots_btc_block, ots_verified_utc,
-  external_id, extensions_json, manifest_relpath, manifest_sha256,
+  CASE
+    WHEN external_id IS NOT NULL AND deleted_utc IS NULL AND EXISTS (
+      SELECT 1 FROM entries e2
+       WHERE e2.archive_id = entries.archive_id
+         AND e2.owner_user_id = entries.owner_user_id
+         AND e2.external_id = entries.external_id
+         AND e2.deleted_utc IS NULL
+         AND (e2.manifest_relpath < entries.manifest_relpath
+              OR (e2.manifest_relpath = entries.manifest_relpath AND e2.id < entries.id))
+    ) THEN NULL
+    ELSE external_id
+  END,
+  extensions_json, manifest_relpath, manifest_sha256,
   current_revision, 0, deleted_utc, change_seq
 FROM entries;
 
@@ -167,7 +175,26 @@ SELECT
   id, archive_id, kind, visibility, owner_user_id, name, short_name,
   birth_date_sort, birth_date_start, birth_date_end, birth_date_precision, birth_date_label,
   death_date_sort, death_date_start, death_date_end, death_date_precision, death_date_label,
-  linked_user_id, nostr_pubkey, notes, external_id, extensions_json,
+  linked_user_id, nostr_pubkey, notes,
+  CASE
+    WHEN external_id IS NOT NULL AND visibility = 'archive' AND EXISTS (
+      SELECT 1 FROM entities e2
+       WHERE e2.archive_id = entities.archive_id
+         AND e2.visibility = 'archive'
+         AND e2.external_id = entities.external_id
+         AND e2.id < entities.id
+    ) THEN NULL
+    WHEN external_id IS NOT NULL AND visibility = 'private' AND owner_user_id IS NOT NULL AND EXISTS (
+      SELECT 1 FROM entities e2
+       WHERE e2.archive_id = entities.archive_id
+         AND e2.visibility = 'private'
+         AND e2.owner_user_id = entities.owner_user_id
+         AND e2.external_id = entities.external_id
+         AND e2.id < entities.id
+    ) THEN NULL
+    ELSE external_id
+  END,
+  extensions_json,
   created_by_user_id, drafted_by, created_utc
 FROM entities;
 
@@ -229,15 +256,6 @@ UPDATE entity_links
     WHERE e.id IN (entity_links.from_entity_id, entity_links.to_entity_id) AND e.visibility = 'private'
  );
 
-COMMIT;
-PRAGMA foreign_keys = ON;
-
 -- +goose Down
-PRAGMA foreign_keys = OFF;
-BEGIN IMMEDIATE;
-
 DROP INDEX IF EXISTS idx_trusted_devices_user;
 DROP TABLE IF EXISTS trusted_devices;
-
-COMMIT;
-PRAGMA foreign_keys = ON;

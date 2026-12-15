@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -150,4 +151,22 @@ func syncDir(dir string) {
 		_ = d.Sync()
 		_ = d.Close()
 	}
+}
+
+// RemoveEntryDirAndEmptyYear deletes entryDir recursively and removes its
+// immediate parent (<YYYY>) directory if that parent is now empty (R5-D6).
+func RemoveEntryDirAndEmptyYear(entryDir string) error {
+	if strings.TrimSpace(entryDir) == "" {
+		return nil
+	}
+	if err := os.RemoveAll(entryDir); err != nil {
+		return err
+	}
+	yearDir := filepath.Dir(filepath.Clean(entryDir))
+	if yearDir != "" && yearDir != "." && yearDir != string(filepath.Separator) {
+		if rmErr := os.Remove(yearDir); rmErr == nil {
+			syncDir(filepath.Dir(yearDir))
+		}
+	}
+	return nil
 }

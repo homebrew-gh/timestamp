@@ -1448,11 +1448,12 @@ func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID, tok
 // AdminResetPassword sets a user's password, activates 'unclaimed' accounts,
 // and revokes all existing sessions, tokens, and trusted devices for targetUserID.
 func (s *Service) AdminResetPassword(ctx context.Context, targetUserID, newPassword string) error {
-	return s.AdminResetPasswordWithKeep(ctx, targetUserID, newPassword, "")
+	return s.AdminResetPasswordWithKeep(ctx, targetUserID, newPassword, "", "")
 }
 
-// AdminResetPasswordWithKeep sets targetUserID's password and revokes trusted devices except keepDeviceID (when acting on self).
-func (s *Service) AdminResetPasswordWithKeep(ctx context.Context, targetUserID, newPassword, keepDeviceID string) error {
+// AdminResetPasswordWithKeep sets targetUserID's password and revokes other sessions,
+// tokens, and trusted devices while preserving keepTokenID and keepDeviceID when acting on self.
+func (s *Service) AdminResetPasswordWithKeep(ctx context.Context, targetUserID, newPassword, keepTokenID, keepDeviceID string) error {
 	h, err := HashPassword(newPassword)
 	if err != nil {
 		return err
@@ -1474,8 +1475,14 @@ func (s *Service) AdminResetPasswordWithKeep(ctx context.Context, targetUserID, 
 	if n == 0 {
 		return ErrNotFound
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ?`, targetUserID); err != nil {
-		return err
+	if keepTokenID != "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ? AND id != ?`, targetUserID, keepTokenID); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE user_id = ?`, targetUserID); err != nil {
+			return err
+		}
 	}
 	if err := revokeOtherTrustedDevicesTx(ctx, tx, targetUserID, keepDeviceID); err != nil {
 		return err
@@ -1962,7 +1969,12 @@ func (s *Service) LookupValidTrustedDevice(ctx context.Context, rawCookie, targe
 	return id, true
 }
 
-// RecordTrustedDeviceFailure increments failed_attempts and deletes the device if attempts >= limit.
+// TrustedDeviceFailWindow is the rolling window over which failed password attempts
+// count toward revoking a remembered device (R5-A3 / SCHEMA.md §8 SM 2).
+const TrustedDeviceFailWindow = 15 * time.Minute
+
+// RecordTrustedDeviceFailure increments failed_attempts within TrustedDeviceFailWindow
+// (resetting the window once expired) and deletes the device if attempts >= limit.
 func (s *Service) RecordTrustedDeviceFailure(ctx context.Context, deviceID string, limit int) (revoked bool) {
 	if deviceID == "" {
 		return false
@@ -1971,29 +1983,60 @@ func (s *Service) RecordTrustedDeviceFailure(ctx context.Context, deviceID strin
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM trusted_devices WHERE id = ?`, deviceID)
 		return true
 	}
-	var fails int
-	err := s.db.QueryRowContext(ctx,
-		`UPDATE trusted_devices SET failed_attempts = failed_attempts + 1 WHERE id = ? RETURNING failed_attempts`,
-		deviceID,
-	).Scan(&fails)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false
 	}
-	if fails >= limit {
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM trusted_devices WHERE id = ?`, deviceID)
+	defer func() { _ = tx.Rollback() }()
+
+	var curFails int
+	var winStartRaw sql.NullString
+	if err := tx.QueryRowContext(ctx,
+		`SELECT failed_attempts, window_start_utc FROM trusted_devices WHERE id = ?`,
+		deviceID,
+	).Scan(&curFails, &winStartRaw); err != nil {
+		return false
+	}
+
+	now := s.now()
+	nowStr := now.Format(time.RFC3339)
+	winStr := nowStr
+	nextFails := 1
+	if winStartRaw.Valid && winStartRaw.String != "" {
+		if ws, parseErr := time.Parse(time.RFC3339, winStartRaw.String); parseErr == nil && now.Sub(ws) < TrustedDeviceFailWindow {
+			nextFails = curFails + 1
+			winStr = winStartRaw.String
+		}
+	}
+
+	if nextFails >= limit {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM trusted_devices WHERE id = ?`, deviceID); err != nil {
+			return false
+		}
+		if err := tx.Commit(); err != nil {
+			return false
+		}
 		return true
 	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE trusted_devices SET failed_attempts = ?, window_start_utc = ? WHERE id = ?`,
+		nextFails, winStr, deviceID,
+	); err != nil {
+		return false
+	}
+	_ = tx.Commit()
 	return false
 }
 
-// TouchTrustedDevice refreshes last_used_utc, slides expires_utc by 180d, and resets failed_attempts.
+// TouchTrustedDevice refreshes last_used_utc, slides expires_utc by 180d, and clears failure counters.
 func (s *Service) TouchTrustedDevice(ctx context.Context, deviceID string) {
 	if deviceID == "" {
 		return
 	}
 	now := s.now()
 	_, _ = s.db.ExecContext(ctx,
-		`UPDATE trusted_devices SET last_used_utc = ?, expires_utc = ?, failed_attempts = 0 WHERE id = ?`,
+		`UPDATE trusted_devices SET last_used_utc = ?, expires_utc = ?, failed_attempts = 0, window_start_utc = NULL WHERE id = ?`,
 		now.Format(time.RFC3339), now.Add(TrustedDeviceTTL).Format(time.RFC3339), deviceID,
 	)
 }

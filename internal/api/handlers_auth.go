@@ -648,11 +648,12 @@ func (s *Server) handleAdminResetPassword(w http.ResponseWriter, r *http.Request
 		return
 	}
 	targetID := r.PathValue("id")
-	keepDev := ""
+	keepTok, keepDev := "", ""
 	if targetID == p.UserID {
+		keepTok = p.TokenID
 		keepDev = p.TrustedDeviceID
 	}
-	if err := s.auth.AdminResetPasswordWithKeep(r.Context(), targetID, req.Password, keepDev); err != nil {
+	if err := s.auth.AdminResetPasswordWithKeep(r.Context(), targetID, req.Password, keepTok, keepDev); err != nil {
 		s.writeError(w, err)
 		return
 	}
