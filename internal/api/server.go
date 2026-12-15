@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -19,6 +20,9 @@ import (
 	"github.com/homebrew-gh/timestamp/internal/auth"
 	"github.com/homebrew-gh/timestamp/internal/config"
 	"github.com/homebrew-gh/timestamp/internal/export"
+	"github.com/homebrew-gh/timestamp/internal/jobs"
+	"github.com/homebrew-gh/timestamp/internal/outbound"
+	"github.com/homebrew-gh/timestamp/internal/secrets"
 )
 
 const (
@@ -39,9 +43,12 @@ type Server struct {
 	auth                *auth.Service
 	mux                 *http.ServeMux
 	locker              *archive.EntryLocker
+	keyRing             *secrets.KeyRing
+	worker              *jobs.Worker
 	limiter             *rateLimiter
 	pwLimiter           *rateLimiter
 	unknownAcctLimiter  *rateLimiter
+	emailSendLimiter    *rateLimiter
 	loopbackXFFWarnOnce sync.Once
 	rateLimitPerIP      int
 	pwLimitPerAddr      int
@@ -49,6 +56,12 @@ type Server struct {
 	pwLimitPerDevice    int
 	pwLimitsExplicit    bool
 	now                 func() time.Time
+	seamMu              sync.RWMutex
+	allowedLocalHosts   []string
+	transcribeURL       string
+	transcribeLocal     bool
+	allowRemoteTx       bool
+	mailerFn            func(to, subject, body string) error
 	StartupWarnings     []string
 }
 
@@ -59,6 +72,8 @@ func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server 
 	}
 	unknownLim := newRateLimiter()
 	unknownLim.SetMaxKeys(unknownAcctLimiterMaxKeys)
+	emailLim := newRateLimiter()
+	emailLim.SetMaxKeys(unknownAcctLimiterMaxKeys)
 	s := &Server{
 		cfg:                cfg,
 		db:                 sqlDB,
@@ -68,11 +83,15 @@ func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server 
 		limiter:            newRateLimiter(),
 		pwLimiter:          newUnboundedRateLimiter(),
 		unknownAcctLimiter: unknownLim,
+		emailSendLimiter:   emailLim,
 		rateLimitPerIP:     120,
 		pwLimitPerAddr:     defaultPWLimitPerAddr,
 		pwLimitPerAcct:     defaultPWLimitPerAcct,
 		pwLimitPerDevice:   defaultPWLimitPerDev,
 		now:                func() time.Time { return time.Now().UTC() },
+		transcribeURL:      strings.TrimSpace(cfg.TranscribeURL),
+		transcribeLocal:    cfg.TranscribeLocal,
+		allowRemoteTx:      cfg.AllowRemoteTranscription,
 	}
 	if rep, err := archive.ReconcileStartup(context.Background(), cfg.DataDir, sqlDB, s.locker); err != nil {
 		msg := fmt.Sprintf("startup reconcile warning: %v", err)
@@ -84,6 +103,24 @@ func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server 
 			fmt.Fprintf(os.Stderr, "startup reconcile warning: %s\n", w)
 		}
 	}
+	if kr, srep, err := secrets.RecoverAndLoadKeys(cfg.DataDir, sqlDB); err != nil {
+		msg := fmt.Sprintf("startup secrets warning: %v", err)
+		s.StartupWarnings = append(s.StartupWarnings, msg)
+		fmt.Fprintln(os.Stderr, msg)
+	} else {
+		s.keyRing = kr
+		if srep.Warning != "" {
+			s.StartupWarnings = append(s.StartupWarnings, srep.Warning)
+			fmt.Fprintln(os.Stderr, srep.Warning)
+		}
+	}
+	if err := archive.RequeueMissingJobs(context.Background(), sqlDB, false, cfg.OTSEnabled); err != nil {
+		msg := fmt.Sprintf("startup jobs sweep warning: %v", err)
+		s.StartupWarnings = append(s.StartupWarnings, msg)
+		fmt.Fprintln(os.Stderr, msg)
+	}
+	s.worker = jobs.NewWorker(sqlDB, "")
+	s.registerJobHandlers()
 	s.registerRoutes()
 	return s
 }
@@ -115,6 +152,48 @@ func (s *Server) SetPasswordLimits(perAddress, perAccount, perDevice int) {
 // SetRateLimiterMaxKeys sets the capacity of the request-rate bucket map (SCHEMA.md §8 SM 1).
 func (s *Server) SetRateLimiterMaxKeys(n int) {
 	s.limiter.SetMaxKeys(n)
+}
+
+// AllowOutboundHostForTest adds hostOrCIDR to the admin integration allowlist (SCHEMA.md §10.8).
+func (s *Server) AllowOutboundHostForTest(hostOrCIDR string) {
+	s.seamMu.Lock()
+	defer s.seamMu.Unlock()
+	if trimmed := strings.TrimSpace(hostOrCIDR); trimmed != "" {
+		s.allowedLocalHosts = append(s.allowedLocalHosts, trimmed)
+	}
+}
+
+// OutboundIPAllowed enforces the §10.4 address policy for user-supplied URLs (SCHEMA.md §10.8).
+func (s *Server) OutboundIPAllowed(addr netip.Addr) bool {
+	return outbound.IPAllowed(addr)
+}
+
+// OutboundClient returns an SSRF-safe *http.Client for user-supplied URLs (true) or admin integrations (false).
+func (s *Server) OutboundClient(userSupplied bool) *http.Client {
+	return s.outboundClientWithTimeout(userSupplied, 0)
+}
+
+func (s *Server) outboundPolicy(userSupplied bool, timeout time.Duration) outbound.Policy {
+	if userSupplied {
+		return outbound.Policy{
+			UserSupplied: true,
+			Timeout:      timeout,
+		}
+	}
+	s.seamMu.RLock()
+	extra := append([]string(nil), s.allowedLocalHosts...)
+	s.seamMu.RUnlock()
+	allowed := append([]string(nil), s.cfg.OutboundAllowedHosts...)
+	allowed = append(allowed, extra...)
+	return outbound.Policy{
+		UserSupplied:      false,
+		AllowLocalEntries: allowed,
+		Timeout:           timeout,
+	}
+}
+
+func (s *Server) outboundClientWithTimeout(userSupplied bool, timeout time.Duration) *http.Client {
+	return outbound.NewClient(s.outboundPolicy(userSupplied, timeout))
 }
 
 func (s *Server) clientIPForRequest(r *http.Request) string {
@@ -248,11 +327,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/nostr/challenge", s.handleChallenge)
 	s.mux.HandleFunc("POST /api/v1/auth/nostr/verify", s.handleNostrVerify)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handlePasswordLogin)
+	s.mux.HandleFunc("POST /api/v1/auth/password-reset", s.handlePasswordResetRequest)
+	s.mux.HandleFunc("POST /api/v1/auth/password-reset/confirm", s.handlePasswordResetConfirm)
+	s.mux.HandleFunc("POST /api/v1/auth/email-verify/confirm", s.handleEmailVerifyConfirm)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("POST /api/v1/invitations/accept", s.handleAcceptInvitation)
 
 	s.mux.HandleFunc("GET /api/v1/me/profile", s.withHumanAuth(s.handleGetProfile))
 	s.mux.HandleFunc("PATCH /api/v1/me/profile", s.withHumanAuth(s.handlePatchProfile))
+	s.mux.HandleFunc("GET /api/v1/me/notifications/channels", s.withHumanAuth(s.handleListNotificationChannels))
+	s.mux.HandleFunc("POST /api/v1/me/notifications/channels", s.withHumanAuth(s.handleCreateNotificationChannel))
+	s.mux.HandleFunc("PUT /api/v1/me/notifications/channels/{id}", s.withHumanAuth(s.handleUpdateNotificationChannel))
+	s.mux.HandleFunc("DELETE /api/v1/me/notifications/channels/{id}", s.withHumanAuth(s.handleDeleteNotificationChannel))
+	s.mux.HandleFunc("POST /api/v1/me/notifications/channels/{id}/test", s.withHumanAuth(s.handleTestNotificationChannel))
 	s.mux.HandleFunc("GET /api/v1/me/nostr-keys", s.withHumanAuth(s.handleListNostrKeys))
 	s.mux.HandleFunc("POST /api/v1/me/nostr-keys", s.withHumanAuth(s.handleAddNostrKey))
 	s.mux.HandleFunc("DELETE /api/v1/me/nostr-keys/{pubkey}", s.withHumanAuth(s.handleRemoveNostrKey))
@@ -265,6 +352,10 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/reset-password", s.withHumanAuth(s.handleAdminResetPassword))
 	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/nostr-keys", s.withHumanAuth(s.handleAdminAttachNostrKey))
+	s.mux.HandleFunc("GET /api/v1/admin/credentials", s.withHumanAuth(s.handleListCredentials))
+	s.mux.HandleFunc("POST /api/v1/admin/credentials", s.withHumanAuth(s.handleCreateCredential))
+	s.mux.HandleFunc("PUT /api/v1/admin/credentials/{id}", s.withHumanAuth(s.handleUpdateCredential))
+	s.mux.HandleFunc("DELETE /api/v1/admin/credentials/{id}", s.withHumanAuth(s.handleDeleteCredential))
 
 	// Archives, members/invitations, preferences, exports
 	s.mux.HandleFunc("GET /api/v1/archives", s.withReadScope(s.handleListArchives))
@@ -308,8 +399,21 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/timeline/wall", s.withReadScope(s.handleTimelineWall))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/timeline/dial", s.withReadScope(s.handleTimelineDial))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/world/{date}", s.withReadScope(s.handleWorldDate))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/world/adapters", s.withReadScope(s.handleListWorldAdapters))
+	s.mux.HandleFunc("PUT /api/v1/archives/{slug}/world/adapters", s.withWriteScope(s.handlePutWorldAdapters))
 	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries/{id}/pins", s.withWriteScope(s.handleAddPin))
 	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/entries/{id}/pins/{worldItemId}", s.withWriteScope(s.handleDeletePin))
+
+	// tus uploads and hardened media streaming (SCHEMA.md §10.3, §10.6)
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/uploads", s.withUploadWriteScope(s.handleCreateUpload))
+	s.mux.HandleFunc("HEAD /api/v1/archives/{slug}/uploads/{uploadId}", s.withUploadWriteScope(s.handleHeadUpload))
+	s.mux.HandleFunc("PATCH /api/v1/archives/{slug}/uploads/{uploadId}", s.withUploadWriteScope(s.handlePatchUpload))
+	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/uploads/{uploadId}", s.withUploadWriteScope(s.handleDeleteUpload))
+	s.mux.HandleFunc("GET /api/v1/media/{mediaId}/original", s.withReadScope(s.handleMediaOriginal))
+	s.mux.HandleFunc("GET /api/v1/media/{mediaId}/proxy", s.withReadScope(s.handleMediaProxy))
+	s.mux.HandleFunc("GET /api/v1/media/{mediaId}/thumb", s.withReadScope(s.handleMediaThumb))
+	s.mux.HandleFunc("GET /api/v1/media/{mediaId}/words.json", s.withReadScope(s.handleMediaWordsJSON))
+	s.mux.HandleFunc("GET /api/v1/media/{mediaId}/captions.vtt", s.withReadScope(s.handleMediaCaptionsVTT))
 }
 
 // SetPublicURL updates the server's configured canonical PublicURL (useful for tests or CLI flags).

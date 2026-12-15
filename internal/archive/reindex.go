@@ -168,6 +168,9 @@ func Reindex(ctx context.Context, dataDir string, sqlDB *sql.DB) (*ReindexReport
 	if err := applyReindexTransaction(ctx, sqlDB, archives, existingEntryArch, report); err != nil {
 		return nil, err
 	}
+	if err := RequeueMissingJobs(ctx, sqlDB, true, false); err != nil {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("requeue missing jobs after reindex: %v", err))
+	}
 	return report, nil
 }
 

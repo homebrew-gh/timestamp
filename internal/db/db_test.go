@@ -143,25 +143,93 @@ func TestMigrations0003_0004SchemaMatchesLegacy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read legacy schema golden: %v", err)
 	}
-	sqlDB, err := Open(filepath.Join(t.TempDir(), "fresh.db"))
+	dbPath := filepath.Join(t.TempDir(), "fresh.db")
+	migDB, err := openMigrationDB(dbPath)
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatalf("openMigrationDB: %v", err)
 	}
-	defer sqlDB.Close()
+	defer migDB.Close()
+	sub, err := fs.Sub(migrationsFS, "migrations")
+	if err != nil {
+		t.Fatalf("fs.Sub: %v", err)
+	}
+	prov, err := goose.NewProvider(goose.DialectSQLite3, migDB, sub)
+	if err != nil {
+		t.Fatalf("goose.NewProvider: %v", err)
+	}
+	if _, err := prov.UpTo(context.Background(), 4); err != nil {
+		t.Fatalf("UpTo(4): %v", err)
+	}
 
-	got := dumpSchemaMaster(t, sqlDB)
+	got := dumpSchemaMaster(t, migDB)
 	if got != string(wantRaw) {
 		t.Fatalf("[R5-D4] sqlite_master after migrations 0003/0004 differs from legacy output.\nwant len=%d got len=%d", len(wantRaw), len(got))
 	}
 
 	// Migrations must execute with goose-owned transactions and zero foreign key violations.
-	rows, err := sqlDB.Query(`PRAGMA foreign_key_check`)
+	rows, err := migDB.Query(`PRAGMA foreign_key_check`)
 	if err != nil {
 		t.Fatalf("foreign_key_check: %v", err)
 	}
 	defer rows.Close()
 	if rows.Next() {
-		t.Fatalf("[R5-D4] unexpected foreign_key_check violation after Open")
+		t.Fatalf("[R5-D4] unexpected foreign_key_check violation after UpTo(4)")
+	}
+}
+
+func TestMigration0005UploadsTableAndFKCheck(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v5.db")
+	sqlDB, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	for _, name := range []string{"uploads", "idx_uploads_owner", "idx_uploads_expires"} {
+		var count int
+		if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = ?`, name).Scan(&count); err != nil || count != 1 {
+			_ = sqlDB.Close()
+			t.Fatalf("expected sqlite object %s after migration 0005, count=%d err=%v", name, count, err)
+		}
+	}
+	rows, err := sqlDB.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		_ = sqlDB.Close()
+		t.Fatalf("foreign_key_check: %v", err)
+	}
+	if rows.Next() {
+		_ = rows.Close()
+		_ = sqlDB.Close()
+		t.Fatalf("unexpected foreign_key_check violation after Open")
+	}
+	_ = rows.Close()
+	_ = sqlDB.Close()
+
+	// Verify Down migration (v5 -> v4) symmetrically drops uploads and restores auth_challenges v4 CHECK.
+	wantV4Raw, err := os.ReadFile(filepath.Join("testdata", "legacy_sqlite_master.txt"))
+	if err != nil {
+		t.Fatalf("read legacy schema golden: %v", err)
+	}
+	migDB, err := openMigrationDB(dbPath)
+	if err != nil {
+		t.Fatalf("openMigrationDB: %v", err)
+	}
+	defer migDB.Close()
+	sub, err := fs.Sub(migrationsFS, "migrations")
+	if err != nil {
+		t.Fatalf("fs.Sub: %v", err)
+	}
+	prov, err := goose.NewProvider(goose.DialectSQLite3, migDB, sub)
+	if err != nil {
+		t.Fatalf("goose.NewProvider: %v", err)
+	}
+	if _, err := prov.Down(context.Background()); err != nil {
+		t.Fatalf("prov.Down (0005 -> 0004): %v", err)
+	}
+	if got := dumpSchemaMaster(t, migDB); got != string(wantV4Raw) {
+		t.Fatalf("[P2-R4] sqlite_master after 0005 Down differs from v4 golden schema")
+	}
+	if _, err := prov.Up(context.Background()); err != nil {
+		t.Fatalf("prov.Up back to 0005 failed: %v", err)
 	}
 }
 
@@ -263,8 +331,8 @@ func TestMigration0003And0004OwnedTransactionsAndFKCheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fs.Sub: %v", err)
 	}
-	// Verify 0003 and 0004 do not opt out of goose transactions.
-	for _, name := range []string{"0003_round4_invariants.sql", "0004_round5_mechanisms.sql"} {
+	// Verify 0003, 0004, and 0005 do not opt out of goose transactions.
+	for _, name := range []string{"0003_round4_invariants.sql", "0004_round5_mechanisms.sql", "0005_phase2_uploads.sql"} {
 		b, err := fs.ReadFile(sub, name)
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
@@ -275,7 +343,7 @@ func TestMigration0003And0004OwnedTransactionsAndFKCheck(t *testing.T) {
 		}
 	}
 
-	// Verify a mid-migration failure inside a broken migration 0005 rolls back cleanly inside goose's transaction.
+	// Verify a mid-migration failure inside a broken migration rolls back cleanly inside goose's transaction.
 	dbPath := filepath.Join(t.TempDir(), "rollback.db")
 	sqlDB, err := Open(dbPath)
 	if err != nil {
@@ -289,7 +357,7 @@ func TestMigration0003And0004OwnedTransactionsAndFKCheck(t *testing.T) {
 		data, _ := fs.ReadFile(sub, de.Name())
 		badFS[de.Name()] = &fstest.MapFile{Data: data}
 	}
-	badFS["0005_broken.sql"] = &fstest.MapFile{Data: []byte("-- +goose Up\nCREATE TABLE should_roll_back (id TEXT PRIMARY KEY);\nTHIS IS INVALID SQL;\n")}
+	badFS["0099_broken.sql"] = &fstest.MapFile{Data: []byte("-- +goose Up\nCREATE TABLE should_roll_back (id TEXT PRIMARY KEY);\nTHIS IS INVALID SQL;\n")}
 
 	migDB, err := openMigrationDB(dbPath)
 	if err != nil {
@@ -301,7 +369,7 @@ func TestMigration0003And0004OwnedTransactionsAndFKCheck(t *testing.T) {
 		t.Fatalf("goose provider: %v", err)
 	}
 	if _, err := prov.Up(context.Background()); err == nil {
-		t.Fatalf("expected 0005_broken.sql to fail")
+		t.Fatalf("expected 0099_broken.sql to fail")
 	}
 	var exists int
 	if err := migDB.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'should_roll_back'`).Scan(&exists); err != nil {

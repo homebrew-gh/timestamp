@@ -38,6 +38,95 @@ func invAuthR4PasswordHash(t *testing.T, r *invAuthRig, userID string) string {
 	return *h
 }
 
+// invAuthR4StepUpExempt: admin routes that match the step-up guard's pattern but
+// need only an admin session (SCHEMA §8 mechanism 3 and "Server credentials";
+// decided by the user 2026-12-15, PHASE2_PROPOSALS.md §8 Option A). Each needs a
+// reason, and TestInvAuthR4StepUpExemptRoutesStayAdminOnly proves every one still
+// refuses non-admins and minted tokens.
+var invAuthR4StepUpExempt = map[string]string{
+	"GET /api/v1/admin/credentials":         "integration secret, not a sign-in credential",
+	"POST /api/v1/admin/credentials":        "integration secret, not a sign-in credential",
+	"PUT /api/v1/admin/credentials/{id}":    "integration secret, not a sign-in credential",
+	"DELETE /api/v1/admin/credentials/{id}": "integration secret, not a sign-in credential",
+}
+
+// TestInvAuthR4StepUpExemptRoutesStayAdminOnly: an exemption from step-up is never
+// an exemption from the admin check. Every exempt route refuses a member's session
+// and the admin's own minted token (401 or 403) and changes nothing; the admin's
+// session alone works (no over-block).
+func TestInvAuthR4StepUpExemptRoutesStayAdminOnly(t *testing.T) {
+	t.Parallel()
+	e := invAuthR4NewEnv(t, invAuthR4Opts{})
+	invAuthEmailMember(t, e.invAuthRig, "family", "bob", "bob@example.com", "bob-password-1")
+	bobRes := e.login("bob", "bob-password-1", "", nil, false)
+	bob := invAuthR4Token(bobRes)
+	if bob == "" {
+		t.Fatalf("setup: bob login: %d %s", bobRes.code, bobRes.raw)
+	}
+	minted := invAuthMint(t, e.invAuthRig, e.admin, map[string]any{"kind": "api", "label": "exempt", "scopes": []string{"read", "write"}})
+
+	registered := invAuthRegisteredRoutes(t)
+	for p := range invAuthR4StepUpExempt {
+		if _, ok := registered[p]; !ok {
+			t.Errorf("[R4-A3] exempt route %q is not registered; remove it from invAuthR4StepUpExempt", p)
+		}
+	}
+
+	// Positive control: the admin's session alone creates a credential.
+	cr := e.send(invAuthReq{method: "POST", path: "/api/v1/admin/credentials", bearer: e.admin,
+		jsonBody: map[string]any{"kind": "transcription", "label": "control", "secret": "exempt-secret-1"}})
+	credID, _ := cr.body["id"].(string)
+	if cr.code != 201 || credID == "" {
+		t.Fatalf("[R4-A3] over-block: admin session POST /api/v1/admin/credentials -> %d %s; want 201 without step-up", cr.code, cr.raw)
+	}
+	state := func() string {
+		var n int
+		var blob []byte
+		var label string
+		_ = e.db.QueryRow(`SELECT COUNT(*) FROM credentials`).Scan(&n)
+		_ = e.db.QueryRow(`SELECT secret_encrypted, label FROM credentials WHERE id = ?`, credID).Scan(&blob, &label)
+		return fmt.Sprintf("%d|%x|%s", n, blob, label)
+	}
+
+	type call struct {
+		route, method, path string
+		body                any
+	}
+	calls := []call{
+		{"GET /api/v1/admin/credentials", "GET", "/api/v1/admin/credentials", nil},
+		{"POST /api/v1/admin/credentials", "POST", "/api/v1/admin/credentials", map[string]any{"kind": "transcription", "label": "planted", "secret": "attacker-secret"}},
+		{"PUT /api/v1/admin/credentials/{id}", "PUT", "/api/v1/admin/credentials/" + credID, map[string]any{"secret": "attacker-secret"}},
+		{"DELETE /api/v1/admin/credentials/{id}", "DELETE", "/api/v1/admin/credentials/" + credID, nil},
+	}
+	covered := map[string]bool{}
+	executed := 0
+	for _, c := range calls {
+		covered[c.route] = true
+		for _, who := range []struct{ name, tok string }{{"member session", bob}, {"admin's minted token", minted}} {
+			before := state()
+			res := e.send(invAuthReq{method: c.method, path: c.path, bearer: who.tok, jsonBody: c.body})
+			executed++
+			if res.code != http.StatusUnauthorized && res.code != http.StatusForbidden {
+				t.Errorf("[R4-A3] %s as %s -> %d %s; want 401 or 403 (exempt from step-up, never from the admin check)", c.route, who.name, res.code, res.errText())
+			}
+			if strings.Contains(res.raw, "exempt-secret-1") {
+				t.Errorf("[R4-A3][RULE-24] %s as %s leaked the secret", c.route, who.name)
+			}
+			if after := state(); after != before {
+				t.Errorf("[R4-A3] %s as %s changed the credentials table", c.route, who.name)
+			}
+		}
+	}
+	for p := range invAuthR4StepUpExempt {
+		if !covered[p] {
+			t.Errorf("[RULE-23] exempt route %q has no refusal case in TestInvAuthR4StepUpExemptRoutesStayAdminOnly", p)
+		}
+	}
+	if executed != 2*len(calls) || executed == 0 {
+		t.Errorf("[RULE-23] exempt-route sweep executed %d of %d cells", executed, 2*len(calls))
+	}
+}
+
 // TestInvAuthR4AdminCredentialRoutesNeedOwnStepUp: R4-A3. Every admin credential or
 // role route needs the acting admin's OWN step-up, on another account and on the
 // admin's own: a session alone, a wrong password, the target's password, the target's
@@ -59,6 +148,9 @@ func TestInvAuthR4AdminCredentialRoutesNeedOwnStepUp(t *testing.T) {
 	}
 	for p := range invAuthRegisteredRoutes(t) {
 		lp := strings.ToLower(p)
+		if _, ok := invAuthR4StepUpExempt[p]; ok {
+			continue
+		}
 		if (strings.Contains(lp, "/admin/") || strings.Contains(lp, "role") || strings.Contains(lp, "/members")) && !known[p] {
 			t.Errorf("[R4-A3] route %q looks like an admin credential or role change but has no step-up case in TestInvAuthR4AdminCredentialRoutesNeedOwnStepUp; add one", p)
 		}

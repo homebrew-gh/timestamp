@@ -316,15 +316,17 @@ func reviseEntryWithBaseRaw(entryDir string, baseRawOverride map[string]any, nex
 	// Step 4: Update derived entry.state.json.
 	statePath := filepath.Join(entryDir, "entry.state.json")
 	var st EntryState
+	var curStateRaw map[string]any
 	if rawSt, err := os.ReadFile(statePath); err == nil {
-		_ = json.Unmarshal(rawSt, &st)
+		_ = DecodeJSONUseNumber(rawSt, &curStateRaw)
+		_ = DecodeJSONUseNumber(rawSt, &st)
 	}
 	normalizeEntryState(&st, next.ID, next.Revision.Version, nextSHA)
 	st.OTS.Status = "pending"
 	st.OTS.ProofRelpath = nil
 	st.OTS.BTCBlock = nil
 	st.OTS.VerifiedUTC = nil
-	rawState, err := MarshalCanonical(st)
+	rawState, err := mergeEntryStatePreservingUnknown(curStateRaw, st)
 	if err != nil {
 		return "", err
 	}
@@ -683,10 +685,12 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 	}
 
 	var srcState, dstState EntryState
+	var dstStateRaw map[string]any
 	if rawSt, err := os.ReadFile(filepath.Join(srcDir, "entry.state.json")); err == nil {
 		_ = DecodeJSONUseNumber(rawSt, &srcState)
 	}
 	if rawDstSt, err := os.ReadFile(filepath.Join(sharedDir, "entry.state.json")); err == nil {
+		_ = DecodeJSONUseNumber(rawDstSt, &dstStateRaw)
 		_ = DecodeJSONUseNumber(rawDstSt, &dstState)
 	}
 	if dstState.Media == nil {
@@ -812,7 +816,11 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 	}
 	dstState.Media = newDestMediaState
 	normalizeEntryState(&dstState, next.ID, expectedSharedRev+1, newSHA)
-	if stateBytes, mErr := MarshalCanonical(dstState); mErr == nil {
+	dstState.OTS.Status = "pending"
+	dstState.OTS.ProofRelpath = nil
+	dstState.OTS.BTCBlock = nil
+	dstState.OTS.VerifiedUTC = nil
+	if stateBytes, mErr := mergeEntryStatePreservingUnknown(dstStateRaw, dstState); mErr == nil {
 		if err := WriteFileAtomic(filepath.Join(sharedDir, "entry.state.json"), stateBytes, 0o644); err != nil {
 			return EntryManifest{}, "", nil, err
 		}
@@ -1199,6 +1207,80 @@ func preserveExactNumbers(oldM, newM map[string]any) map[string]any {
 	return out
 }
 
+// mergeEntryStatePreservingUnknown writes next entry.state.json over curRaw while
+// retaining unknown fields at top-level and nested media/ots/world_pins maps.
+func mergeEntryStatePreservingUnknown(curRaw map[string]any, next EntryState) ([]byte, error) {
+	nextRawBytes, err := MarshalCanonical(next)
+	if err != nil {
+		return nil, err
+	}
+	if len(curRaw) == 0 {
+		return nextRawBytes, nil
+	}
+	var nextMap map[string]any
+	if err := DecodeJSONUseNumber(nextRawBytes, &nextMap); err != nil {
+		return nil, err
+	}
+	merged := make(map[string]any, len(curRaw)+len(nextMap))
+	for k, v := range curRaw {
+		merged[k] = v
+	}
+	for k, newVal := range nextMap {
+		switch k {
+		case "ots":
+			if oldSub, okOld := curRaw[k].(map[string]any); okOld {
+				if newSub, okNew := newVal.(map[string]any); okNew {
+					merged[k] = mergeMapPreservingUnknown(oldSub, newSub)
+					continue
+				}
+			}
+		case "world_pins":
+			if oldArr, okOld := curRaw[k].([]any); okOld {
+				if newArr, okNew := newVal.([]any); okNew {
+					merged[k] = mergeArrayByKeyPreservingUnknown(oldArr, newArr, []string{"world_item_id"})
+					continue
+				}
+			}
+		case "media":
+			if oldMedia, okOld := curRaw[k].(map[string]any); okOld {
+				if newMedia, okNew := newVal.(map[string]any); okNew {
+					mergedMedia := make(map[string]any, len(newMedia))
+					for mid, nmVal := range newMedia {
+						oldM, okOM := oldMedia[mid].(map[string]any)
+						newM, okNM := nmVal.(map[string]any)
+						if okOM && okNM {
+							mm := mergeMapPreservingUnknown(oldM, newM)
+							if stItem, exists := next.Media[mid]; exists {
+								if stItem.Probe == nil {
+									delete(mm, "probe")
+								}
+								if stItem.Transcript.Text == nil {
+									if trMap, okTr := mm["transcript"].(map[string]any); okTr {
+										delete(trMap, "text")
+									}
+								}
+							}
+							mergedMedia[mid] = mm
+						} else {
+							mergedMedia[mid] = nmVal
+						}
+					}
+					merged[k] = mergedMedia
+					continue
+				}
+			}
+		}
+		merged[k] = newVal
+	}
+	if next.DeletedUTC == nil {
+		delete(merged, "deleted_utc")
+	}
+	if next.AllowRemoteTranscription == nil {
+		delete(merged, "allow_remote_transcription")
+	}
+	return MarshalCanonical(merged)
+}
+
 // UpdateEntryStateAtomic serializes read-modify-write updates on entry.state.json
 // using locker so concurrent pin or soft-delete writes cannot clobber each other.
 func UpdateEntryStateAtomic(locker *EntryLocker, entryDir, entryID string, mutate func(*EntryState) error) error {
@@ -1207,14 +1289,16 @@ func UpdateEntryStateAtomic(locker *EntryLocker, entryDir, entryID string, mutat
 	}
 	statePath := filepath.Join(entryDir, "entry.state.json")
 	var st EntryState
+	var curRaw map[string]any
 	if raw, err := os.ReadFile(statePath); err == nil {
+		_ = DecodeJSONUseNumber(raw, &curRaw)
 		_ = DecodeJSONUseNumber(raw, &st)
 	}
 	if err := mutate(&st); err != nil {
 		return err
 	}
 	normalizeEntryState(&st, entryID, st.ForRevision, st.OTS.StampedSHA256)
-	rawOut, err := MarshalCanonical(st)
+	rawOut, err := mergeEntryStatePreservingUnknown(curRaw, st)
 	if err != nil {
 		return err
 	}

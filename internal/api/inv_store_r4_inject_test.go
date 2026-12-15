@@ -23,7 +23,7 @@ type invStoreR4Op struct {
 	do            func(r *invStoreRig, b invStoreR4Base, alexTok string) (int, map[string]any)
 }
 
-var invStoreR4InjectTables = []string{"entries", "entry_revisions", "entities", "shared_events", "entity_links", "entry_world_pins"}
+var invStoreR4InjectTables = []string{"entries", "entry_revisions", "entities", "shared_events", "entity_links", "entry_world_pins", "world_adapters"}
 
 func invStoreR4Ops() []invStoreR4Op {
 	ent := []string{"entries", "entry_revisions"}
@@ -97,6 +97,11 @@ func invStoreR4Ops() []invStoreR4Op {
 		}},
 		{name: "shared-event-promote", must: []string{"shared_events"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
 			return r.do("POST", "/shared-events/"+b.evPriv+"/make-archive-wide", nil)
+		}},
+		{name: "world-adapters-put", must: []string{"world_adapters"}, do: func(r *invStoreRig, _ invStoreR4Base, _ string) (int, map[string]any) {
+			return r.do("PUT", "/world/adapters", map[string]any{"adapters": []any{
+				map[string]any{"adapter": "rss", "enabled": true, "config": map[string]any{"url": "https://example.com/feed.xml"}},
+			}})
 		}},
 	}
 }
@@ -221,20 +226,24 @@ func TestInvStoreFailureInjectionCoversEveryWritePath(t *testing.T) {
 		"POST /api/v1/archives/{slug}/entity-links/{id}/make-archive-wide":  true,
 		"POST /api/v1/archives/{slug}/shared-events":                        true,
 		"POST /api/v1/archives/{slug}/shared-events/{id}/make-archive-wide": true,
+		"PUT /api/v1/archives/{slug}/world/adapters":                        true,
 	}
 	// Write routes that never touch archives/ (DB-only state, auth, exports
 	// into exports/), so a DB failure cannot leave disk half-written. A route
 	// that does write archives/ must not be listed here.
 	dbOnly := map[string]bool{
-		"POST /api/v1/archives":                           true, // creates a new archive folder (covered by TestInvStorePathTraversalRefused)
-		"PUT /api/v1/archives/{slug}/preferences":         true,
-		"PUT /api/v1/archives/{slug}/display-defaults":    true,
-		"POST /api/v1/archives/{slug}/export/folder":      true,
-		"POST /api/v1/archives/{slug}/invitations":        true,
-		"DELETE /api/v1/archives/{slug}/invitations/{id}": true,
-		"POST /api/v1/archives/{slug}/drafts":             true,
-		"PUT /api/v1/archives/{slug}/drafts/{id}":         true,
-		"DELETE /api/v1/archives/{slug}/drafts/{id}":      true,
+		"POST /api/v1/archives":                             true, // creates a new archive folder (covered by TestInvStorePathTraversalRefused)
+		"PUT /api/v1/archives/{slug}/preferences":           true,
+		"PUT /api/v1/archives/{slug}/display-defaults":      true,
+		"POST /api/v1/archives/{slug}/export/folder":        true,
+		"POST /api/v1/archives/{slug}/invitations":          true,
+		"DELETE /api/v1/archives/{slug}/invitations/{id}":   true,
+		"POST /api/v1/archives/{slug}/drafts":               true,
+		"PUT /api/v1/archives/{slug}/drafts/{id}":           true,
+		"DELETE /api/v1/archives/{slug}/drafts/{id}":        true,
+		"POST /api/v1/archives/{slug}/uploads":              true, // writes staging/uploads/, never archives/
+		"PATCH /api/v1/archives/{slug}/uploads/{uploadId}":  true, // writes staging/uploads/, never archives/
+		"DELETE /api/v1/archives/{slug}/uploads/{uploadId}": true, // deletes staging/uploads/ or DB row, never entry media in archives/
 	}
 	src := invStoreR4ReadServerRoutes(t)
 	var missing []string

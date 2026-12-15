@@ -855,20 +855,22 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 	normalizeEntryState(&st, m.ID, m.Revision.Version, mSHA)
 
 	var dbVis, dbRel, dbSHA, dbType, dbOTS, dbEncMode string
-	var dbDel, dbExt sql.NullString
+	var dbDel, dbExt, dbVerUTC sql.NullString
+	var dbBTC sql.NullInt64
 	var dbRev, dbRO int
 	var exists bool
 	err := sqlDB.QueryRowContext(ctx,
-		`SELECT visibility, manifest_relpath, manifest_sha256, current_revision, deleted_utc, entry_type, ots_status, read_only, external_id, encryption_mode
+		`SELECT visibility, manifest_relpath, manifest_sha256, current_revision, deleted_utc, entry_type, ots_status, ots_btc_block, ots_verified_utc, read_only, external_id, encryption_mode
 		   FROM entries WHERE id = ?`,
 		m.ID,
-	).Scan(&dbVis, &dbRel, &dbSHA, &dbRev, &dbDel, &dbType, &dbOTS, &dbRO, &dbExt, &dbEncMode)
+	).Scan(&dbVis, &dbRel, &dbSHA, &dbRev, &dbDel, &dbType, &dbOTS, &dbBTC, &dbVerUTC, &dbRO, &dbExt, &dbEncMode)
 	if err == nil {
 		exists = true
 		diskOTS := st.OTS.Status
 		if diskOTS == "" {
 			diskOTS = "none"
 		}
+		otsExtraMatch := nullInt64PtrMatch(dbBTC, st.OTS.BTCBlock) && nullStrPtrMatch(dbVerUTC, st.OTS.VerifiedUTC)
 		wantRO := boolToInt(parsed.ReadOnly)
 		wantExtStr := ""
 		wantExtValid := opts.wantExternalID != nil
@@ -882,7 +884,7 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 		}
 		if !opts.forceResync && extMatches && dbEncMode == wantEncMode &&
 			dbVis == parsed.EffectiveVisibility && dbRO == wantRO && dbRel == relManifest && dbSHA == mSHA && dbRev == m.Revision.Version &&
-			dbType == m.Type && dbDel.String == deref(st.DeletedUTC) && dbDel.Valid == (st.DeletedUTC != nil) && dbOTS == diskOTS {
+			dbType == m.Type && dbDel.String == deref(st.DeletedUTC) && dbDel.Valid == (st.DeletedUTC != nil) && dbOTS == diskOTS && otsExtraMatch {
 			var dbEnts, dbLinks, dbMeds, dbRevs int
 			_ = sqlDB.QueryRowContext(ctx,
 				`SELECT (SELECT COUNT(*) FROM entry_entities WHERE entry_id = ?),
@@ -957,7 +959,11 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 				pinMatch = false
 			}
 
-			if pinMatch && dbEnts == len(uniqEnts) && dbLinks == len(uniqLinks) && dbMeds == len(uniqMedia) && dbRevs >= 1 {
+			mediaStateMatch := dbMeds == len(uniqMedia)
+			if mediaStateMatch && len(uniqMedia) > 0 {
+				mediaStateMatch = entryMediaStateMatchesDB(ctx, sqlDB, m, st, wantEncMode, uniqMedia)
+			}
+			if pinMatch && mediaStateMatch && dbEnts == len(uniqEnts) && dbLinks == len(uniqLinks) && dbRevs >= 1 {
 				// Always inspect revisions/*.json even when entry.json itself matches the DB so
 				// torn/undecodable revision files are quarantined (copy) and warned (R4-S1).
 				revDir := filepath.Join(entryDir, "revisions")
@@ -1200,4 +1206,122 @@ func cleanTempFilesWithDB(ctx context.Context, root string, sqlDB *sql.DB, warni
 		return nil
 	})
 	return count, err
+}
+
+func nullStrPtrMatch(ns sql.NullString, ptr *string) bool {
+	if ptr == nil {
+		return !ns.Valid
+	}
+	return ns.Valid && ns.String == *ptr
+}
+
+func nullIntPtrMatch(ni sql.NullInt64, ptr *int) bool {
+	if ptr == nil {
+		return !ni.Valid
+	}
+	return ni.Valid && ni.Int64 == int64(*ptr)
+}
+
+func nullInt64PtrMatch(ni sql.NullInt64, ptr *int64) bool {
+	if ptr == nil {
+		return !ni.Valid
+	}
+	return ni.Valid && ni.Int64 == *ptr
+}
+
+func nullFloatPtrMatch(nf sql.NullFloat64, ptr *float64) bool {
+	if ptr == nil {
+		return !nf.Valid
+	}
+	return nf.Valid && nf.Float64 == *ptr
+}
+
+type dbMediaStateRow struct {
+	proxy, thumb400, thumb1080 sql.NullString
+	words, vtt                 sql.NullString
+	trStatus                   string
+	trModel, trText            sql.NullString
+	dur                        sql.NullFloat64
+	width, height              sql.NullInt64
+}
+
+func entryMediaStateMatchesDB(ctx context.Context, sqlDB *sql.DB, m EntryManifest, st EntryState, encMode string, uniqMedia map[string]bool) bool {
+	rows, err := sqlDB.QueryContext(ctx,
+		`SELECT id, proxy_relpath, thumb_400_relpath, thumb_1080_relpath, words_relpath, vtt_relpath,
+		        transcript_status, transcript_model, transcript_text, duration_sec, width, height
+		   FROM media_assets WHERE entry_id = ?`,
+		m.ID,
+	)
+	if err != nil {
+		return false
+	}
+	have := make(map[string]dbMediaStateRow, len(uniqMedia))
+	for rows.Next() {
+		var id string
+		var r dbMediaStateRow
+		if err := rows.Scan(&id, &r.proxy, &r.thumb400, &r.thumb1080, &r.words, &r.vtt, &r.trStatus, &r.trModel, &r.trText, &r.dur, &r.width, &r.height); err != nil {
+			_ = rows.Close()
+			return false
+		}
+		have[id] = r
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false
+	}
+	_ = rows.Close()
+
+	if len(have) != len(uniqMedia) {
+		return false
+	}
+	for _, med := range m.Media {
+		if !uniqMedia[med.ID] {
+			continue
+		}
+		r, ok := have[med.ID]
+		if !ok {
+			return false
+		}
+		mst := st.Media[med.ID]
+		trStatus := mst.Transcript.Status
+		if trStatus == "" {
+			trStatus = "none"
+		}
+		var trText *string
+		if corr, okC := m.TranscriptCorrections[med.ID]; okC {
+			c := corr
+			trText = &c
+		} else if mst.Transcript.Text != nil {
+			trText = mst.Transcript.Text
+		}
+		if encMode != "none" {
+			trText = nil
+		}
+		dur, width, height := med.DurationSec, med.Width, med.Height
+		if mst.Probe != nil {
+			if mst.Probe.DurationSec != nil {
+				dur = mst.Probe.DurationSec
+			}
+			if mst.Probe.Width != nil {
+				width = mst.Probe.Width
+			}
+			if mst.Probe.Height != nil {
+				height = mst.Probe.Height
+			}
+		}
+		if !nullStrPtrMatch(r.proxy, mst.ProxyRelpath) ||
+			!nullStrPtrMatch(r.thumb400, mst.Thumb400Relpath) ||
+			!nullStrPtrMatch(r.thumb1080, mst.Thumb1080Relpath) ||
+			!nullStrPtrMatch(r.words, mst.Transcript.WordsRelpath) ||
+			!nullStrPtrMatch(r.vtt, mst.Transcript.VTTRelpath) ||
+			r.trStatus != trStatus ||
+			!nullStrPtrMatch(r.trModel, mst.Transcript.Model) ||
+			!nullStrPtrMatch(r.trText, trText) ||
+			!nullFloatPtrMatch(r.dur, dur) ||
+			!nullIntPtrMatch(r.width, width) ||
+			!nullIntPtrMatch(r.height, height) {
+			return false
+		}
+	}
+	return true
 }

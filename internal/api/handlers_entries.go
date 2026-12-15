@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -17,27 +18,33 @@ import (
 	"github.com/homebrew-gh/timestamp/internal/archive"
 	"github.com/homebrew-gh/timestamp/internal/auth"
 	"github.com/homebrew-gh/timestamp/internal/db"
+	"github.com/homebrew-gh/timestamp/internal/media"
 )
 
+type createMediaItem struct {
+	archive.MediaManifest
+	UploadID *string `json:"upload_id"`
+}
+
 type createEntryPayload struct {
-	Type           string                  `json:"type"`
-	Provenance     string                  `json:"provenance"`
-	AuthorEntityID *string                 `json:"author_entity_id"`
-	Visibility     string                  `json:"visibility"`
-	Unlock         archive.UnlockInfo      `json:"unlock"`
-	Times          archive.TimesInfo       `json:"times"`
-	Title          *string                 `json:"title"`
-	Body           *string                 `json:"body"`
-	Caption        *string                 `json:"caption"`
-	Location       archive.LocationInfo    `json:"location"`
-	Tags           []string                `json:"tags"`
-	EntityIDs      []string                `json:"entity_ids"`
-	SharedEventID  *string                 `json:"shared_event_id"`
-	Links          []archive.RecordLink    `json:"links"`
-	Sources        []archive.SourceRef     `json:"sources"`
-	Media          []archive.MediaManifest `json:"media"`
-	ExternalID     *string                 `json:"external_id"`
-	Extensions     map[string]any          `json:"extensions"`
+	Type           string               `json:"type"`
+	Provenance     string               `json:"provenance"`
+	AuthorEntityID *string              `json:"author_entity_id"`
+	Visibility     string               `json:"visibility"`
+	Unlock         archive.UnlockInfo   `json:"unlock"`
+	Times          archive.TimesInfo    `json:"times"`
+	Title          *string              `json:"title"`
+	Body           *string              `json:"body"`
+	Caption        *string              `json:"caption"`
+	Location       archive.LocationInfo `json:"location"`
+	Tags           []string             `json:"tags"`
+	EntityIDs      []string             `json:"entity_ids"`
+	SharedEventID  *string              `json:"shared_event_id"`
+	Links          []archive.RecordLink `json:"links"`
+	Sources        []archive.SourceRef  `json:"sources"`
+	Media          []createMediaItem    `json:"media"`
+	ExternalID     *string              `json:"external_id"`
+	Extensions     map[string]any       `json:"extensions"`
 }
 
 func serverDraftedBy(p *auth.Principal) *string {
@@ -303,15 +310,103 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 		req.Times.RecordedUTC = nowStr
 	}
 
+	// Acquire sorted per-upload locks before building media manifests / writing disk / starting DB tx.
+	var uploadIDs []string
+	seenUploadIDs := map[string]bool{}
+	for _, it := range req.Media {
+		if it.UploadID != nil && strings.TrimSpace(*it.UploadID) != "" {
+			uid := strings.TrimSpace(*it.UploadID)
+			if seenUploadIDs[uid] {
+				return archive.EntryManifest{}, archive.EntryState{}, "", false, fmt.Errorf("%w: duplicate upload_id %q", auth.ErrValidation, uid)
+			}
+			seenUploadIDs[uid] = true
+			uploadIDs = append(uploadIDs, uid)
+		}
+	}
+	sort.Strings(uploadIDs)
+	for _, uid := range uploadIDs {
+		unlock := s.locker.Lock("upload:" + uid)
+		defer unlock()
+	}
+
+	type uploadAttachPlan struct {
+		uploadID   string
+		stagingAbs string
+		origRel    string
+	}
+	var attachPlans []uploadAttachPlan
+
 	// Media IDs are always assigned by the server (SCHEMA.md §8 SM 4 / R4-P4).
 	mediaList := make([]archive.MediaManifest, len(req.Media))
-	copy(mediaList, req.Media)
-	for i := range mediaList {
+	for i, it := range req.Media {
 		mid, err := uuid.NewV7()
 		if err != nil {
 			return archive.EntryManifest{}, archive.EntryState{}, "", false, err
 		}
-		mediaList[i].ID = mid.String()
+		mm := it.MediaManifest
+		mm.ID = mid.String()
+		if it.UploadID != nil && strings.TrimSpace(*it.UploadID) != "" {
+			uid := strings.TrimSpace(*it.UploadID)
+			var filename, detectedMIME, relpath string
+			var expectedBytes int64
+			var shaVal sql.NullString
+			err := s.db.QueryRowContext(ctx,
+				`SELECT filename, detected_mime, expected_bytes, sha256, relpath
+				   FROM uploads
+				  WHERE id = ? AND archive_id = ? AND owner_user_id = ? AND status = 'complete'`,
+				uid, acc.ArchiveID, p.UserID,
+			).Scan(&filename, &detectedMIME, &expectedBytes, &shaVal, &relpath)
+			if errors.Is(err, sql.ErrNoRows) {
+				return archive.EntryManifest{}, archive.EntryState{}, "", false, auth.ErrNotFound
+			}
+			if err != nil {
+				return archive.EntryManifest{}, archive.EntryState{}, "", false, err
+			}
+			stagingAbs, err := archive.SafeJoinInside(s.cfg.DataDir, filepath.FromSlash(relpath))
+			if err != nil {
+				return archive.EntryManifest{}, archive.EntryState{}, "", false, auth.ErrNotFound
+			}
+			fi, err := os.Stat(stagingAbs)
+			if err != nil || fi.IsDir() || fi.Size() != expectedBytes {
+				return archive.EntryManifest{}, archive.EntryState{}, "", false, fmt.Errorf("%w: upload staging size mismatch", auth.ErrValidation)
+			}
+			ext := media.CleanExtension(filename)
+			if !media.AllowedUploadExtensions[ext] {
+				return archive.EntryManifest{}, archive.EntryState{}, "", false, fmt.Errorf("%w: disallowed upload extension %q", auth.ErrValidation, ext)
+			}
+			if ext != "age" {
+				if dm, dErr := media.DetectFile(stagingAbs); dErr == nil && dm != "" {
+					detectedMIME = dm
+				}
+				if _, ok := media.MatchesExtension(filename, detectedMIME); !ok {
+					return archive.EntryManifest{}, archive.EntryState{}, "", false, fmt.Errorf("%w: file bytes do not match extension %q", auth.ErrValidation, ext)
+				}
+			}
+			shaHex := shaVal.String
+			if shaHex == "" {
+				sumHex, err := archive.SHA256File(stagingAbs)
+				if err != nil {
+					return archive.EntryManifest{}, archive.EntryState{}, "", false, err
+				}
+				shaHex = sumHex
+			}
+			origRel := filepath.ToSlash(filepath.Join("media", mm.ID, "original."+ext))
+			if mm.Role == "" {
+				mm.Role = "primary"
+			}
+			mm.Origin = "local"
+			mm.ExternalRef = nil
+			mm.OriginalRelpath = &origRel
+			mm.Mime = media.DefaultMIMEForExt(ext, detectedMIME)
+			mm.Bytes = expectedBytes
+			mm.SHA256 = shaHex
+			attachPlans = append(attachPlans, uploadAttachPlan{
+				uploadID:   uid,
+				stagingAbs: stagingAbs,
+				origRel:    origRel,
+			})
+		}
+		mediaList[i] = mm
 	}
 
 	m := archive.EntryManifest{
@@ -347,12 +442,34 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 	if err != nil {
 		return archive.EntryManifest{}, archive.EntryState{}, "", false, err
 	}
+	type movedUploadFile struct {
+		stagingAbs string
+		destAbs    string
+	}
+	var movedFiles []movedUploadFile
 	committed := false
 	defer func() {
 		if !committed {
+			for i := len(movedFiles) - 1; i >= 0; i-- {
+				mv := movedFiles[i]
+				_ = os.Rename(mv.destAbs, mv.stagingAbs)
+			}
 			_ = archive.RemoveEntryDirAndEmptyYear(entryDir)
 		}
 	}()
+	for _, pl := range attachPlans {
+		destAbs, err := archive.SafeJoinInside(entryDir, filepath.FromSlash(pl.origRel))
+		if err != nil {
+			return archive.EntryManifest{}, archive.EntryState{}, "", false, err
+		}
+		if err := os.MkdirAll(filepath.Dir(destAbs), 0o755); err != nil {
+			return archive.EntryManifest{}, archive.EntryState{}, "", false, err
+		}
+		if err := os.Rename(pl.stagingAbs, destAbs); err != nil {
+			return archive.EntryManifest{}, archive.EntryState{}, "", false, fmt.Errorf("move staged upload %s: %w", pl.uploadID, err)
+		}
+		movedFiles = append(movedFiles, movedUploadFile{stagingAbs: pl.stagingAbs, destAbs: destAbs})
+	}
 	// Reload canonical entry.json so assigned ID / normalized fields match disk verbatim.
 	raw, err := os.ReadFile(filepath.Join(entryDir, "entry.json"))
 	if err != nil {
@@ -372,7 +489,23 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	for _, pl := range attachPlans {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE uploads SET status = 'attached', updated_utc = ? WHERE id = ? AND status = 'complete'`,
+			nowStr, pl.uploadID,
+		)
+		if err != nil {
+			return archive.EntryManifest{}, archive.EntryState{}, "", false, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return archive.EntryManifest{}, archive.EntryState{}, "", false, auth.ErrNotFound
+		}
+	}
+
 	if err := s.indexEntryInTx(ctx, tx, acc.ArchiveID, archDir, entryDir, m, st, shaHex, p.UserID, p.UserID); err != nil {
+		return archive.EntryManifest{}, archive.EntryState{}, "", false, err
+	}
+	if err := archive.EnqueueEntryJobsInTx(ctx, tx, m, st, shaHex, s.cfg.OTSEnabled, s.now().UTC()); err != nil {
 		return archive.EntryManifest{}, archive.EntryState{}, "", false, err
 	}
 	if deleteDraftID != "" {
@@ -683,6 +816,9 @@ func (s *Server) reviseEntryCore(
 	defer func() { _ = tx.Rollback() }()
 
 	if err := s.indexEntryInTx(ctx, tx, acc.ArchiveID, archDir, entryDir, next, st, newSHA, meta.OwnerUID, p.UserID); err != nil {
+		return archive.EntryManifest{}, err
+	}
+	if err := archive.EnqueueEntryJobsInTx(ctx, tx, next, st, newSHA, s.cfg.OTSEnabled, s.now().UTC()); err != nil {
 		return archive.EntryManifest{}, err
 	}
 	if narrowedFromWider {
@@ -1005,6 +1141,10 @@ func (s *Server) handleRestoreEntry(w http.ResponseWriter, r *http.Request, p *a
 		s.writeError(w, err)
 		return
 	}
+	if err := archive.EnqueueEntryJobsInTx(r.Context(), tx, m, st, meta.SHA256, s.cfg.OTSEnabled, s.now().UTC()); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		s.writeError(w, err)
 		return
@@ -1200,6 +1340,10 @@ func (s *Server) handleShareEntry(w http.ResponseWriter, r *http.Request, p *aut
 	}
 	defer func() { _ = tx.Rollback() }()
 	if err := s.indexEntryInTx(r.Context(), tx, acc.ArchiveID, archDir, destDir, copied, st, resultSHA, existingOwner, p.UserID); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if err := archive.EnqueueEntryJobsInTx(r.Context(), tx, copied, st, resultSHA, s.cfg.OTSEnabled, s.now().UTC()); err != nil {
 		s.writeError(w, err)
 		return
 	}

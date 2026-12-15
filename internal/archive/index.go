@@ -469,6 +469,20 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 		} else if encMode != "none" {
 			trText = nil
 		}
+		dur := med.DurationSec
+		width := med.Width
+		height := med.Height
+		if mst.Probe != nil {
+			if mst.Probe.DurationSec != nil {
+				dur = mst.Probe.DurationSec
+			}
+			if mst.Probe.Width != nil {
+				width = mst.Probe.Width
+			}
+			if mst.Probe.Height != nil {
+				height = mst.Probe.Height
+			}
+		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO media_assets (
 				id, entry_id, role, origin, external_ref, original_relpath,
@@ -479,7 +493,7 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 			med.ID, m.ID, medRole, medOrigin, med.ExternalRef, med.OriginalRelpath,
 			mst.ProxyRelpath, mst.Thumb400Relpath, mst.Thumb1080Relpath, mst.Transcript.WordsRelpath, mst.Transcript.VTTRelpath,
 			trStatus, mst.Transcript.Model, trText, med.Mime, med.Bytes, med.SHA256,
-			med.DurationSec, med.Width, med.Height, med.CaptureNote,
+			dur, width, height, med.CaptureNote,
 		); err != nil {
 			return fmt.Errorf("insert media_asset %s: %w", med.ID, err)
 		}

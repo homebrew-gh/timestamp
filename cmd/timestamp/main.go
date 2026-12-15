@@ -20,6 +20,7 @@ import (
 	"github.com/homebrew-gh/timestamp/internal/auth"
 	"github.com/homebrew-gh/timestamp/internal/config"
 	"github.com/homebrew-gh/timestamp/internal/db"
+	"github.com/homebrew-gh/timestamp/internal/secrets"
 	"golang.org/x/sys/unix"
 )
 
@@ -48,6 +49,8 @@ func main() {
 		os.Exit(runRestore(os.Args[2:]))
 	case "reclaim":
 		os.Exit(runReclaim(os.Args[2:]))
+	case "secrets":
+		os.Exit(runSecrets(os.Args[2:]))
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", os.Args[1])
 		usage()
@@ -69,6 +72,7 @@ Commands:
   reindex    Rebuild SQLite index tables from archive folders on disk
   backup     Write a VACUUM INTO SQLite backup copy to <data>/backups/
   restore    Restore timestamp.db from a backup snapshot and reconcile disk
+  secrets    Manage encryption keys (rotate-key)
   version    Print version`)
 }
 
@@ -85,10 +89,13 @@ func requireExistingDataDir(absData string) error {
 
 func runServe(args []string) int {
 	reordered := reorderFlagsFirst(args, map[string]bool{
-		"data":            true,
-		"listen":          true,
-		"public-url":      true,
-		"trusted-proxies": true,
+		"data":                   true,
+		"listen":                 true,
+		"public-url":             true,
+		"trusted-proxies":        true,
+		"transcribe-url":         true,
+		"ots-calendars":          true,
+		"outbound-allowed-hosts": true,
 	})
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
@@ -96,6 +103,12 @@ func runServe(args []string) int {
 	publicURL := fs.String("public-url", config.Default().PublicURL, "canonical public base URL for NIP-98 verification and cookies")
 	trustProxy := fs.Bool("trust-proxy", false, "trust X-Forwarded-For and X-Forwarded-Proto from --trusted-proxies")
 	trustedProxiesCSV := fs.String("trusted-proxies", "127.0.0.1/32,::1/128", "comma-separated proxy IPs/CIDRs trusted when --trust-proxy is enabled")
+	transcribeURL := fs.String("transcribe-url", os.Getenv("TRANSCRIBE_URL"), "OpenAI-compatible transcription URL")
+	transcribeLocal := fs.Bool("transcribe-local", os.Getenv("TRANSCRIBE_LOCAL") == "true", "treat transcription URL as local regardless of hostname")
+	allowRemoteTx := fs.Bool("allow-remote-transcription", os.Getenv("ALLOW_REMOTE_TRANSCRIPTION") == "true", "allow remote transcription for explicitly opted-in entries/archives")
+	otsEnabled := fs.Bool("ots", os.Getenv("OTS_ENABLED") == "true", "enable OpenTimestamps sealing/upgrading")
+	otsCalendarsCSV := fs.String("ots-calendars", os.Getenv("OTS_CALENDARS"), "comma-separated OTS calendar URLs")
+	allowedHostsCSV := fs.String("outbound-allowed-hosts", os.Getenv("OUTBOUND_ALLOWED_HOSTS"), "comma-separated hosts/CIDRs allowed for admin outbound integrations")
 	_ = fs.Parse(reordered)
 
 	absData, err := config.ResolveDataDir(*dataDir)
@@ -113,17 +126,25 @@ func runServe(args []string) int {
 			trustedList = append(trustedList, s)
 		}
 	}
-	cfg := config.Config{DataDir: absData, ListenAddr: *listen, PublicURL: *publicURL, TrustProxy: *trustProxy, TrustedProxies: trustedList}
+	cfg := config.Config{
+		DataDir:                  absData,
+		ListenAddr:               *listen,
+		PublicURL:                *publicURL,
+		TrustProxy:               *trustProxy,
+		TrustedProxies:           trustedList,
+		TranscribeURL:            strings.TrimSpace(*transcribeURL),
+		TranscribeLocal:          *transcribeLocal,
+		AllowRemoteTranscription: *allowRemoteTx,
+		OTSEnabled:               *otsEnabled,
+		OTSCalendars:             splitCSVList(*otsCalendarsCSV),
+		OutboundAllowedHosts:     splitCSVList(*allowedHostsCSV),
+	}
 	if err := config.EnsureLayout(cfg.DataDir); err != nil {
 		fmt.Fprintf(os.Stderr, "layout error: %v\n", err)
 		return 1
 	}
 	if err := config.CheckSingleFilesystem(cfg.DataDir); err != nil {
 		fmt.Fprintf(os.Stderr, "filesystem check failed: %v\n", err)
-		return 1
-	}
-	if _, err := config.EnsureServerKey(cfg.DataDir); err != nil {
-		fmt.Fprintf(os.Stderr, "server key error: %v\n", err)
 		return 1
 	}
 
@@ -152,6 +173,8 @@ func runServe(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	handler.StartWorker(ctx)
 
 	// Wall-clock backup: check immediately at startup, then hourly if >24h old (keep 14).
 	if p, ran, bErr := db.BackupIfStale(ctx, sqlDB, cfg.BackupsDir(), time.Now().UTC(), 24*time.Hour, 14); bErr != nil {
@@ -220,16 +243,16 @@ func runBootstrap(args []string) int {
 		fmt.Fprintf(os.Stderr, "filesystem check failed: %v\n", err)
 		return 1
 	}
-	if _, err := config.EnsureServerKey(cfg.DataDir); err != nil {
-		fmt.Fprintf(os.Stderr, "server key error: %v\n", err)
-		return 1
-	}
 	sqlDB, err := db.Open(cfg.DBPath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "db error: %v\n", err)
 		return 1
 	}
 	defer sqlDB.Close()
+	if _, _, err := secrets.RecoverAndLoadKeys(cfg.DataDir, sqlDB); err != nil {
+		fmt.Fprintf(os.Stderr, "server key error: %v\n", err)
+		return 1
+	}
 
 	authSvc := auth.NewService(sqlDB)
 	sess, err := authSvc.BootstrapAdmin(context.Background(), *username, *display, *email, *password, *npub)
@@ -286,16 +309,19 @@ func runCheck(args []string) int {
 		fmt.Fprintf(os.Stderr, "filesystem check failed: %v\n", err)
 		return 1
 	}
-	if _, err := config.EnsureServerKey(*dataDir); err != nil {
-		fmt.Fprintf(os.Stderr, "server key error: %v\n", err)
-		return 1
-	}
 	cfg := config.Config{DataDir: absData}
 
 	sqlDB, err := db.Open(cfg.DBPath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "db error: %v\n", err)
 		return 1
+	}
+	if _, rep, err := secrets.RecoverAndLoadKeys(*dataDir, sqlDB); err != nil {
+		_ = sqlDB.Close()
+		fmt.Fprintf(os.Stderr, "server key error: %v\n", err)
+		return 1
+	} else if rep.Warning != "" {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", rep.Warning)
 	}
 	_ = sqlDB.Close()
 	fmt.Printf("ok: %s verified (single filesystem, server.key, schema v0.1)\n", *dataDir)
@@ -340,6 +366,12 @@ func runReindex(args []string) int {
 		return 1
 	}
 	defer sqlDB.Close()
+	if _, rep, err := secrets.RecoverAndLoadKeys(*dataDir, sqlDB); err != nil {
+		fmt.Fprintf(os.Stderr, "server key error: %v\n", err)
+		return 1
+	} else if rep.Warning != "" {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", rep.Warning)
+	}
 
 	rep, err := archive.Reindex(context.Background(), *dataDir, sqlDB)
 	if err != nil {
@@ -500,6 +532,12 @@ func runReclaim(args []string) int {
 		return 1
 	}
 	defer sqlDB.Close()
+	if _, rep, err := secrets.RecoverAndLoadKeys(cfg.DataDir, sqlDB); err != nil {
+		fmt.Fprintf(os.Stderr, "server key error: %v\n", err)
+		return 1
+	} else if rep.Warning != "" {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", rep.Warning)
+	}
 
 	authSvc := auth.NewService(sqlDB)
 	u, err := authSvc.ReclaimUser(context.Background(), *username, *password, *npub, *grantAdmin, *allowEnable)
@@ -560,6 +598,12 @@ func runRestore(args []string) int {
 		return 1
 	}
 	defer sqlDB.Close()
+	if _, rep, err := secrets.RecoverAndLoadKeys(*dataDir, sqlDB); err != nil {
+		fmt.Fprintf(os.Stderr, "server key error: %v\n", err)
+		return 1
+	} else if rep.Warning != "" {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", rep.Warning)
+	}
 
 	// Must-Fix B5: run full disk->DB reindex and rotate sync_epoch so post-backup entities,
 	// hard deletes, soft deletes, and sync cursors are all reconciled accurately.
@@ -577,4 +621,83 @@ func runRestore(args []string) int {
 	}
 	fmt.Printf("restored %s -> %s (%d entries, %d entities, %d shared events)\n", backupPath, cfg.DBPath(), rep.Entries, rep.Entities, rep.SharedEvents)
 	return 0
+}
+
+func runSecrets(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: timestamp secrets rotate-key [--data <dir>]")
+		return 2
+	}
+	sub := ""
+	rest := make([]string, 0, len(args))
+	if !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		rest = args[1:]
+	} else {
+		rest = args
+	}
+
+	reordered := reorderFlagsFirst(rest, map[string]bool{"data": true})
+	fs := flag.NewFlagSet("secrets", flag.ExitOnError)
+	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
+	_ = fs.Parse(reordered)
+
+	if sub == "" && fs.NArg() > 0 {
+		sub = fs.Arg(0)
+	}
+	if sub != "rotate-key" {
+		fmt.Fprintf(os.Stderr, "unknown secrets subcommand %q (usage: timestamp secrets rotate-key --data <dir>)\n", sub)
+		return 2
+	}
+
+	absData, err := config.ResolveDataDir(*dataDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "data dir error: %v\n", err)
+		return 1
+	}
+	if err := requireExistingDataDir(absData); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	secretsDir := filepath.Join(absData, "secrets")
+	fi, err := os.Stat(secretsDir)
+	if err != nil || !fi.IsDir() {
+		fmt.Fprintf(os.Stderr, "secrets directory %q does not exist\n", secretsDir)
+		return 1
+	}
+	dataLock, err := archive.AcquireDataDirLock(absData, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lock error: %v\n", err)
+		return 1
+	}
+	defer dataLock.Release()
+
+	cfg := config.Config{DataDir: absData}
+	if _, err := os.Stat(cfg.DBPath()); err != nil {
+		fmt.Fprintf(os.Stderr, "database %q does not exist: %v\n", cfg.DBPath(), err)
+		return 1
+	}
+	sqlDB, err := db.Open(cfg.DBPath())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "db error: %v\n", err)
+		return 1
+	}
+	defer sqlDB.Close()
+
+	if err := secrets.RotateKey(absData, sqlDB); err != nil {
+		fmt.Fprintf(os.Stderr, "rotate-key failed: %v\n", err)
+		return 1
+	}
+	fmt.Printf("ok: rotated server.key in %s\n", absData)
+	return 0
+}
+
+func splitCSVList(raw string) []string {
+	var out []string
+	for _, item := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(item); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }

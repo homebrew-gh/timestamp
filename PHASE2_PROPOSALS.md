@@ -256,3 +256,18 @@ Every Phase 2 outbound HTTP client (`rss`, `openmeteo`, `citadelwire`, `TRANSCRI
 - **Proposed fixes (awaiting user authorization):**
   - **Option A (Recommended — matches `SCHEMA.md` §8 & `inv_p2_secrets_test.go`):** Keep `/api/v1/admin/credentials*` gated by human admin session auth without step-up, and update `TestInvAuthR4AdminCredentialRoutesNeedOwnStepUp` so `INVARIANTS.md` rule 14 continues to guard *account* credential/role admin routes (`/api/v1/admin/users/...`) while listing `GET/POST/PUT/DELETE /api/v1/admin/credentials*` (external integration secrets, not user sign-in credentials) outside the R4 step-up requirement (or checking non-admin `403`/token `401` only).
   - **Option B:** Require R4 step-up (`s.verifyStepUp`) on `POST/PUT/DELETE /api/v1/admin/credentials*`, exclude read-only `GET /api/v1/admin/credentials` in `inv_auth_r4_stepup_test.go`, and update `TestInvP2SecCredentialsEncryptedAndBoundToRow` + `inv_auth_routes_test.go` (`ctrlSkip: true`) to supply `current_password` step-up.
+
+---
+
+## 9. Protected Test File Edits (Phase 2 Route & Matrix Tables)
+
+Recorded per `PHASE2_PROPOSALS_REVIEW.md` (P2-R3) so every change to an `inv_*_test.go` file in Phase 2 is documented and auditable:
+
+1. **`internal/api/inv_auth_routes_test.go` (`invAuthRouteTable`):**
+   - Appended route-class entries for all new Phase 2 endpoints: `POST /api/v1/auth/password-reset`, `POST /api/v1/auth/password-reset/confirm`, `POST /api/v1/auth/email-verify/confirm` (`invAuthClassPublic`); `GET/POST/PUT/DELETE /api/v1/me/notifications/channels*` and `/test` (`invAuthClassHuman`); `GET/POST/PUT/DELETE /api/v1/admin/credentials*` (`invAuthClassHuman`); `GET/PUT /api/v1/archives/{slug}/world/adapters` (`invAuthClassRead` / `invAuthClassWrite`); `POST/HEAD/PATCH/DELETE /api/v1/archives/{slug}/uploads*` (`invAuthClassWrite`); and `GET /api/v1/media/{mediaId}/original|proxy|thumb|words.json|captions.vtt` (`invAuthClassRead`).
+2. **`internal/api/inv_priv_sweep_test.go` (`invPrivExcludedRoutes`):**
+   - Classified non-record/account/admin/staging routes (`password-reset*`, `email-verify/confirm`, `me/notifications/channels*`, `admin/credentials*`, `world/adapters`) and noted `uploads*` and `media/{mediaId}/*` as covered for `hidden == missing` parity by `TestInvP2UpWhoMayTouchAnUpload` and `TestInvP2MediaHiddenEqualsMissing`.
+3. **`internal/api/inv_store_r4_inject_test.go` (`invStoreR4InjectTables`, `invStoreR4Ops`, `covered`, `dbOnly`):**
+   - Added `"world_adapters"` to `invStoreR4InjectTables`, added `world-adapters-put` (`must: ["world_adapters"]`) to `invStoreR4Ops()` and `covered` to verify SQLite failure injection rolls back `archive.json` cleanly, and listed `POST/PATCH/DELETE /api/v1/archives/{slug}/uploads*` in `dbOnly` (staging files live in `staging/uploads/`, never `archives/`).
+4. **`internal/api/inv_auth_r4_stepup_test.go` (`invAuthR4StepUpExempt`, `TestInvAuthR4StepUpExemptRoutesStayAdminOnly`):**
+   - Updated during §8 review (Option A) to exempt the four `/api/v1/admin/credentials*` routes from R4 step-up while verifying they reject non-admin members and minted tokens.

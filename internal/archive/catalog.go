@@ -85,6 +85,35 @@ func UpdateArchiveMemberOnDisk(locker *EntryLocker, archiveDir, username, role s
 	return WriteFileAtomic(path, out, 0o644)
 }
 
+// UpdateArchiveAdaptersPreservingUnknown writes world_adapters to archive.json while
+// retaining unknown fields at top-level and inside kept adapters/members.
+func UpdateArchiveAdaptersPreservingUnknown(archiveDir string, adapters []WorldAdapterManifest) error {
+	path := filepath.Join(archiveDir, "archive.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var m ArchiveManifest
+	if pc, _ := ParseCatalogJSON(raw, &m); pc != ParseCaseValid {
+		return fmt.Errorf("%w: archive.json", ErrReadOnlyCatalog)
+	}
+	var curRaw map[string]any
+	_ = DecodeJSONUseNumber(raw, &curRaw)
+
+	m.WorldAdapters = adapters
+	if m.WorldAdapters == nil {
+		m.WorldAdapters = []WorldAdapterManifest{}
+	}
+	out, err := mergeStructOverRaw(curRaw, m, nil, nil, map[string][]string{
+		"members":        {"username"},
+		"world_adapters": {"adapter"},
+	})
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(path, out, 0o644)
+}
+
 func readEntitiesFile(path string) (EntitiesFile, error) {
 	ef, _, err := readEntitiesFileWithRaw(path)
 	return ef, err

@@ -88,6 +88,15 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"POST /api/v1/auth/login", "password login", invAuthClassPublic, func(*invAuthFixture) (string, any) {
 		return "/api/v1/auth/login", map[string]any{"identifier": "nobody", "password": "x"}
 	}, false},
+	{"POST /api/v1/auth/password-reset", "password reset request", invAuthClassPublic, func(*invAuthFixture) (string, any) {
+		return "/api/v1/auth/password-reset", map[string]any{"email": "nobody@example.invalid"}
+	}, false},
+	{"POST /api/v1/auth/password-reset/confirm", "password reset confirm", invAuthClassPublic, func(*invAuthFixture) (string, any) {
+		return "/api/v1/auth/password-reset/confirm", map[string]any{"token": "nonexistent", "new_password": "new-password-1234"}
+	}, false},
+	{"POST /api/v1/auth/email-verify/confirm", "email verify confirm", invAuthClassPublic, func(*invAuthFixture) (string, any) {
+		return "/api/v1/auth/email-verify/confirm", map[string]any{"token": "nonexistent"}
+	}, false},
 	{"POST /api/v1/invitations/accept", "accept email invite as caller", invAuthClassAccept, func(fx *invAuthFixture) (string, any) {
 		return "/api/v1/invitations/accept", map[string]any{"token": fx.inviteToken}
 	}, false},
@@ -96,6 +105,15 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"PATCH /api/v1/me/profile", "patch display name", invAuthClassHuman, func(*invAuthFixture) (string, any) {
 		return "/api/v1/me/profile", map[string]any{"display_name": "pwned"}
 	}, false},
+	{"GET /api/v1/me/notifications/channels", "list notification channels", invAuthClassHuman, invAuthP("/api/v1/me/notifications/channels"), false},
+	{"POST /api/v1/me/notifications/channels", "create notification channel", invAuthClassHuman, func(*invAuthFixture) (string, any) {
+		return "/api/v1/me/notifications/channels", map[string]any{"kind": "webhook", "label": "x", "url": "https://example.invalid/hook"}
+	}, false},
+	{"PUT /api/v1/me/notifications/channels/{id}", "update notification channel", invAuthClassHuman, func(*invAuthFixture) (string, any) {
+		return "/api/v1/me/notifications/channels/nonexistent", map[string]any{"label": "y"}
+	}, false},
+	{"DELETE /api/v1/me/notifications/channels/{id}", "delete notification channel", invAuthClassHuman, invAuthP("/api/v1/me/notifications/channels/nonexistent"), false},
+	{"POST /api/v1/me/notifications/channels/{id}/test", "test notification channel", invAuthClassHuman, invAuthP("/api/v1/me/notifications/channels/nonexistent/test"), false},
 	{"GET /api/v1/me/nostr-keys", "list keys", invAuthClassHuman, invAuthP("/api/v1/me/nostr-keys"), false},
 	{"GET /api/v1/me/devices", "list trusted devices", invAuthClassHuman, invAuthP("/api/v1/me/devices"), false},
 	{"DELETE /api/v1/me/devices/{id}", "revoke trusted device", invAuthClassHuman, invAuthP("/api/v1/me/devices/nonexistent"), false},
@@ -118,6 +136,14 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"POST /api/v1/admin/users/{id}/nostr-keys", "admin attach key", invAuthClassHuman, func(fx *invAuthFixture) (string, any) {
 		return "/api/v1/admin/users/nonexistent/nostr-keys", map[string]any{"npub": fx.foreignPK}
 	}, true},
+	{"GET /api/v1/admin/credentials", "list credentials", invAuthClassHuman, invAuthP("/api/v1/admin/credentials"), false},
+	{"POST /api/v1/admin/credentials", "create credential", invAuthClassHuman, func(*invAuthFixture) (string, any) {
+		return "/api/v1/admin/credentials", map[string]any{"kind": "transcription", "label": "x", "secret": "s"}
+	}, false},
+	{"PUT /api/v1/admin/credentials/{id}", "update credential", invAuthClassHuman, func(*invAuthFixture) (string, any) {
+		return "/api/v1/admin/credentials/nonexistent", map[string]any{"secret": "s2"}
+	}, false},
+	{"DELETE /api/v1/admin/credentials/{id}", "delete credential", invAuthClassHuman, invAuthP("/api/v1/admin/credentials/nonexistent"), false},
 
 	{"GET /api/v1/archives", "list archives", invAuthClassRead, invAuthP("/api/v1/archives"), false},
 	{"POST /api/v1/archives", "create archive", invAuthClassCreateArch, func(fx *invAuthFixture) (string, any) {
@@ -216,6 +242,19 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"GET /api/v1/archives/{slug}/timeline/wall", "wall", invAuthClassRead, invAuthP(invAuthF + "/timeline/wall"), false},
 	{"GET /api/v1/archives/{slug}/timeline/dial", "dial", invAuthClassRead, invAuthP(invAuthF + "/timeline/dial?year=2026"), false},
 	{"GET /api/v1/archives/{slug}/world/{date}", "world day", invAuthClassRead, invAuthP(invAuthF + "/world/2026-12-03"), false},
+	{"GET /api/v1/archives/{slug}/world/adapters", "list world adapters", invAuthClassRead, invAuthP(invAuthF + "/world/adapters"), false},
+	{"PUT /api/v1/archives/{slug}/world/adapters", "put world adapters", invAuthClassWrite, func(*invAuthFixture) (string, any) {
+		return invAuthF + "/world/adapters", map[string]any{"adapters": []any{}}
+	}, false},
+	{"POST /api/v1/archives/{slug}/uploads", "create upload", invAuthClassWrite, invAuthP(invAuthF + "/uploads"), false},
+	{"HEAD /api/v1/archives/{slug}/uploads/{uploadId}", "head upload", invAuthClassWrite, invAuthP(invAuthF + "/uploads/nonexistent"), false},
+	{"PATCH /api/v1/archives/{slug}/uploads/{uploadId}", "patch upload", invAuthClassWrite, invAuthP(invAuthF + "/uploads/nonexistent"), false},
+	{"DELETE /api/v1/archives/{slug}/uploads/{uploadId}", "delete upload", invAuthClassWrite, invAuthP(invAuthF + "/uploads/nonexistent"), false},
+	{"GET /api/v1/media/{mediaId}/original", "media original", invAuthClassRead, invAuthP("/api/v1/media/nonexistent/original"), false},
+	{"GET /api/v1/media/{mediaId}/proxy", "media proxy", invAuthClassRead, invAuthP("/api/v1/media/nonexistent/proxy"), false},
+	{"GET /api/v1/media/{mediaId}/thumb", "media thumb", invAuthClassRead, invAuthP("/api/v1/media/nonexistent/thumb"), false},
+	{"GET /api/v1/media/{mediaId}/words.json", "media words", invAuthClassRead, invAuthP("/api/v1/media/nonexistent/words.json"), false},
+	{"GET /api/v1/media/{mediaId}/captions.vtt", "media captions", invAuthClassRead, invAuthP("/api/v1/media/nonexistent/captions.vtt"), false},
 
 	// Destructive rows last.
 	{"POST /api/v1/archives/{slug}/drafts/{id}/done", "draft done", invAuthClassWrite, func(fx *invAuthFixture) (string, any) {

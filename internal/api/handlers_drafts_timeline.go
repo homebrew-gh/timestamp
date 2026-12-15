@@ -29,6 +29,36 @@ func draftEffectiveVisibility(contentJSON string, targetVis sql.NullString) stri
 	return "private"
 }
 
+func collectDraftUploadIDsJSON(explicit []string, content json.RawMessage) string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	for _, id := range explicit {
+		add(id)
+	}
+	var parsed struct {
+		Media []struct {
+			UploadID string `json:"upload_id"`
+		} `json:"media"`
+	}
+	if len(content) > 0 && json.Unmarshal(content, &parsed) == nil {
+		for _, m := range parsed.Media {
+			add(m.UploadID)
+		}
+	}
+	if out == nil {
+		return "[]"
+	}
+	b, _ := json.Marshal(out)
+	return string(b)
+}
+
 func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
 	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
 	if err != nil {
@@ -118,6 +148,7 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request, p *au
 		BaseRevision     *int            `json:"base_revision"`
 		Content          json.RawMessage `json:"content"`
 		ContentEncrypted bool            `json:"content_encrypted"`
+		UploadIDs        []string        `json:"upload_ids"`
 		DraftedBy        *string         `json:"drafted_by"`
 		Note             *string         `json:"note"`
 	}
@@ -167,11 +198,12 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request, p *au
 		tokID = &p.TokenID
 	}
 
+	uploadIDsJSON := collectDraftUploadIDsJSON(req.UploadIDs, req.Content)
 	if _, err := s.db.ExecContext(r.Context(),
-		`INSERT INTO drafts (id, user_id, archive_id, record_type, target_id, base_revision, content_json, content_encrypted, drafted_by, drafted_by_token_id, note, created_utc, updated_utc)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO drafts (id, user_id, archive_id, record_type, target_id, base_revision, content_json, content_encrypted, upload_ids_json, drafted_by, drafted_by_token_id, note, created_utc, updated_utc)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id.String(), p.UserID, acc.ArchiveID, req.RecordType, req.TargetID, req.BaseRevision,
-		string(req.Content), encInt, serverDraftedBy(p), tokID, req.Note, nowStr, nowStr,
+		string(req.Content), encInt, uploadIDsJSON, serverDraftedBy(p), tokID, req.Note, nowStr, nowStr,
 	); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			s.writeError(w, fmt.Errorf("%w: an open draft already exists for this record", auth.ErrConflict))
@@ -199,8 +231,9 @@ func (s *Server) handleUpdateDraft(w http.ResponseWriter, r *http.Request, p *au
 		return
 	}
 	var req struct {
-		Content json.RawMessage `json:"content"`
-		Note    *string         `json:"note"`
+		Content   json.RawMessage `json:"content"`
+		UploadIDs []string        `json:"upload_ids"`
+		Note      *string         `json:"note"`
 	}
 	if err := decodeJSON(body, &req); err != nil {
 		s.writeError(w, err)
@@ -234,10 +267,11 @@ func (s *Server) handleUpdateDraft(w http.ResponseWriter, r *http.Request, p *au
 	}
 
 	nowStr := s.now().Format(time.RFC3339)
+	uploadIDsJSON := collectDraftUploadIDsJSON(req.UploadIDs, req.Content)
 	res, err := s.db.ExecContext(r.Context(),
-		`UPDATE drafts SET content_json = ?, note = COALESCE(?, note), updated_utc = ?
+		`UPDATE drafts SET content_json = ?, upload_ids_json = ?, note = COALESCE(?, note), updated_utc = ?
 		  WHERE id = ? AND user_id = ? AND archive_id = ?`,
-		string(req.Content), req.Note, nowStr, draftID, p.UserID, acc.ArchiveID,
+		string(req.Content), uploadIDsJSON, req.Note, nowStr, draftID, p.UserID, acc.ArchiveID,
 	)
 	if err != nil {
 		s.writeError(w, err)

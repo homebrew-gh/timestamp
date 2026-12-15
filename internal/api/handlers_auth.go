@@ -434,10 +434,14 @@ func (s *Server) handlePatchProfile(w http.ResponseWriter, r *http.Request, p *a
 		patch.StepUpPreVerified = true
 	}
 	patch.KeepTrustedDevice = p.TrustedDeviceID
+	patch.AllowEmailVerification = s.currentMailer() != nil
 	u, err := s.auth.UpdateProfile(r.Context(), p.UserID, p.TokenID, p.TokenKind, p.SignedInWithPubkey, s.ExpectedRequestURL(r), r.Method, patch)
 	if err != nil {
 		s.writeError(w, err)
 		return
+	}
+	if u.PendingEmail != nil && *u.PendingEmail != "" {
+		_ = s.sendEmailVerificationLink(r.Context(), u.ID, *u.PendingEmail)
 	}
 	s.writeJSON(w, http.StatusOK, u)
 }

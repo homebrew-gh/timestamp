@@ -14,12 +14,27 @@ const ServerKeySize = 32
 
 // Config holds server and archive runtime configuration.
 type Config struct {
-	DataDir            string
-	ListenAddr         string
-	PublicURL          string
-	TrustProxy         bool
-	TrustedProxies     []string
-	DefaultArchiveSlug string
+	DataDir                  string
+	ListenAddr               string
+	PublicURL                string
+	TrustProxy               bool
+	TrustedProxies           []string
+	DefaultArchiveSlug       string
+	TranscribeURL            string
+	TranscribeLocal          bool
+	AllowRemoteTranscription bool
+	OTSEnabled               bool
+	OTSCalendars             []string
+	OutboundAllowedHosts     []string
+	SMTPHost                 string
+	SMTPPort                 int
+	SMTPUser                 string
+	SMTPPass                 string
+	SMTPFrom                 string
+	UploadMaxBytes           int64
+	UploadQuotaCount         int
+	UploadQuotaBytes         int64
+	UploadFreeSpaceFloor     int64
 }
 
 // Default returns a Config initialized with sensible defaults.
@@ -54,6 +69,9 @@ func (c Config) BackupsDir() string { return filepath.Join(c.DataDir, "backups")
 // StagingWorldDir returns the temporary capture directory for world adapters.
 func (c Config) StagingWorldDir() string { return filepath.Join(c.DataDir, "staging", "world") }
 
+// StagingUploadsDir returns the temporary tus upload directory (mode 0700).
+func (c Config) StagingUploadsDir() string { return filepath.Join(c.DataDir, "staging", "uploads") }
+
 // SecretsDir returns the directory containing server secrets.
 func (c Config) SecretsDir() string { return filepath.Join(c.DataDir, "secrets") }
 
@@ -70,6 +88,7 @@ func EnsureLayout(dataDir string) error {
 		{filepath.Join(dataDir, "archives"), 0o755},
 		{filepath.Join(dataDir, "backups"), 0o755},
 		{filepath.Join(dataDir, "staging", "world"), 0o755},
+		{filepath.Join(dataDir, "staging", "uploads"), 0o700},
 		{filepath.Join(dataDir, "secrets"), 0o700},
 	}
 	for _, d := range dirs {

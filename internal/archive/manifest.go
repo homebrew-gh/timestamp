@@ -145,18 +145,26 @@ type MediaManifest struct {
 
 // EntryState represents derived, rewritable entry.state.json (SCHEMA.md §3).
 type EntryState struct {
-	EntryID     string                `json:"entry_id"`
-	ForRevision int                   `json:"for_revision"`
-	Media       map[string]MediaState `json:"media"`
-	OTS         OTSState              `json:"ots"`
-	WorldPins   []WorldPin            `json:"world_pins"`
-	DeletedUTC  *string               `json:"deleted_utc,omitempty"`
+	EntryID                  string                `json:"entry_id"`
+	ForRevision              int                   `json:"for_revision"`
+	AllowRemoteTranscription *bool                 `json:"allow_remote_transcription,omitempty"`
+	Media                    map[string]MediaState `json:"media"`
+	OTS                      OTSState              `json:"ots"`
+	WorldPins                []WorldPin            `json:"world_pins"`
+	DeletedUTC               *string               `json:"deleted_utc,omitempty"`
+}
+
+type MediaProbe struct {
+	DurationSec *float64 `json:"duration_sec,omitempty"`
+	Width       *int     `json:"width,omitempty"`
+	Height      *int     `json:"height,omitempty"`
 }
 
 type MediaState struct {
 	ProxyRelpath     *string         `json:"proxy_relpath"`
 	Thumb400Relpath  *string         `json:"thumb_400_relpath"`
 	Thumb1080Relpath *string         `json:"thumb_1080_relpath"`
+	Probe            *MediaProbe     `json:"probe,omitempty"`
 	Transcript       TranscriptState `json:"transcript"`
 }
 
@@ -185,14 +193,15 @@ type WorldPin struct {
 
 // ArchiveManifest represents archive.json (SCHEMA.md §1, §4).
 type ArchiveManifest struct {
-	ID                  string                 `json:"id"`
-	Slug                string                 `json:"slug"`
-	Title               string                 `json:"title"`
-	Kind                string                 `json:"kind"`
-	WorldContextEnabled bool                   `json:"world_context_enabled"`
-	CreatedUTC          string                 `json:"created_utc"`
-	Members             []ArchiveMember        `json:"members"`
-	WorldAdapters       []WorldAdapterManifest `json:"world_adapters"`
+	ID                       string                 `json:"id"`
+	Slug                     string                 `json:"slug"`
+	Title                    string                 `json:"title"`
+	Kind                     string                 `json:"kind"`
+	WorldContextEnabled      bool                   `json:"world_context_enabled"`
+	AllowRemoteTranscription bool                   `json:"allow_remote_transcription,omitempty"`
+	CreatedUTC               string                 `json:"created_utc"`
+	Members                  []ArchiveMember        `json:"members"`
+	WorldAdapters            []WorldAdapterManifest `json:"world_adapters"`
 }
 
 type ArchiveMember struct {
