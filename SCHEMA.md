@@ -1259,7 +1259,7 @@ TimeStamp is the reference implementation of the suite's interop contract (homeb
 - `GET  /api/v1/peer-cards?refs=<ref>,<ref>` — TimeStamp fetches cards from other apps on the caller's behalf, using the `peer_app` token the caller granted it in that app (stored in `credentials`, kind `peer_app`). Peer app addresses come from Start9 dependencies or environment variables. An app that is down or refuses shows as a plain reference, never as an error page.
 
 ### Media Upload & Multi-Client Streaming
-- `POST/PATCH/HEAD /api/v1/archives/{slug}/uploads` — `tus` resumable upload endpoint (`tus/tusd`) for mobile and large video files
+- `POST /api/v1/archives/{slug}/uploads` and `HEAD/PATCH/DELETE /api/v1/archives/{slug}/uploads/{uploadId}` — `tus` 1.0.0 resumable uploads for mobile and large video files (§10.3). An entry or draft attaches one with a media item `{ "upload_id": "…", "role": "primary" }` in place of the file fields; the server fills in `id`, `origin: "local"`, `original_relpath`, `mime`, `bytes` and `sha256`
 - `GET  /api/v1/media/{mediaId}/original` — exact master recording (with `Accept-Ranges: bytes`)
 - `GET  /api/v1/media/{mediaId}/proxy` — transcoded H.264/AAC MP4 or Opus audio with **HTTP Range (`206 Partial Content`)** for web, Apple TV, and Roku
 - `GET  /api/v1/media/{mediaId}/thumb?w=400|1080` — server-resized JPEG/WebP thumbnail
@@ -1274,9 +1274,16 @@ TimeStamp is the reference implementation of the suite's interop contract (homeb
 - `GET  /api/v1/archives/{slug}/export/gedcom` — standard GEDCOM 5.5.1/7.0 family tree export
 - `POST /api/v1/archives/{slug}/export/folder` — builds a self-contained plain-folder archive of what the caller may export (§6, Who can export what), copying in Immich/NAS/Drive originals and checking their hashes. Optional `{ "encrypt_for_offline_backup": true }` encrypts to the caller's `users.backup_age_recipient` (`age1…` public key; never accepts or queues passphrases in `jobs`)
 
+### Server credentials
+- `GET /api/v1/admin/credentials` — server-wide credentials (`owner_user_id` NULL): `{"credentials":[{id, kind, label, archive_id, adapter, created_utc, last_used_utc, needs_reentry}]}`. Never the secret, any part of it, or its length (§10.1)
+- `POST /api/v1/admin/credentials` — `{kind, label, secret, archive_id?, adapter?}` → `201` with the same fields as the list
+- `PUT /api/v1/admin/credentials/{id}` — `{secret}` re-enters the secret (clears `needs_reentry`) → `200`
+- `DELETE /api/v1/admin/credentials/{id}` → `204`
+- All four need an admin session (`invAuthClassAdmin`); another user's or a missing ID is `404`.
+
 ### Notifications
 - `GET  /api/v1/me/notifications/channels` — list the caller's channels and their status
-- `POST /api/v1/me/notifications/channels` — add a channel (`email | nostr_dm | shoutrrr | webhook`); sends a test message
+- `POST /api/v1/me/notifications/channels` — add a channel: `{ "kind": "email" | "nostr_dm" | "shoutrrr" | "webhook", "label", "config": { "address" } | { "npub", "relays" } | { "url" }, "events": [...] }`; sends a test message. A shoutrrr URL outside §10.4's list is `400`
 - `POST /api/v1/me/notifications/channels/{id}/verify` — confirm the test code (also used for the yearly re-confirmation; refreshes `verified_utc`)
 - `GET  /api/v1/notifications/nostr-sender` — the server's `npub`, for the person to follow during `nostr_dm` setup
 - `POST /api/v1/me/notifications/channels/{id}/test` — send another test
@@ -1320,3 +1327,165 @@ TimeStamp is the reference implementation of the suite's interop contract (homeb
   4. Hard deletion is never available over MCP.
   5. A token can never do more than its owner: the same edit rules apply (§2, Who can edit), on top of the token's own scopes.
   6. Text inside records (transcripts, imported letters, invoices) is data, not instructions. Tool results mark it as such, and nothing an agent reads can widen what its token allows.
+
+---
+
+## 10. Phase 2 mechanisms (normative)
+
+These are the mechanisms Phase 2 adds, agreed in `PHASE2_PROPOSALS.md` and `PHASE2_PROPOSALS_REVIEW.md`. Build them exactly as written here; a change goes through a `*_PROPOSALS.md` first. Where this section and those files differ, this section wins.
+
+### 10.1 Stored secrets
+
+- **Keys.** `secrets/server.key` is 32 random bytes (`0600`). It is never used directly. HKDF-SHA256 with no salt derives:
+  - `enc_key` = 32 bytes, info `"timestamp:secrets:v1:aead"`;
+  - `kid` = the first 8 bytes, info `"timestamp:secrets:v1:kid"`.
+- **Cipher.** XChaCha20-Poly1305, a fresh 24-byte nonce from `crypto/rand` for every write.
+- **`credentials.secret_encrypted`** is `0x01 ‖ kid (8) ‖ nonce (24) ‖ ciphertext+tag`.
+- **`notification_channels.config_json`** is the whole channel config encrypted, stored as `{"v":1,"alg":"xchacha20-poly1305","kid":"<16 lowercase hex>","ct":"<std base64 of nonce ‖ ciphertext+tag>"}`.
+- **Associated data** binds each secret to its row, NUL-separated, NULL written as empty:
+  - credentials: `"credentials:v1" \0 id \0 owner_user_id \0 archive_id \0 kind \0 adapter`;
+  - channels: `"notification_channels:v1" \0 id \0 user_id \0 kind`.
+
+  Changing any of those columns re-encrypts the row in the same transaction. A secret copied into another row fails to decrypt.
+- **A row that can't be decrypted** (wrong or missing key, moved blob, bad envelope) is never an error page and never stops startup. The API shows it with `"needs_reentry": true` until it is entered again; the feature that needs it reports a fixed message (§10.4). If any row can't be decrypted at startup, the server adds one startup warning: `"<n> credentials and <m> notification channels cannot be decrypted with the current server.key"`.
+- **Never shown.** No response, log line, error message, `jobs.payload_json`, `archive.json` or export holds a decrypted secret or any part of one. `export_bundle` never includes `secrets/`, `credentials` or `notification_channels`. The nightly database copy keeps the rows encrypted.
+- **Rotation** is offline only: `timestamp secrets rotate-key --data <dir>`, holding the data-dir lock (a running server makes it refuse, as every CLI command does).
+  1. Write a new key to `secrets/server.key.next`; fsync the file and `secrets/`.
+  2. In one transaction, decrypt every row with the current key and re-encrypt it with the new one; commit.
+  3. Rename `server.key` → `server.key.prev`, fsync `secrets/`; rename `server.key.next` → `server.key`, fsync `secrets/`.
+  4. Leave `server.key.prev` for the next clean start to delete.
+- **Startup after a crash.** Startup derives a `kid` for each of `server.key`, `server.key.next` and `server.key.prev` that exists, and decrypts each row with the key its `kid` names. Then:
+  - if `server.key.next` exists and any row's `kid` is its `kid`, finish step 3; otherwise delete `server.key.next`;
+  - delete `server.key.prev` once no row's `kid` is its `kid`.
+
+  Every rename and delete is followed by an fsync of `secrets/`. Startup never deletes a key that a row still uses.
+- **Recovery runs before a key is ever generated.** Every command that loads the key (`serve`, `check`, `reindex`, `restore`, `reclaim`, `secrets`) first runs the recovery above. A new `server.key` is generated only when none of `server.key`, `server.key.next` and `server.key.prev` exists. If `server.key` is missing but `.next` or `.prev` exists (a crash between the two renames), recovery promotes the right one; it never generates a fresh key that a later rename could move onto `.prev`.
+
+### 10.2 Background jobs
+
+- **Claiming.** One short write transaction picks the oldest eligible job (`status = 'queued' AND run_after_utc <= now`, or `status = 'running' AND lease_expires_utc <= now`; ordered by `run_after_utc, created_utc, id`) and sets `status = 'running'`, `attempts = attempts + 1`, `leased_by`, and `lease_expires_utc = now + 2m`. An expired lease whose retry would pass `max_attempts` becomes `failed` with `last_error = 'lease expired after max_attempts'`.
+- **Heartbeat.** Long jobs renew the lease every `lease / 3` with `WHERE id = ? AND status = 'running' AND leased_by = ?`; 0 rows means the lease is lost and the handler is cancelled at once.
+- **Fenced commit.** Slow work (ffmpeg, HTTP) runs into temporary files with no lock and no transaction. To commit, the worker:
+  1. takes the lock (`EntryLocker.Lock(entryID)` for entry jobs, `LockArchive` for `world_*` jobs and `archive.json`), then re-checks that the entry still exists and isn't deleted, encrypted or fail-closed, that the media item is still there, and that it still holds the lease (`status = 'running' AND leased_by = me AND lease_expires_utc > now`). If not, it discards its temporary files and touches nothing.
+  2. writes its files atomically, then `entry.state.json` (or the archive file);
+  3. in one transaction updates the index and the job with `WHERE id = ? AND status = 'running' AND leased_by = ?`. If that matches 0 rows, the transaction rolls back and the worker restores the previous `entry.state.json` (INVARIANTS rule 3).
+- **Retries.** An unknown `kind` fails at once. A transient error requeues with `run_after_utc = now + min(30s · 2^(attempts−1), 1h)`; a permanent error, or `attempts >= max_attempts`, fails. Both clear `leased_by` and `lease_expires_utc` and set `last_error`.
+- **`dedupe_key`s** are exactly: `proxy:<entry>:<media>`, `thumb:<entry>:<media>`, `whisper:<entry>:<media>`, `ots_stamp:<entry>:<sha256 of entry.json>`, `ots_upgrade:<entry>`, `world_capture:<utc date>`. Producers insert with `ON CONFLICT DO NOTHING`.
+- **What gets which job.** Only live (`deleted_utc IS NULL`), unencrypted (`encryption_mode = 'none'`), not fail-closed entries, and only `origin = 'local'` media:
+  - `ffmpeg_proxy` for video and audio media with no `proxy_relpath`. Never for images.
+  - `thumb` for image and video media missing `thumb_400_relpath` or `thumb_1080_relpath`.
+  - `whisper` for media whose transcript status is `pending`.
+  - `ots_stamp` for entries whose OTS status is `none`, and `ots_upgrade` for `pending`, when sealing is on.
+- **Requeue after a rebuild.** `jobs` is `[db]`, so every startup and every `reindex` runs one sweep that inserts the jobs above for whatever output is missing. At a normal startup, it skips a `dedupe_key` whose most recent job is `failed`, so a file that always fails isn't retried forever; after `reindex` the history is gone and each gets one fresh set of attempts.
+- **Where results live** (so live == rebuilt without re-running jobs): proxy, thumbnail, transcript, word-timing and caption paths and transcript status, model and text in `entry.state.json`; ffprobe results in `entry.state.json` as `media.<id>.probe {duration_sec, width, height}`; OTS in `entry.state.json` plus `entry.json.ots`; world days in `world/<YYYY>/<YYYY-MM-DD>.json`; adapters in `archive.json`. For `duration_sec`, `width` and `height` the index takes the `probe` value when present, otherwise the value in `entry.json`. `entry.json` is never rewritten.
+- **Startup notices state-only changes.** Reconcile compares `entry.state.json` as well as `entry.json`: a change to either (a crash between writing the state file and the index commit) re-indexes the entry, so live == rebuilt holds.
+- **Every rewrite of `entry.state.json` keeps fields the code doesn't know**, at any depth, and `allow_remote_transcription` (rule 4). Revisions, shares, pins and jobs all rewrite it this way.
+- **ffmpeg and ffprobe** are run directly (never through a shell) with `-nostdin`, `-protocol_whitelist file`, and `-format_whitelist mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,ogg,flac,image2,jpeg_pipe,png_pipe,webp_pipe`; the input is an absolute path inside the entry folder resolved through `SafeJoinInside`, never a URL; each run has a timeout and its own process group, killed on timeout or cancel. A file that fails these checks makes the job fail; it never produces output.
+
+### 10.3 Uploads
+
+- **Where.** Staging files live in `staging/uploads/` (`0700`) on the same filesystem as `archives/`. Migration `0005` adds:
+
+  ```sql
+  -- [db] tus uploads in progress. Never rebuilt from disk; staging files without a row are cleaned up.
+  CREATE TABLE uploads (
+    id TEXT PRIMARY KEY,
+    archive_id TEXT NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
+    owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL DEFAULT '',
+    mime TEXT NOT NULL DEFAULT 'application/octet-stream',
+    detected_mime TEXT NOT NULL DEFAULT 'application/octet-stream',
+    expected_bytes INTEGER NOT NULL,
+    received_bytes INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT,
+    status TEXT NOT NULL DEFAULT 'uploading' CHECK (status IN ('uploading', 'complete', 'attached', 'expired')),
+    relpath TEXT NOT NULL,
+    created_utc TEXT NOT NULL,
+    updated_utc TEXT NOT NULL,
+    expires_utc TEXT NOT NULL
+  );
+  CREATE INDEX idx_uploads_owner ON uploads (archive_id, owner_user_id, status);
+  CREATE INDEX idx_uploads_expires ON uploads (status, expires_utc);
+  ```
+
+- **Who.** `POST` needs `owner` or `contributor` in the archive (a reader gets `403`, a non-member `404`) and, for a token, the `write` scope. `HEAD`, `PATCH`, `DELETE` and attaching need the upload's own archive **and** its own uploader; any other upload ID, missing or not, gets the byte-identical `404 {"error":"not found"}`.
+- **Protocol** (tus 1.0.0 core + creation; every request carries `Tus-Resumable: 1.0.0`):
+  - `POST` with `Upload-Length` → `201`, `Location: /api/v1/archives/{slug}/uploads/{uploadId}`. `Upload-Metadata` may carry `filename`.
+  - `HEAD` → `200` with `Upload-Offset`, `Upload-Length` and `Cache-Control: no-store`.
+  - `PATCH` with `Content-Type: application/offset+octet-stream` and `Upload-Offset` → `204` with the new `Upload-Offset`.
+  - `DELETE` → `204`.
+- **Status codes, exactly:**
+
+  | Case | Answer |
+  |---|---|
+  | `PATCH` `Upload-Offset` missing or not equal to the bytes received | `409` |
+  | `PATCH` body would pass `Upload-Length`, or is over 64 MiB | `413`, nothing written |
+  | `PATCH` with another `Content-Type` | `415` |
+  | `POST` `Upload-Length` missing, negative or not an integer | `400` |
+  | `POST` `Upload-Length` over 2 GiB | `413` |
+  | `POST` over the uploader's quota (50 unattached uploads or 5 GiB of their `Upload-Length`s) | `413 {"error":"quota exceeded"}` |
+  | `POST` that would leave less than 5 GiB free on the data filesystem | `507` |
+
+- **One writer.** A per-upload mutex is held for the whole `PATCH`, `DELETE` or attach. Under it: check the offset, append, fsync, then update `received_bytes`. When the last byte arrives, the same step sets `status = 'complete'`, `sha256`, and `detected_mime` (from the file's first bytes, §10.6).
+- **Attaching.** The upload must be the caller's, in this archive, `complete`, with a file of exactly `expected_bytes`, an allowed extension (`jpg jpeg png webp heic mp4 mov webm m4a mp3 wav ogg opus flac age`) whose detected type matches it (`age` is checked only for size). Then, under the upload's mutex and the entry's lock:
+  1. `UPDATE uploads SET status = 'attached' WHERE id = ? AND status = 'complete'` (0 rows → the same `404`);
+  2. `os.Rename` the staging file to `<entry>/media/<new media id>/original.<ext>`;
+  3. write `entry.json` and commit as for any entry write.
+
+  If step 3 fails, the request's own undo renames the file back and sets the row back to `complete`. An upload attaches to one entry only; a second attach is the same `404`.
+- **`DELETE`** of an attached upload removes only its row, never the media file.
+- **Cleanup** (the `cleanup` job) removes rows and files with status `uploading` or `complete` whose `expires_utc` (24 hours after the last `PATCH`) has passed, unless any draft's `upload_ids_json` lists the upload. It also removes staging files with no row once their modification time is 24 hours old.
+
+### 10.4 Outbound requests
+
+- Every request the server makes (feeds, weather, Citadel Wire, transcription, notification HTTP, OTS calendars) goes through `internal/outbound`.
+- **Only `http` and `https`.** A credential is sent only over `https`, unless the target is an admin-trusted local service.
+- **No proxy from the environment.** `Transport.Proxy` is `nil`. An admin integration that needs a proxy (Citadel Wire over Tor) names it in server config.
+- **The address is checked when connecting** (`net.Dialer.Control`), after DNS, on the actual IP; IPv4-mapped IPv6 is unmapped first. An address is allowed only if it is global unicast and in none of: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, `240.0.0.0/4`, `::/128`, `::1/128`, `64:ff9b::/96`, `64:ff9b:1::/48`, `2001::/32`, `2001:db8::/32`, `2002::/16`, `fc00::/7`, `fe80::/10`, `ff00::/8`.
+- **Who may reach local addresses.** URLs people enter (feed URLs, notification and webhook URLs) never may. Admin-configured integrations (`TRANSCRIBE_URL`, Citadel Wire, the SMTP relay) may reach the exact hosts or CIDRs the admin lists in server config, and nothing else local.
+- **Redirects:** at most 5, each hop checked the same way; `Authorization`, `Cookie` and credential headers are dropped when scheme, host or port changes.
+- **Limits:** connect 10 s, TLS 10 s, response headers 15 s, whole request 20 s (transcription up to 10 min). Bodies are capped at 2 MiB (feeds, weather), 1 MiB (OTS), 10 MiB (transcription JSON) and 64 KiB (notification replies); anything longer fails.
+- **shoutrrr** sends only to services whose host is fixed by the vendor: `telegram`, `discord`, `pushover`, `slack`. `ntfy`, `gotify`, `matrix` and `webhook` channels are sent by `internal/outbound`. `generic://` and every other shoutrrr scheme are refused when the channel is added (`400`).
+- **Errors don't echo.** What a person sees (`notification_channels.last_error`, adapter status, an API error) is one fixed text: `"delivery failed"`, `"feed unreachable"` or `"transcription unavailable"`. Remote status codes, bodies, addresses and dial errors go only to the server log.
+
+### 10.5 Transcription privacy
+
+- **Local or remote** is decided from config, never DNS: `TRANSCRIBE_URL` is local only if its host is a literal loopback IP (`127.0.0.0/8`, `::1`) or the admin set `TRANSCRIBE_LOCAL=true`. Every other URL, `localhost` included, is remote.
+- **Encrypted entries** are never transcribed by the server (`skipped_encrypted`).
+- **A remote endpoint** gets audio only when the server switch `ALLOW_REMOTE_TRANSCRIPTION=true` is on, **and**:
+  - for `private` and `after_death` entries, the entry's owner opted in: `"allow_remote_transcription": true` in that entry's `entry.state.json`, set only by its owner, never copied to a shared copy;
+  - for `family` and `public` entries, an archive owner opted in: `"allow_remote_transcription": true` in `archive.json`. That never covers `private` or `after_death` entries.
+- **Checked when sending.** The worker evaluates all of this under the entry's lock immediately before sending, against the entry's current visibility, encryption, fail-closed state and opt-ins. If it fails, nothing is sent, the transcript status becomes `none` (or `skipped_encrypted`) and the job is `done`.
+- **What is sent:** the audio bytes, a generic file name (`audio.<ext>`), and optionally a language hint. Never the entry ID, title, body, caption, location, username or tags.
+
+### 10.6 Media streaming
+
+- **Access** is exactly the entry read check (§2, rule 8): membership and token scope, visibility, `unlock_at_utc`, soft delete (owner only), encryption, and fail-closed (owner only). For an encrypted entry the owner gets `original` (the ciphertext) only; the derived routes answer `404`.
+- **One `404`.** A missing media ID, a hidden entry, a derived file not generated yet, or a missing `words.json` or `captions.vtt` all answer the byte-identical `404 {"error":"not found"}`. The check runs before any query parameter is read; only then does `/thumb` read `w`: absent or `400` gives the 400-pixel thumbnail, `1080` the large one, and any other value is a `400` error.
+- **Files** are opened only through `SafeJoinInside(entry folder, relpath)` and served with `http.ServeContent` (ranges, `206`, `416`).
+- **Type.** The served type comes from the file's first bytes, matched against a fixed table (JPEG, PNG, WebP, HEIC, MP4/MOV, WebM/Matroska, MP3, WAV, Ogg, FLAC, and for `words.json` and `captions.vtt` JSON and WebVTT), and must agree with the file's extension. Otherwise, and for anything else (SVG, HTML, XML, script, unknown), the answer is `Content-Type: application/octet-stream` and `Content-Disposition: attachment; filename="media"`. The uploader's `Content-Type` and the stored `mime` are never trusted for this.
+- **Headers on every media response:** `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'`, `Vary: Authorization, Cookie`, and:
+  - `Cache-Control: private, no-store` for `private`, `after_death`, time-locked, encrypted, soft-deleted and fail-closed entries;
+  - `Cache-Control: private, no-cache` for everything else.
+
+  Never `public`.
+
+### 10.7 Email sending limits
+
+- `POST /api/v1/auth/password-reset` goes through the per-address request-rate limiter (`429` when over). Past that, it always answers the same `202` with the same body, whatever the email: unknown, unverified, `email_reset_allowed = 0`, or over the send cap.
+- **Send cap:** at most 3 emails per normalized address per hour, counting reset links, email-verification links and email channel tests together. Over the cap, nothing is sent and the answer doesn't change. The cap's memory is bounded the same way as the request-rate map (§8, mechanism 1).
+- `POST /api/v1/auth/password-reset/confirm` checks the token, then sets the password. The token works once and expires after an hour. On success every session, minted token and trusted device of that account is revoked (rule 15).
+
+### 10.8 Test seams
+
+The invariant suites reach these through interface checks on `*api.Server` (as with `SetPasswordLimits` in §8). They exist only for tests: no route, flag or config reaches them. `NewServer` never starts the worker by itself; serving does (`Serve`/the CLI), so a test configures the seams before any job runs.
+
+```go
+RunJobsUntilIdle(ctx context.Context) error                 // run the worker until no job is eligible now
+SetMailer(send func(to, subject, body string) error)        // replace SMTP; email is then "configured"
+SetTranscription(url string, local, allowRemote bool)       // TRANSCRIBE_URL, TRANSCRIBE_LOCAL, ALLOW_REMOTE_TRANSCRIPTION
+AllowOutboundHostForTest(hostOrCIDR string)                 // as if listed in the admin's local-host allowlist
+OutboundClient(userSupplied bool) *http.Client              // the client feeds/webhooks (true) or admin integrations (false) use
+OutboundIPAllowed(addr netip.Addr) bool                     // the §10.4 address rule for user-supplied URLs
+TranscribeEndpointIsLocal(rawURL string, localFlag bool) bool
+```

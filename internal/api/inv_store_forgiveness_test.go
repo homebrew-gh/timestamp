@@ -373,3 +373,54 @@ func TestInvStoreDuplicateImportIDsOnDiskNeverHideEntries(t *testing.T) {
 	r.restart()
 	verify("second restart", liveExt, nil)
 }
+
+// TestInvStoreStateFileKeepsUnknownFields: rule 4 for entry.state.json (SCHEMA
+// §10.2). A revision, a pin and a share rewrite the state file; fields the
+// code doesn't know, at the top level and inside a media item, and the
+// owner's allow_remote_transcription opt-in, must survive every rewrite.
+func TestInvStoreStateFileKeepsUnknownFields(t *testing.T) {
+	r := invStoreNewRig(t)
+	const mid = "0195a8b3-1111-7000-8000-0000000005e5"
+	src := r.mustCreate(map[string]any{"visibility": "private", "title": "state",
+		"media": []any{invStoreMedia(mid, "immich:asset:5e5")}})
+	statePath := filepath.Join(r.entryDir(src), "entry.state.json")
+	if _, err := os.Stat(statePath); err != nil {
+		b, _ := json.MarshalIndent(map[string]any{"entry_id": src, "for_revision": 1, "media": map[string]any{}}, "", "  ")
+		if err := os.WriteFile(statePath, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	invStoreEditJSON(t, statePath, func(m map[string]any) {
+		m["allow_remote_transcription"] = true
+		m["future_state_field"] = "keep-state-top"
+		media, _ := m["media"].(map[string]any)
+		if media == nil {
+			media = map[string]any{}
+			m["media"] = media
+		}
+		item, _ := media[mid].(map[string]any)
+		if item == nil {
+			item = map[string]any{}
+			media[mid] = item
+		}
+		item["future_media_state"] = "keep-state-media"
+	})
+	r.restart()
+
+	check := func(stage string) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(r.entryDir(src), "entry.state.json"))
+		if err != nil {
+			t.Fatalf("%s: read entry.state.json: %v", stage, err)
+		}
+		for _, k := range []string{"keep-state-top", "keep-state-media", `"allow_remote_transcription": true`} {
+			if !strings.Contains(string(raw), k) {
+				t.Errorf("[RULE-4] %s: entry.state.json lost %s (SCHEMA §10.2: every rewrite keeps unknown fields and the opt-in)", stage, k)
+			}
+		}
+	}
+	check("after restart")
+	code, res := r.do("PATCH", "/entries/"+src, map[string]any{"expected_revision": 1, "body": "revised"})
+	r.mustOK("revise", code, res, 200)
+	check("after a revision")
+}

@@ -123,6 +123,28 @@ A failure message starts with the finding it guards, e.g. `[R3-N1]`. Look that I
     - A sweep fails if it covered fewer routes, callers or targets than its table lists.
     - Failure injection (forcing the database step to fail after each disk write) is part of the default suite.
 
+## 5. Media, background work and the outside world (Phase 2)
+
+24. **Secrets stay encrypted and stay in their row** (SCHEMA §10.1).
+    - Every stored secret is encrypted with a key derived from `server.key` and bound to its own row; one copied to another row can't be decrypted.
+    - No response, log, job payload or export holds a secret or any part of one.
+    - A row that can't be decrypted asks for re-entry; it never stops startup or blocks the archive.
+    - Key rotation survives a crash at any step; startup never deletes a key a row still uses.
+25. **Background work is never lost and never overwrites newer state** (SCHEMA §10.2).
+    - A job commits only while it still holds its lease, re-checked under the lock.
+    - Every derived result is on disk, so live == rebuilt holds without re-running jobs; after a rebuild, startup queues again whatever output is missing.
+    - Nothing is derived from an encrypted or fail-closed entry.
+    - Hostile media can't make ffmpeg read anything but the file it was given.
+26. **The server reaches out only where it is allowed** (SCHEMA §10.4, §10.5).
+    - URLs people enter never reach loopback, private, link-local or other non-public addresses, by IP, DNS, redirect, IPv6 tunnel prefix or environment proxy.
+    - Errors from outside are never echoed to people.
+    - Audio goes to a remote transcription service only with the server switch and the right owner's opt-in, checked at the moment of sending.
+27. **Uploads and media follow the entry's rules** (SCHEMA §10.3, §10.6).
+    - Upload IDs are hidden the same as missing; one writer per upload; an upload attaches to one entry only and its file is never lost or duplicated.
+    - Every media route answers exactly as reading its entry would, with one identical `404`.
+    - Media is never cached as `public`, and its type comes from its bytes, never from the uploader.
+28. **Email can't be used to flood an inbox or find an account** (SCHEMA §10.7). Password reset always answers the same `202`; at most 3 emails per address per hour; a used reset link revokes everything that account had signed in.
+
 ## Which tests enforce which rule
 
 Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting with `TestDrill` or `TestInvAuthDrill` need `-tags drills`.
@@ -132,7 +154,7 @@ Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting
 | 1 | `TestInvStoreParseableEntriesNeverLeaveArchives` (api and archive), `TestInvStoreOnlyUnparseableIsQuarantined`, `TestInvStoreExportSurvivesOddEntries`, `TestInvStoreExportManifestHashes`, `TestDrillRestore`, `TestDrillUpgrade`, `TestInvStoreUnparseableCanonicalFilesQuarantineCopies`, `TestInvStoreUndecodableCanonicalFilesLeftInPlace`, `TestInvStoreUndecodableCatalogFilesKeptAndWritesRefused`, `TestInvStoreFutureValuesNeverAbortReindex`, `TestInvStoreDuplicateImportIDsOnDiskNeverHideEntries` |
 | 2 | `TestInvStoreLiveEqualsRebuiltRichScenario`, `TestInvStoreDBOnlyStateSurvivesReindex`, `TestDrillSIGKILLLoop`, `TestInvStoreFailureInjectionDiskUnchanged`, `TestInvStoreConcurrentCatalogWritesKeepAcknowledged` |
 | 3 | `TestInvPrivInvalidInputRejectedWithoutDiskChanges`, `TestInvPrivValidFuzzyDatesAccepted`, `TestInvStoreFailureInjectionDiskUnchanged`, `TestInvStoreFailedShareLeavesFamilyTreeUnchanged`, `TestInvStoreConcurrentCatalogWritesKeepAcknowledged` |
-| 4 | `TestInvStoreUnknownFieldsSurviveRewrites`, `TestInvStoreCatalogRewritesKeepUnknownAndLinks`, `TestInvStoreShareKeepsUnknownFields` |
+| 4 | `TestInvStoreUnknownFieldsSurviveRewrites`, `TestInvStoreCatalogRewritesKeepUnknownAndLinks`, `TestInvStoreShareKeepsUnknownFields`, `TestInvStoreStateFileKeepsUnknownFields`, `TestInvP2TxOptInNotInheritedByShare` |
 | 5 | `TestInvStoreReconcileConvergesEntries`, `TestInvStoreReconcileConvergesCatalog`, `TestInvStoreReconcileNoChurnOnDuplicateArrays`, `TestInvStoreUncommittedTrashSurvivesReindexAndRestore`, `TestInvStoreEmptyRevisionsLeftoverCleaned`, `TestDrillSIGKILLLoop` |
 | 6 | `TestInvStoreDuplicateFoldersHighestRevisionWins`, `TestInvStoreDuplicateFolderNextEditHitsCurrent`, `TestInvStoreArchiveJSONFallbackKeepsMembers`, `TestInvStoreDuplicateTieNarrowestWins`, `TestInvStoreSameEntryIDInTwoArchives`, `TestInvStoreDuplicateImportIDsOnDiskNeverHideEntries` |
 | 7 | `TestInvStoreOneServeProcessPerDataDir`, `TestInvStoreRelativeAndAbsoluteDataDir`, `TestInvStorePathTraversalRefused`, `TestInvStoreUsernameExports`, `TestInvStorePrivateUserNamedExportsIndexed`, `TestInvStoreExportsNeverIndexed`, `TestInvStoreEntryFoldersOnlyAtExactDepth` |
@@ -152,3 +174,8 @@ Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting
 | 21 | `TestInvPrivR4FailClosedOnDiskFields`, `TestInvPrivR4ReadOnlyEntriesRefuseWrites`, `TestInvStoreReadOnlyEntriesRefuseWritesExceptOwnerDelete`, `TestInvPrivReadPathsNeverRevealHidden`, `TestInvPrivHiddenEqualsMissingSweep` |
 | 22 | `TestInvPrivR4PinsRemovedOnlyByAdderOrOwner`, `TestInvPrivR4AdminRestoreFamilyPublicOnly`, `TestInvPrivEditRuleOwnerContributorReader` |
 | 23 | `TestInvStoreFailureInjectionCoversEveryWritePath`, `TestInvStoreFailureInjectionDiskUnchanged`, `TestInvAuthRouteClassSweep`, `TestInvPrivSweepCoversEveryRoute`, `TestInvPrivHiddenEqualsMissingSweep`, `TestInvStoreLiveEqualsRebuiltRichScenario`, `TestDrillSIGKILLLoop`, `TestDrillRestore`, `TestDrillUpgrade` |
+| 24 | `TestInvP2SecCredentialsEncryptedAndBoundToRow`, `TestInvP2SecMissingServerKeyFailsClosedNotDown`, `TestInvP2SecRotationCrashRecovery`, `TestInvP2SecCLIRotateKey`, `TestInvP2SecExportNeverCarriesSecrets` |
+| 25 | `TestInvP2JobRequeueSweep`, `TestInvP2JobProbeFromState`, `TestInvP2JobDerivedResultsOnDisk`, `TestInvP2JobLeaseFencing`, `TestInvP2JobFfmpegHostileInput` (needs ffmpeg) |
+| 26 | `TestInvP2OutIPAllowedTable`, `TestInvP2OutNoEnvProxy`, `TestInvP2OutUserClientBlocksLoopback`, `TestInvP2OutAdminClientAllowlist`, `TestInvP2OutRedirects`, `TestInvP2OutChannelSchemes`, `TestInvP2OutChannelErrorsDontEcho`, `TestInvP2TxEndpointLocalClassification`, `TestInvP2TxRemoteGate`, `TestInvP2TxSendTimeCheck`, `TestInvP2TxOptInNotInheritedByShare` |
+| 27 | `TestInvP2UpProtocolExactCodes`, `TestInvP2UpWhoMayTouchAnUpload`, `TestInvP2UpOneWriterPerUpload`, `TestInvP2UpQuota`, `TestInvP2UpAttachOnceByRename`, `TestInvP2MediaOwnerHeadersAndRange`, `TestInvP2MediaHiddenEqualsMissing`, `TestInvP2MediaTypeFromBytes`, `TestInvP2MediaEncryptedOriginalOnly` |
+| 28 | `TestInvP2MailResetAlwaysSame202AndCapsSends`, `TestInvP2MailResetConfirmRevokesEverything` |
