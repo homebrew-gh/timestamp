@@ -59,6 +59,7 @@ type Server struct {
 	seamMu              sync.RWMutex
 	allowedLocalHosts   []string
 	transcribeURL       string
+	transcribeModel     string
 	transcribeLocal     bool
 	allowRemoteTx       bool
 	mailerFn            func(to, subject, body string) error
@@ -74,6 +75,10 @@ func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server 
 	unknownLim.SetMaxKeys(unknownAcctLimiterMaxKeys)
 	emailLim := newRateLimiter()
 	emailLim.SetMaxKeys(unknownAcctLimiterMaxKeys)
+	txModel := strings.TrimSpace(cfg.TranscribeModel)
+	if txModel == "" {
+		txModel = config.DefaultTranscribeModel
+	}
 	s := &Server{
 		cfg:                cfg,
 		db:                 sqlDB,
@@ -90,6 +95,7 @@ func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server 
 		pwLimitPerDevice:   defaultPWLimitPerDev,
 		now:                func() time.Time { return time.Now().UTC() },
 		transcribeURL:      strings.TrimSpace(cfg.TranscribeURL),
+		transcribeModel:    txModel,
 		transcribeLocal:    cfg.TranscribeLocal,
 		allowRemoteTx:      cfg.AllowRemoteTranscription,
 	}
@@ -414,6 +420,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/media/{mediaId}/thumb", s.withReadScope(s.handleMediaThumb))
 	s.mux.HandleFunc("GET /api/v1/media/{mediaId}/words.json", s.withReadScope(s.handleMediaWordsJSON))
 	s.mux.HandleFunc("GET /api/v1/media/{mediaId}/captions.vtt", s.withReadScope(s.handleMediaCaptionsVTT))
+	s.mux.HandleFunc("PUT /api/v1/media/{mediaId}/transcript", s.withWriteScopeMaxBody(10<<20, s.handlePutMediaTranscript))
 }
 
 // SetPublicURL updates the server's configured canonical PublicURL (useful for tests or CLI flags).
@@ -443,8 +450,12 @@ func (s *Server) ExpectedRequestURL(r *http.Request) string {
 type authedHandler func(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte)
 
 func (s *Server) withAuth(next authedHandler) http.HandlerFunc {
+	return s.withAuthMaxBody(maxJSONBodyBytes, next)
+}
+
+func (s *Server) withAuthMaxBody(maxBytes int64, next authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		body, err := readBodyBytes(r)
+		body, err := readBodyBytesLimit(r, maxBytes)
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -600,19 +611,33 @@ func (s *Server) withWriteScope(next authedHandler) http.HandlerFunc {
 	return s.withAnyScope([]string{"write"}, next)
 }
 
+func (s *Server) withWriteScopeMaxBody(maxBytes int64, next authedHandler) http.HandlerFunc {
+	return s.withAuthMaxBody(maxBytes, func(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
+		if !p.HasScope("write") {
+			s.writeError(w, auth.ErrForbidden)
+			return
+		}
+		next(w, r, p, body)
+	})
+}
+
 func (s *Server) withDraftOrWriteScope(next authedHandler) http.HandlerFunc {
 	return s.withAnyScope([]string{"draft", "write"}, next)
 }
 
 func readBodyBytes(r *http.Request) ([]byte, error) {
+	return readBodyBytesLimit(r, maxJSONBodyBytes)
+}
+
+func readBodyBytesLimit(r *http.Request, limit int64) ([]byte, error) {
 	if r.Body == nil {
 		return nil, nil
 	}
-	b, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1))
+	b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
 		return nil, fmt.Errorf("read request body: %w", err)
 	}
-	if len(b) > maxJSONBodyBytes {
+	if int64(len(b)) > limit {
 		return nil, fmt.Errorf("%w: request body too large", auth.ErrValidation)
 	}
 	return b, nil
@@ -662,6 +687,9 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, auth.ErrConflict), errors.Is(err, archive.ErrConflict):
 		status = http.StatusConflict
 		msg = err.Error()
+	case errors.Is(err, errInvalidTranscript):
+		status = http.StatusBadRequest
+		msg = errInvalidTranscript.Error()
 	case errors.Is(err, auth.ErrInvalidBody):
 		status = http.StatusBadRequest
 		msg = auth.ErrInvalidBody.Error()

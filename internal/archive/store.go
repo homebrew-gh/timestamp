@@ -1254,9 +1254,18 @@ func mergeEntryStatePreservingUnknown(curRaw map[string]any, next EntryState) ([
 								if stItem.Probe == nil {
 									delete(mm, "probe")
 								}
-								if stItem.Transcript.Text == nil {
-									if trMap, okTr := mm["transcript"].(map[string]any); okTr {
+								if trMap, okTr := mm["transcript"].(map[string]any); okTr {
+									if stItem.Transcript.Text == nil {
 										delete(trMap, "text")
+									}
+									if stItem.Transcript.Language == nil {
+										delete(trMap, "language")
+									}
+									if stItem.Transcript.SuppliedByUsername == nil {
+										delete(trMap, "supplied_by_username")
+									}
+									if stItem.Transcript.SuppliedUTC == nil {
+										delete(trMap, "supplied_utc")
 									}
 								}
 							}

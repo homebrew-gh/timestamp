@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/homebrew-gh/timestamp/internal/archive"
+	"github.com/homebrew-gh/timestamp/internal/config"
 	"github.com/homebrew-gh/timestamp/internal/jobs"
 	"github.com/homebrew-gh/timestamp/internal/outbound"
 )
@@ -27,6 +28,17 @@ func (s *Server) SetTranscription(rawURL string, local, allowRemote bool) {
 	s.transcribeURL = strings.TrimSpace(rawURL)
 	s.transcribeLocal = local
 	s.allowRemoteTx = allowRemote
+}
+
+// SetTranscriptionModel sets TRANSCRIBE_MODEL for tests (SCHEMA.md §10.8, §11.1).
+func (s *Server) SetTranscriptionModel(model string) {
+	s.seamMu.Lock()
+	defer s.seamMu.Unlock()
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		trimmed = config.DefaultTranscribeModel
+	}
+	s.transcribeModel = trimmed
 }
 
 // TranscribeEndpointIsLocal returns true only when localFlag is set or rawURL's host
@@ -50,10 +62,14 @@ func (s *Server) TranscribeEndpointIsLocal(rawURL string, localFlag bool) bool {
 	return addr.Unmap().IsLoopback()
 }
 
-func (s *Server) currentTranscriptionConfig() (rawURL string, localFlag, allowRemote bool) {
+func (s *Server) currentTranscriptionConfig() (rawURL, model string, localFlag, allowRemote bool) {
 	s.seamMu.RLock()
 	defer s.seamMu.RUnlock()
-	return s.transcribeURL, s.transcribeLocal, s.allowRemoteTx
+	m := strings.TrimSpace(s.transcribeModel)
+	if m == "" {
+		m = config.DefaultTranscribeModel
+	}
+	return s.transcribeURL, m, s.transcribeLocal, s.allowRemoteTx
 }
 
 func (s *Server) handleJobWhisper(ctx context.Context, j jobs.Job) error {
@@ -62,7 +78,7 @@ func (s *Server) handleJobWhisper(ctx context.Context, j jobs.Job) error {
 		return jobs.Permanent(errors.New("invalid whisper payload"))
 	}
 
-	txURL, txLocal, allowRemote := s.currentTranscriptionConfig()
+	txURL, txModel, txLocal, allowRemote := s.currentTranscriptionConfig()
 	endpointIsLocal := txURL != "" && s.TranscribeEndpointIsLocal(txURL, txLocal)
 
 	// Stage 1: Re-evaluate §10.5 gate and read audio bytes under EntryLocker.Lock(entryID)
@@ -76,7 +92,7 @@ func (s *Server) handleJobWhisper(ctx context.Context, j jobs.Job) error {
 	}
 
 	// Stage 2: Outbound HTTP POST with generic filename audio.<ext> ONLY (no title/body/entry metadata).
-	wordsJSON, vttStr, modelName, transcriptText, sendErr := s.sendToTranscriptionEndpoint(ctx, txURL, audioBytes, audioExt)
+	wordsJSON, vttStr, modelName, transcriptText, sendErr := s.sendToTranscriptionEndpoint(ctx, txURL, txModel, audioBytes, audioExt)
 	if sendErr != nil {
 		fmt.Fprintf(os.Stderr, "whisper transcription error (entry=%s media=%s): %v\n", p.EntryID, p.MediaID, sendErr)
 		return jobs.Transient(errors.New("transcription unavailable"))
@@ -121,6 +137,16 @@ func (s *Server) handleJobWhisper(ctx context.Context, j jobs.Job) error {
 	statePath := filepath.Join(lm.entryDir, "entry.state.json")
 	prevStateBytes, rErr := os.ReadFile(statePath)
 	hadPrevState := rErr == nil
+	if hadPrevState {
+		var curSt archive.EntryState
+		curSt, _, _ = archive.ParseEntryStateForIndex(prevStateBytes)
+		if ms, ok := curSt.Media[p.MediaID]; ok && ms.Transcript.Status == "ready" && ms.Transcript.Model != nil && strings.HasPrefix(*ms.Transcript.Model, "client:") {
+			if err := s.worker.FinishFencedDoneTx(ctx, tx, j.ID); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+	}
 
 	wordsAbs, err := archive.SafeJoinInside(lm.entryDir, filepath.FromSlash(wordsRel))
 	if err != nil {
@@ -166,6 +192,10 @@ func (s *Server) handleJobWhisper(ctx context.Context, j jobs.Job) error {
 		return jobs.Transient(err)
 	}
 
+	indexedText := transcriptText
+	if corr, ok := em.TranscriptCorrections[p.MediaID]; ok {
+		indexedText = corr
+	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE media_assets
 		    SET transcript_status = 'ready',
@@ -174,7 +204,7 @@ func (s *Server) handleJobWhisper(ctx context.Context, j jobs.Job) error {
 		        words_relpath = ?,
 		        vtt_relpath = ?
 		  WHERE id = ? AND entry_id = ?`,
-		modelName, transcriptText, wordsRel, vttRel, p.MediaID, p.EntryID,
+		modelName, indexedText, wordsRel, vttRel, p.MediaID, p.EntryID,
 	); err != nil {
 		rollbackDisk()
 		return jobs.Transient(err)
@@ -283,6 +313,14 @@ func (s *Server) prepareWhisperSend(
 		st, _, _ = archive.ParseEntryStateForIndex(stateRaw)
 	}
 
+	// Client-supplied transcripts outrank server whisper output (§11.1).
+	if ms, ok := st.Media[mediaID]; ok && ms.Transcript.Status == "ready" && ms.Transcript.Model != nil && strings.HasPrefix(*ms.Transcript.Model, "client:") {
+		if err := s.worker.FinishFencedDoneTx(ctx, tx, jobID); err != nil {
+			return nil, "", nil, false, err
+		}
+		return nil, "", nil, true, tx.Commit()
+	}
+
 	// Encrypted entries are never transcribed by server -> skipped_encrypted.
 	if encMode != "none" || (em.Encryption != nil && em.Encryption.Mode != "" && em.Encryption.Mode != "none") {
 		if err := s.finishWhisperDecisionTx(ctx, tx, jobID, entryID, mediaID, entryDir, "skipped_encrypted"); err != nil {
@@ -326,11 +364,22 @@ func (s *Server) prepareWhisperSend(
 		}
 	}
 
-	srcRel := origRel.String
+	const whisperDirectAudioMaxBytes = 24 << 20
+	srcRel := strings.TrimSpace(origRel.String)
 	if proxyRel.Valid && strings.TrimSpace(proxyRel.String) != "" {
-		srcRel = proxyRel.String
+		useProxy := srcRel == "" || classifyJobMediaKind(mimeType, srcRel) == "video"
+		if !useProxy {
+			if origAbs, jErr := archive.SafeJoinInside(entryDir, filepath.FromSlash(srcRel)); jErr != nil {
+				useProxy = true
+			} else if fi, sErr := os.Stat(origAbs); sErr != nil || fi.Size() > whisperDirectAudioMaxBytes {
+				useProxy = true
+			}
+		}
+		if useProxy {
+			srcRel = strings.TrimSpace(proxyRel.String)
+		}
 	}
-	if strings.TrimSpace(srcRel) == "" {
+	if srcRel == "" {
 		if err := s.worker.FinishFencedDoneTx(ctx, tx, jobID); err != nil {
 			return nil, "", nil, false, err
 		}
@@ -367,13 +416,16 @@ func (s *Server) finishWhisperDecisionTx(ctx context.Context, tx *sql.Tx, jobID,
 	return s.worker.FinishFencedDoneTx(ctx, tx, jobID)
 }
 
-func (s *Server) sendToTranscriptionEndpoint(ctx context.Context, endpoint string, audioBytes []byte, ext string) (wordsJSON []byte, vttStr, modelName, transcriptText string, err error) {
+func (s *Server) sendToTranscriptionEndpoint(ctx context.Context, endpoint, reqModel string, audioBytes []byte, ext string) (wordsJSON []byte, vttStr, modelName, transcriptText string, err error) {
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, "", "", "", err
 	}
 	if u.Path == "" || u.Path == "/" {
 		u.Path = "/v1/audio/transcriptions"
+	}
+	if strings.TrimSpace(reqModel) == "" {
+		reqModel = config.DefaultTranscribeModel
 	}
 
 	var body bytes.Buffer
@@ -385,7 +437,7 @@ func (s *Server) sendToTranscriptionEndpoint(ctx context.Context, endpoint strin
 	if _, err := fw.Write(audioBytes); err != nil {
 		return nil, "", "", "", err
 	}
-	_ = mw.WriteField("model", "whisper-1")
+	_ = mw.WriteField("model", reqModel)
 	_ = mw.WriteField("response_format", "verbose_json")
 	_ = mw.WriteField("timestamp_granularities[]", "word")
 	if err := mw.Close(); err != nil {
@@ -435,7 +487,7 @@ func (s *Server) sendToTranscriptionEndpoint(ctx context.Context, endpoint strin
 	}
 	modelName = parsed.Model
 	if modelName == "" {
-		modelName = "whisper-1"
+		modelName = reqModel
 	}
 	transcriptText = strings.TrimSpace(parsed.Text)
 

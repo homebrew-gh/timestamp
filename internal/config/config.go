@@ -37,6 +37,8 @@ func NormalizeOTSCalendars(raw []string) []string {
 	return out
 }
 
+const DefaultTranscribeModel = "whisper-1"
+
 // Config holds server and archive runtime configuration.
 type Config struct {
 	DataDir                  string
@@ -46,6 +48,7 @@ type Config struct {
 	TrustedProxies           []string
 	DefaultArchiveSlug       string
 	TranscribeURL            string
+	TranscribeModel          string
 	TranscribeLocal          bool
 	AllowRemoteTranscription bool
 	OTSEnabled               bool
@@ -70,6 +73,7 @@ func Default() Config {
 		PublicURL:          "http://127.0.0.1:8765",
 		TrustProxy:         false,
 		DefaultArchiveSlug: "family",
+		TranscribeModel:    DefaultTranscribeModel,
 	}
 }
 

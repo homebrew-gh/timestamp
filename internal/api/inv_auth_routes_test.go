@@ -255,6 +255,9 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"GET /api/v1/media/{mediaId}/thumb", "media thumb", invAuthClassRead, invAuthP("/api/v1/media/nonexistent/thumb"), false},
 	{"GET /api/v1/media/{mediaId}/words.json", "media words", invAuthClassRead, invAuthP("/api/v1/media/nonexistent/words.json"), false},
 	{"GET /api/v1/media/{mediaId}/captions.vtt", "media captions", invAuthClassRead, invAuthP("/api/v1/media/nonexistent/captions.vtt"), false},
+	{"PUT /api/v1/media/{mediaId}/transcript", "put media transcript", invAuthClassWrite, func(*invAuthFixture) (string, any) {
+		return "/api/v1/media/nonexistent/transcript", map[string]any{"text": "hi", "source": "x"}
+	}, false},
 
 	// Destructive rows last.
 	{"POST /api/v1/archives/{slug}/drafts/{id}/done", "draft done", invAuthClassWrite, func(fx *invAuthFixture) (string, any) {

@@ -94,6 +94,7 @@ func runServe(args []string) int {
 		"public-url":             true,
 		"trusted-proxies":        true,
 		"transcribe-url":         true,
+		"transcribe-model":       true,
 		"ots-calendars":          true,
 		"outbound-allowed-hosts": true,
 	})
@@ -104,6 +105,11 @@ func runServe(args []string) int {
 	trustProxy := fs.Bool("trust-proxy", false, "trust X-Forwarded-For and X-Forwarded-Proto from --trusted-proxies")
 	trustedProxiesCSV := fs.String("trusted-proxies", "127.0.0.1/32,::1/128", "comma-separated proxy IPs/CIDRs trusted when --trust-proxy is enabled")
 	transcribeURL := fs.String("transcribe-url", os.Getenv("TRANSCRIBE_URL"), "OpenAI-compatible transcription URL")
+	defaultTxModel := strings.TrimSpace(os.Getenv("TRANSCRIBE_MODEL"))
+	if defaultTxModel == "" {
+		defaultTxModel = config.DefaultTranscribeModel
+	}
+	transcribeModel := fs.String("transcribe-model", defaultTxModel, "model name sent to OpenAI-compatible transcription endpoint")
 	transcribeLocal := fs.Bool("transcribe-local", os.Getenv("TRANSCRIBE_LOCAL") == "true", "treat transcription URL as local regardless of hostname")
 	allowRemoteTx := fs.Bool("allow-remote-transcription", os.Getenv("ALLOW_REMOTE_TRANSCRIPTION") == "true", "allow remote transcription for explicitly opted-in entries/archives")
 	otsEnabled := fs.Bool("ots", os.Getenv("OTS_ENABLED") == "true", "enable OpenTimestamps sealing/upgrading")
@@ -130,6 +136,10 @@ func runServe(args []string) int {
 	if *otsEnabled && len(otsCalendars) == 0 {
 		otsCalendars = append([]string(nil), config.DefaultOTSCalendars...)
 	}
+	txModel := strings.TrimSpace(*transcribeModel)
+	if txModel == "" {
+		txModel = config.DefaultTranscribeModel
+	}
 	cfg := config.Config{
 		DataDir:                  absData,
 		ListenAddr:               *listen,
@@ -137,6 +147,7 @@ func runServe(args []string) int {
 		TrustProxy:               *trustProxy,
 		TrustedProxies:           trustedList,
 		TranscribeURL:            strings.TrimSpace(*transcribeURL),
+		TranscribeModel:          txModel,
 		TranscribeLocal:          *transcribeLocal,
 		AllowRemoteTranscription: *allowRemoteTx,
 		OTSEnabled:               *otsEnabled,

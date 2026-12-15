@@ -23,7 +23,8 @@ import (
 
 type createMediaItem struct {
 	archive.MediaManifest
-	UploadID *string `json:"upload_id"`
+	UploadID   *string                  `json:"upload_id"`
+	Transcript *suppliedTranscriptInput `json:"transcript,omitempty"`
 }
 
 type createEntryPayload struct {
@@ -334,7 +335,18 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 		stagingAbs string
 		origRel    string
 	}
+	type pendingTranscriptFile struct {
+		wordsRel  string
+		wordsJSON []byte
+		vttRel    string
+		vttStr    string
+	}
 	var attachPlans []uploadAttachPlan
+	var transcriptFiles []pendingTranscriptFile
+	initState := archive.EntryState{
+		Media: map[string]archive.MediaState{},
+	}
+	txURL, _, _, _ := s.currentTranscriptionConfig()
 
 	// Media IDs are always assigned by the server (SCHEMA.md §8 SM 4 / R4-P4).
 	mediaList := make([]archive.MediaManifest, len(req.Media))
@@ -406,6 +418,47 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 				origRel:    origRel,
 			})
 		}
+
+		if it.Transcript != nil {
+			cleanText, cleanSource, cleanLang, wordsJSON, vttStr, vErr := validateSuppliedTranscript(it.Transcript, mm.DurationSec)
+			if vErr != nil {
+				return archive.EntryManifest{}, archive.EntryState{}, "", false, vErr
+			}
+			wordsRel := filepath.ToSlash(filepath.Join("media", mm.ID, "transcript.words.json"))
+			vttRel := filepath.ToSlash(filepath.Join("media", mm.ID, "captions.vtt"))
+			modelName := "client:" + cleanSource
+			suppliedNow := nowStr
+			initState.Media[mm.ID] = archive.MediaState{
+				Transcript: archive.TranscriptState{
+					Status:             "ready",
+					Model:              &modelName,
+					WordsRelpath:       &wordsRel,
+					VTTRelpath:         &vttRel,
+					Text:               &cleanText,
+					Language:           cleanLang,
+					SuppliedByUsername: &p.Username,
+					SuppliedUTC:        &suppliedNow,
+				},
+			}
+			transcriptFiles = append(transcriptFiles, pendingTranscriptFile{
+				wordsRel:  wordsRel,
+				wordsJSON: wordsJSON,
+				vttRel:    vttRel,
+				vttStr:    vttStr,
+			})
+		} else if mm.Origin == "local" && mm.OriginalRelpath != nil && strings.TrimSpace(*mm.OriginalRelpath) != "" {
+			mk := classifyJobMediaKind(mm.Mime, *mm.OriginalRelpath)
+			if mk == "audio" || mk == "video" {
+				trStatus := "none"
+				if txURL != "" {
+					trStatus = "pending"
+				}
+				initState.Media[mm.ID] = archive.MediaState{
+					Transcript: archive.TranscriptState{Status: trStatus},
+				}
+			}
+		}
+
 		mediaList[i] = mm
 	}
 
@@ -438,7 +491,7 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 	}
 
 	archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
-	entryDir, shaHex, err := archive.WriteNewEntry(archDir, m, archive.EntryState{})
+	entryDir, shaHex, err := archive.WriteNewEntry(archDir, m, initState)
 	if err != nil {
 		return archive.EntryManifest{}, archive.EntryState{}, "", false, err
 	}
@@ -470,6 +523,25 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 		}
 		movedFiles = append(movedFiles, movedUploadFile{stagingAbs: pl.stagingAbs, destAbs: destAbs})
 	}
+	for _, tf := range transcriptFiles {
+		wordsAbs, err := archive.SafeJoinInside(entryDir, filepath.FromSlash(tf.wordsRel))
+		if err != nil {
+			return archive.EntryManifest{}, archive.EntryState{}, "", false, err
+		}
+		vttAbs, err := archive.SafeJoinInside(entryDir, filepath.FromSlash(tf.vttRel))
+		if err != nil {
+			return archive.EntryManifest{}, archive.EntryState{}, "", false, err
+		}
+		if err := os.MkdirAll(filepath.Dir(wordsAbs), 0o755); err != nil {
+			return archive.EntryManifest{}, archive.EntryState{}, "", false, err
+		}
+		if err := archive.WriteFileAtomic(wordsAbs, tf.wordsJSON, 0o644); err != nil {
+			return archive.EntryManifest{}, archive.EntryState{}, "", false, err
+		}
+		if err := archive.WriteFileAtomic(vttAbs, []byte(tf.vttStr), 0o644); err != nil {
+			return archive.EntryManifest{}, archive.EntryState{}, "", false, err
+		}
+	}
 	// Reload canonical entry.json so assigned ID / normalized fields match disk verbatim.
 	raw, err := os.ReadFile(filepath.Join(entryDir, "entry.json"))
 	if err != nil {
@@ -480,7 +552,7 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 	}
 	var st archive.EntryState
 	if rawSt, err := os.ReadFile(filepath.Join(entryDir, "entry.state.json")); err == nil {
-		_ = json.Unmarshal(rawSt, &st)
+		_ = archive.DecodeJSONUseNumber(rawSt, &st)
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -811,6 +883,7 @@ func (s *Server) reviseEntryCore(
 	if rawSt, err := os.ReadFile(filepath.Join(entryDir, "entry.state.json")); err == nil {
 		_ = archive.DecodeJSONUseNumber(rawSt, &st)
 	}
+	s.ensureLocalAudioTranscriptStates(entryDir, entryID, next, &st)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

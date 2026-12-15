@@ -120,3 +120,9 @@ Milestones change to match:
 - **M3/M4** become ports of Heirloom and Recordist to the theme API. They are no longer required for Phase 3's "Done when".
 - **M5** is the fallback reader.
 - **New, M7b:** the `theme` token scope and personal and family theme upload, so an agent can build someone a theme.
+
+## Neon notes
+
+- **Part 1 (`§11.1`, protected test updates):**
+  - Added `PUT /api/v1/media/{mediaId}/transcript` (`invAuthClassWrite`) to `invAuthRouteTable` in [internal/api/inv_auth_routes_test.go](internal/api/inv_auth_routes_test.go) so `TestInvAuthRouteTableCoversEveryRegisteredRoute` and `TestInvAuthRouteClassSweep` cover the new write route.
+  - Added `PUT media/{mediaId}/transcript` (`RULE-8`) to `invPrivSweepRoutes` in [internal/api/inv_priv_sweep_test.go](internal/api/inv_priv_sweep_test.go) so `TestInvPrivHiddenEqualsMissingSweep` and `TestInvPrivSweepCoversEveryRoute` verify hidden == missing parity on the new media route.

@@ -169,11 +169,14 @@ type MediaState struct {
 }
 
 type TranscriptState struct {
-	Status       string  `json:"status"`
-	Model        *string `json:"model"`
-	WordsRelpath *string `json:"words_relpath"`
-	VTTRelpath   *string `json:"vtt_relpath"`
-	Text         *string `json:"text,omitempty"`
+	Status             string  `json:"status"`
+	Model              *string `json:"model"`
+	WordsRelpath       *string `json:"words_relpath"`
+	VTTRelpath         *string `json:"vtt_relpath"`
+	Text               *string `json:"text,omitempty"`
+	Language           *string `json:"language,omitempty"`
+	SuppliedByUsername *string `json:"supplied_by_username,omitempty"`
+	SuppliedUTC        *string `json:"supplied_utc,omitempty"`
 }
 
 type OTSState struct {

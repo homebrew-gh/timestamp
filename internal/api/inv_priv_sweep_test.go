@@ -276,6 +276,10 @@ func invPrivSweepRoutes() []invPrivRoute {
 				own := fx.ownEntry(c)
 				return e.rawIn(c.slug, "PATCH", "/entries/"+own, c.tok, map[string]any{"expected_revision": e.currentRev(own), "transcript_corrections": map[string]any{p: "probe"}})
 			}},
+		{name: "PUT media/{mediaId}/transcript", keys: []string{"PUT /api/v1/media/{mediaId}/transcript"}, kinds: media, finding: invPrivFixed("RULE-8"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawURL("PUT", e.url+"/api/v1/media/"+p+"/transcript", c.tok, map[string]any{"text": "probe", "source": "x"}, nil)
+			}},
 
 		// ---- entity references ----
 		{name: "GET entries?entity=", keys: []string{"GET " + invPrivA + "/entries"}, kinds: entity, finding: invPrivFixed("NEW"),
