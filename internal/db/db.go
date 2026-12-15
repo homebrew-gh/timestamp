@@ -1,6 +1,7 @@
 package db
 
 import (
+	"archive/zip"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -265,7 +266,172 @@ func Backup(ctx context.Context, sqlDB *sql.DB, backupsDir string, now time.Time
 		_ = d.Sync()
 		_ = d.Close()
 	}
+	if _, err := backupThemesForSnapshot(filepath.Dir(backupsDir), backupsDir, now); err != nil {
+		return "", fmt.Errorf("backup themes: %w", err)
+	}
 	return finalPath, nil
+}
+
+func backupThemesForSnapshot(dataDir, backupsDir string, now time.Time) (string, error) {
+	themesDir := filepath.Join(dataDir, "themes")
+	fi, err := os.Stat(themesDir)
+	if err != nil || !fi.IsDir() {
+		return "", nil
+	}
+	type themeFile struct {
+		rel string
+		abs string
+	}
+	var files []themeFile
+	err = filepath.WalkDir(themesDir, func(path string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		rel, rErr := filepath.Rel(themesDir, path)
+		if rErr != nil {
+			return rErr
+		}
+		files = append(files, themeFile{rel: filepath.ToSlash(rel), abs: path})
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(files) == 0 {
+		return "", nil
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
+
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return "", err
+	}
+	finalName := fmt.Sprintf("themes-%s.zip", now.UTC().Format("2006-01-02T150405Z"))
+	finalPath := filepath.Join(backupsDir, finalName)
+	tmpPath := filepath.Join(backupsDir, finalName+".tmp-"+hex.EncodeToString(suffix[:]))
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	zw := zip.NewWriter(f)
+	for _, tf := range files {
+		src, oErr := os.Open(tf.abs)
+		if oErr != nil {
+			_ = zw.Close()
+			_ = f.Close()
+			return "", oErr
+		}
+		w, cErr := zw.Create(tf.rel)
+		if cErr != nil {
+			_ = src.Close()
+			_ = zw.Close()
+			_ = f.Close()
+			return "", cErr
+		}
+		if _, cpErr := io.Copy(w, src); cpErr != nil {
+			_ = src.Close()
+			_ = zw.Close()
+			_ = f.Close()
+			return "", cpErr
+		}
+		_ = src.Close()
+	}
+	if err := zw.Close(); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return "", err
+	}
+	cleanup = false
+	_ = os.Chmod(finalPath, 0o600)
+	_ = os.Chtimes(finalPath, now.UTC(), now.UTC())
+	return finalPath, nil
+}
+
+// CompanionThemesBackupPath returns the sibling themes-*.zip path for a timestamp-*.db backup if it exists.
+func CompanionThemesBackupPath(dbBackupPath string) string {
+	dir := filepath.Dir(dbBackupPath)
+	base := filepath.Base(dbBackupPath)
+	if !strings.HasPrefix(base, "timestamp-") || !strings.HasSuffix(base, ".db") {
+		return ""
+	}
+	tsPart := strings.TrimSuffix(strings.TrimPrefix(base, "timestamp-"), ".db")
+	cand := filepath.Join(dir, "themes-"+tsPart+".zip")
+	if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+		return cand
+	}
+	return ""
+}
+
+// RestoreThemes restores a companion themes-*.zip snapshot safely into <dataDir>/themes.
+func RestoreThemes(themesZipPath, dataDir string) error {
+	zr, err := zip.OpenReader(themesZipPath)
+	if err != nil {
+		return fmt.Errorf("open themes backup %s: %w", themesZipPath, err)
+	}
+	defer zr.Close()
+
+	themesRoot, err := filepath.Abs(filepath.Join(dataDir, "themes"))
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(themesRoot, 0o755); err != nil {
+		return err
+	}
+	for _, zf := range zr.File {
+		if zf.FileInfo().IsDir() || zf.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		clean := filepath.ToSlash(filepath.Clean(strings.ReplaceAll(zf.Name, "\\", "/")))
+		if clean == "." || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
+			return fmt.Errorf("unsafe theme backup entry %q", zf.Name)
+		}
+		dest := filepath.Join(themesRoot, filepath.FromSlash(clean))
+		rel, rErr := filepath.Rel(themesRoot, dest)
+		if rErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("unsafe theme backup path %q", zf.Name)
+		}
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return err
+		}
+		rc, oErr := zf.Open()
+		if oErr != nil {
+			return oErr
+		}
+		out, wErr := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		if wErr != nil {
+			_ = rc.Close()
+			return wErr
+		}
+		_, cpErr := io.Copy(out, io.LimitReader(rc, 50<<20))
+		_ = rc.Close()
+		cErr := out.Close()
+		if cpErr != nil {
+			return cpErr
+		}
+		if cErr != nil {
+			return cErr
+		}
+	}
+	return nil
 }
 
 // BackupIfStale checks backupsDir for recent timestamp-*.db snapshots and takes a
@@ -307,6 +473,9 @@ func BackupIfStale(ctx context.Context, sqlDB *sql.DB, backupsDir string, now ti
 	}
 	if keepCount > 0 && len(existing) > keepCount {
 		for _, old := range existing[:len(existing)-keepCount] {
+			if tp := CompanionThemesBackupPath(old); tp != "" {
+				_ = os.Remove(tp)
+			}
 			_ = os.Remove(old)
 		}
 	}

@@ -1697,7 +1697,7 @@ func (s *Service) CreateScopedToken(ctx context.Context, caller *Principal, kind
 	}
 	for _, sc := range scopes {
 		switch sc {
-		case "read", "draft", "write", "backlink":
+		case "read", "draft", "write", "backlink", "theme":
 		default:
 			return nil, fmt.Errorf("%w: unknown scope %q", ErrValidation, sc)
 		}
@@ -2187,7 +2187,7 @@ func extractTag(ev *nostr.Event, key string) string {
 }
 
 func allVisibilities() []string { return []string{"private", "family", "after_death", "public"} }
-func fullUserScopes() []string  { return []string{"read", "draft", "write", "backlink"} }
+func fullUserScopes() []string  { return []string{"read", "draft", "write", "backlink", "theme"} }
 
 // LookupPasswordResetCandidate returns the active user's ID and canonical verified email
 // if and only if the account is active, has a verified email matching email, and has email_reset_allowed = 1.

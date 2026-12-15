@@ -1,0 +1,89 @@
+:root {
+  --ts-bg: #ffffff;
+  --ts-surface: #f5f5f5;
+  --ts-text: #1a1a1a;
+  --ts-muted: #555555;
+  --ts-accent: #1d4ed8;
+  --ts-on-accent: #ffffff;
+  --ts-danger: #b91c1c;
+  --ts-radius: 6px;
+  --ts-space: 8px;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  font-family: system-ui, -apple-system, sans-serif;
+  background: var(--ts-bg);
+  color: var(--ts-text);
+  display: flex;
+  flex-direction: column;
+}
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ts-space);
+  padding: calc(var(--ts-space) * 1.2) calc(var(--ts-space) * 2);
+  background: var(--ts-surface);
+  border-bottom: 1px solid #d4d4d4;
+}
+.topbar-group { display: flex; align-items: center; gap: var(--ts-space); flex-wrap: wrap; }
+button, input, select, textarea {
+  font: inherit;
+  border-radius: var(--ts-radius);
+  padding: 6px 10px;
+  border: 1px solid #bdbdbd;
+  background: var(--ts-bg);
+  color: var(--ts-text);
+}
+button.primary {
+  background: var(--ts-accent);
+  color: var(--ts-on-accent);
+  border-color: var(--ts-accent);
+}
+button.danger {
+  color: var(--ts-danger);
+  border-color: var(--ts-danger);
+}
+a.btn-link {
+  display: inline-block;
+  padding: 6px 10px;
+  border-radius: var(--ts-radius);
+  border: 1px solid #bdbdbd;
+  text-decoration: none;
+  color: var(--ts-text);
+  background: var(--ts-bg);
+}
+#login-screen {
+  max-width: 420px;
+  margin: 48px auto;
+  padding: 24px;
+  background: var(--ts-surface);
+  border-radius: var(--ts-radius);
+  border: 1px solid #d4d4d4;
+}
+#login-screen label { display: block; margin-top: 10px; font-weight: 600; }
+#login-screen input { width: 100%; margin-top: 4px; }
+#theme-frame {
+  flex: 1;
+  width: 100%;
+  border: 0;
+  background: var(--ts-bg);
+}
+dialog#action-modal {
+  max-width: 520px;
+  width: calc(100% - 24px);
+  border-radius: var(--ts-radius);
+  border: 1px solid #bdbdbd;
+  background: var(--ts-surface);
+  color: var(--ts-text);
+  padding: 18px;
+}
+dialog#action-modal::backdrop { background: rgba(0,0,0,0.45); }
+.field { margin-top: 10px; }
+.field label { display: block; font-size: 0.9em; color: var(--ts-muted); }
+.field input, .field select, .field textarea { width: 100%; margin-top: 4px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.error-msg { color: var(--ts-danger); margin-top: 8px; }
+.hidden { display: none !important; }

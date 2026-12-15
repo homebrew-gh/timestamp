@@ -428,6 +428,15 @@ var invPrivExcludedRoutes = map[string]string{
 	"GET /api/v1/media/{mediaId}/thumb":                "media streaming hidden==missing parity (TestInvP2MediaHiddenEqualsMissing)",
 	"GET /api/v1/media/{mediaId}/words.json":           "media streaming hidden==missing parity (TestInvP2MediaHiddenEqualsMissing)",
 	"GET /api/v1/media/{mediaId}/captions.vtt":         "media streaming hidden==missing parity (TestInvP2MediaHiddenEqualsMissing)",
+	"GET /{$}":                      "public root shell HTML (§11.2)",
+	"GET /shell/{path...}":          "public static shell assets (§11.2)",
+	"GET /themes/{path...}":         "sandboxed static/capability-keyed theme assets (§11.2)",
+	"GET " + invPrivA + "/theme":    "caller/archive display theme selection, no private record refs (§11.2)",
+	"GET /api/v1/me/themes":         "caller's own personal themes (TestInvP3PersonalThemes)",
+	"PUT /api/v1/me/themes/{id}":    "caller's own personal themes (TestInvP3PersonalThemes)",
+	"DELETE /api/v1/me/themes/{id}": "caller's own personal themes (TestInvP3PersonalThemes)",
+	"GET /read/{slug}/":             "fallback reader list hidden==missing parity (TestInvP3FallbackReader)",
+	"GET /read/{slug}/{entryId}":    "fallback reader detail hidden==missing parity (TestInvP3FallbackReader)",
 }
 
 // invPrivOptionalExclusions may be absent from server.go (SCHEMA §8 routes the

@@ -237,6 +237,15 @@ func (s *Server) handlePutArchivePrefs(w http.ResponseWriter, r *http.Request, p
 		s.writeError(w, err)
 		return
 	}
+	if rawTheme, hasTheme := obj["theme"]; hasTheme && rawTheme != nil {
+		themeID, ok := rawTheme.(string)
+		themeID = strings.TrimSpace(themeID)
+		if !ok || !s.isValidArchiveDefaultTheme(r.Context(), acc.ArchiveID, themeID) {
+			s.writeError(w, errUnknownTheme)
+			return
+		}
+		obj["theme"] = themeID
+	}
 	norm, _ := json.Marshal(obj)
 	nowStr := s.now().Format(time.RFC3339)
 	if _, err := s.db.ExecContext(r.Context(),

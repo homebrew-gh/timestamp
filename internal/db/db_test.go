@@ -204,7 +204,7 @@ func TestMigration0005UploadsTableAndFKCheck(t *testing.T) {
 	_ = rows.Close()
 	_ = sqlDB.Close()
 
-	// Verify Down migration (v5 -> v4) symmetrically drops uploads and restores auth_challenges v4 CHECK.
+	// Verify Down migration (v6 -> v4) symmetrically drops user_themes + uploads and restores auth_challenges v4 CHECK.
 	wantV4Raw, err := os.ReadFile(filepath.Join("testdata", "legacy_sqlite_master.txt"))
 	if err != nil {
 		t.Fatalf("read legacy schema golden: %v", err)
@@ -222,14 +222,69 @@ func TestMigration0005UploadsTableAndFKCheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("goose.NewProvider: %v", err)
 	}
-	if _, err := prov.Down(context.Background()); err != nil {
-		t.Fatalf("prov.Down (0005 -> 0004): %v", err)
+	if _, err := prov.DownTo(context.Background(), 4); err != nil {
+		t.Fatalf("prov.DownTo(4): %v", err)
 	}
 	if got := dumpSchemaMaster(t, migDB); got != string(wantV4Raw) {
-		t.Fatalf("[P2-R4] sqlite_master after 0005 Down differs from v4 golden schema")
+		t.Fatalf("[P2-R4] sqlite_master after DownTo(4) differs from v4 golden schema")
 	}
 	if _, err := prov.Up(context.Background()); err != nil {
-		t.Fatalf("prov.Up back to 0005 failed: %v", err)
+		t.Fatalf("prov.Up back to latest failed: %v", err)
+	}
+}
+
+func TestMigration0006UserThemesAndFKCheck(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v6.db")
+	sqlDB, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	for _, name := range []string{"user_themes", "idx_user_themes_serve_key"} {
+		var count int
+		if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = ?`, name).Scan(&count); err != nil || count != 1 {
+			_ = sqlDB.Close()
+			t.Fatalf("expected sqlite object %s after migration 0006, count=%d err=%v", name, count, err)
+		}
+	}
+	rows, err := sqlDB.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		_ = sqlDB.Close()
+		t.Fatalf("foreign_key_check: %v", err)
+	}
+	if rows.Next() {
+		_ = rows.Close()
+		_ = sqlDB.Close()
+		t.Fatalf("unexpected foreign_key_check violation after Open")
+	}
+	_ = rows.Close()
+	_ = sqlDB.Close()
+
+	migDB, err := openMigrationDB(dbPath)
+	if err != nil {
+		t.Fatalf("openMigrationDB: %v", err)
+	}
+	defer migDB.Close()
+	sub, err := fs.Sub(migrationsFS, "migrations")
+	if err != nil {
+		t.Fatalf("fs.Sub: %v", err)
+	}
+	prov, err := goose.NewProvider(goose.DialectSQLite3, migDB, sub)
+	if err != nil {
+		t.Fatalf("goose.NewProvider: %v", err)
+	}
+	if _, err := prov.Down(context.Background()); err != nil {
+		t.Fatalf("prov.Down (0006 -> 0005): %v", err)
+	}
+	var cnt int
+	if err := migDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'user_themes'`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("expected user_themes dropped on Down, count=%d err=%v", cnt, err)
+	}
+	if _, err := prov.Up(context.Background()); err != nil {
+		t.Fatalf("prov.Up (0005 -> 0006): %v", err)
+	}
+	if err := migDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'user_themes'`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("expected user_themes recreated on Up, count=%d err=%v", cnt, err)
 	}
 }
 

@@ -140,3 +140,79 @@ func TestP3TranscriptValidationPrecedenceAndDraftDone(t *testing.T) {
 		t.Fatalf("live != rebuilt after transcript regression tests (%d diffs)", n)
 	}
 }
+
+func TestP3ThemeContrastReindexAndReaderPagination(t *testing.T) {
+	// 1. Contrast guard preserves valid high-contrast dark tokens and resets unsafe ones.
+	darkValid := sanitizeThemeTokens(map[string]any{
+		"mode":            "dark",
+		"color.bg":        "#111111",
+		"color.surface":   "#1e1e1e",
+		"color.text":      "#f4f4f5",
+		"color.accent":    "#60a5fa",
+		"color.on_accent": "#0f172a",
+		"color.danger":    "#fca5a5",
+		"radius":          12,
+		"space":           10,
+	})
+	if darkValid["color.bg"] != "#111111" || darkValid["color.text"] != "#f4f4f5" || darkValid["color.danger"] != "#fca5a5" {
+		t.Fatalf("valid dark theme tokens wrongly altered: %v", darkValid)
+	}
+	badDanger := sanitizeThemeTokens(map[string]any{
+		"color.bg":      "#111111",
+		"color.surface": "#222222",
+		"color.text":    "#eeeeee",
+		"color.danger":  "#330000", // low contrast on #222222 -> resets danger + surface, then text
+	})
+	if badDanger["color.danger"] != "#b91c1c" || badDanger["color.surface"] != "#f5f5f5" {
+		t.Fatalf("unsafe danger/surface pair did not fall back: %v", badDanger)
+	}
+
+	// 2. Upload personal theme, run reindex, and verify theme stays intact + live == rebuilt.
+	e := invP3Setup(t, false)
+	up := e.uploadTheme(e.r.tok, "dark-book", invP3Zip(t, invP3ThemeFiles("dark-book", map[string]any{
+		"color.bg":        "#111111",
+		"color.surface":   "#1e1e1e",
+		"color.text":      "#f4f4f5",
+		"color.danger":    "#fca5a5",
+		"color.accent":    "#60a5fa",
+		"color.on_accent": "#0f172a",
+	})))
+	if up.code != 200 {
+		t.Fatalf("upload personal theme -> %s", up)
+	}
+	if n := e.r.assertLiveEqualsRebuilt("P3-THEME"); n != 0 {
+		t.Fatalf("live != rebuilt after theme upload (%d diffs)", n)
+	}
+	if _, err := os.Stat(filepath.Join(e.r.absData, "themes", "user")); err != nil {
+		t.Fatalf("themes dir vanished after reindex: %v", err)
+	}
+
+	// 3. Fallback reader lists 50 per page with ?before= pagination and renders transcript + world.
+	entryID, _ := e.audioEntry("P3-READER-MEDIA", e.r.tok, "family", "READER-AUDIO", map[string]any{
+		"transcript": map[string]any{"text": "unique-reader-transcript-phrase", "source": "hermes"},
+	})
+	// Check detail page shows transcript and no <script.
+	det := e.get(e.r.tok, "/read/family/"+entryID)
+	if det.code != 200 || !bytes.Contains(det.body, []byte("unique-reader-transcript-phrase")) || bytes.Contains(bytes.ToLower(det.body), []byte("<script")) {
+		t.Fatalf("reader detail missing transcript or has script: code=%d", det.code)
+	}
+	for i := 0; i < 52; i++ {
+		e.r.mustCreate(map[string]any{"visibility": "family", "title": "PageEntry"})
+	}
+	p1 := e.get(e.r.tok, "/read/family/")
+	if p1.code != 200 || bytes.Count(p1.body, []byte("<article>")) != 50 {
+		t.Fatalf("expected 50 articles on reader page 1, got %d (code %d)", bytes.Count(p1.body, []byte("<article>")), p1.code)
+	}
+	marker := []byte(`?before=`)
+	idx := bytes.Index(p1.body, marker)
+	if idx < 0 {
+		t.Fatalf("expected Older entries ?before= pagination link on page 1")
+	}
+	rest := p1.body[idx+len(marker):]
+	end := bytes.IndexByte(rest, '"')
+	cursor := string(rest[:end])
+	p2 := e.get(e.r.tok, "/read/family/?before="+cursor)
+	if p2.code != 200 || bytes.Count(p2.body, []byte("<article>")) != 3 {
+		t.Fatalf("expected 3 remaining articles on reader page 2, got %d (code %d)", bytes.Count(p2.body, []byte("<article>")), p2.code)
+	}
+}

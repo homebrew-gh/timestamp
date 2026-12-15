@@ -33,6 +33,8 @@ const (
 	invAuthClassCreateArch = "createarch" // needs write scope and an all-archives token
 	invAuthClassPrivRead   = "privread"   // read scope + private visibility (hidden = 404 is a denial)
 	invAuthClassPrivWrite  = "privwrite"  // write scope + private visibility (hidden = 404 is a denial)
+	invAuthClassTheme      = "theme"      // needs theme scope (or human session/NIP-98)
+	invAuthClassReader     = "reader"     // HTML fallback reader: 303 to / when unauthenticated, read scope otherwise
 	// logout works with an expired or revoked cookie (SCHEMA §8): anonymous may get 2xx
 	// (it just clears cookies) or 401; a token calling it may be refused or end only
 	// itself, never the user's sessions (R4-A8).
@@ -258,6 +260,15 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"PUT /api/v1/media/{mediaId}/transcript", "put media transcript", invAuthClassWrite, func(*invAuthFixture) (string, any) {
 		return "/api/v1/media/nonexistent/transcript", map[string]any{"text": "hi", "source": "x"}
 	}, false},
+	{"GET /{$}", "shell root", invAuthClassPublic, invAuthP("/"), false},
+	{"GET /shell/{path...}", "shell asset", invAuthClassPublic, invAuthP("/shell/shell.css"), false},
+	{"GET /themes/{path...}", "builtin theme asset", invAuthClassPublic, invAuthP("/themes/builtin/plain/theme.json"), false},
+	{"GET /api/v1/archives/{slug}/theme", "effective theme", invAuthClassRead, invAuthP(invAuthF + "/theme"), false},
+	{"GET /api/v1/me/themes", "list personal themes", invAuthClassTheme, invAuthP("/api/v1/me/themes"), false},
+	{"PUT /api/v1/me/themes/{id}", "upload personal theme", invAuthClassTheme, invAuthP("/api/v1/me/themes/x"), false},
+	{"DELETE /api/v1/me/themes/{id}", "delete personal theme", invAuthClassTheme, invAuthP("/api/v1/me/themes/x"), false},
+	{"GET /read/{slug}/", "fallback reader list", invAuthClassReader, invAuthP("/read/family/"), false},
+	{"GET /read/{slug}/{entryId}", "fallback reader entry", invAuthClassReader, invAuthP("/read/family/nonexistent"), false},
 
 	// Destructive rows last.
 	{"POST /api/v1/archives/{slug}/drafts/{id}/done", "draft done", invAuthClassWrite, func(fx *invAuthFixture) (string, any) {
@@ -392,6 +403,10 @@ func invAuthExpectAllowed(sp invAuthSpec, row invAuthRouteRow) bool {
 		return sp.has("read") && sp.hasVis("private")
 	case invAuthClassPrivWrite:
 		return sp.has("write") && sp.hasVis("private")
+	case invAuthClassTheme:
+		return sp.has("theme")
+	case invAuthClassReader:
+		return sp.has("read")
 	}
 	return false
 }
@@ -536,6 +551,17 @@ func TestInvAuthRouteClassSweep(t *testing.T) {
 					continue // no gate to check; sign-in routes have their own suites
 				}
 				if sp.session && row.ctrlSkip {
+					continue
+				}
+				if row.class == invAuthClassReader && sp.anonymous {
+					noFollow := *r.c
+					noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+					code, out := doJSON(t, &noFollow, method, r.ts.URL+path, "", body)
+					executed[sp.name]++
+					if code != http.StatusSeeOther {
+						t.Errorf("[%s] anonymous %s %s (%s) -> %d %v; want 303 redirect to /",
+							invAuthFindingFor(row), method, path, row.name, code, out["error"])
+					}
 					continue
 				}
 				code, out := doJSON(t, r.c, method, r.ts.URL+path, tok, body)

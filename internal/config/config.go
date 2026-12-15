@@ -101,6 +101,12 @@ func (c Config) StagingWorldDir() string { return filepath.Join(c.DataDir, "stag
 // StagingUploadsDir returns the temporary tus upload directory (mode 0700).
 func (c Config) StagingUploadsDir() string { return filepath.Join(c.DataDir, "staging", "uploads") }
 
+// ThemesDir returns the root directory containing user and archive themes.
+func (c Config) ThemesDir() string { return filepath.Join(c.DataDir, "themes") }
+
+// StagingThemesDir returns the temporary staging directory for uploaded theme zips.
+func (c Config) StagingThemesDir() string { return filepath.Join(c.DataDir, "staging", "themes") }
+
 // SecretsDir returns the directory containing server secrets.
 func (c Config) SecretsDir() string { return filepath.Join(c.DataDir, "secrets") }
 
@@ -118,6 +124,9 @@ func EnsureLayout(dataDir string) error {
 		{filepath.Join(dataDir, "backups"), 0o755},
 		{filepath.Join(dataDir, "staging", "world"), 0o755},
 		{filepath.Join(dataDir, "staging", "uploads"), 0o700},
+		{filepath.Join(dataDir, "staging", "themes"), 0o755},
+		{filepath.Join(dataDir, "themes", "user"), 0o755},
+		{filepath.Join(dataDir, "themes", "archive"), 0o755},
 		{filepath.Join(dataDir, "secrets"), 0o700},
 	}
 	for _, d := range dirs {

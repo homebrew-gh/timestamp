@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>TimeStamp</title>
+  <link rel="stylesheet" href="/shell/shell.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-group">
+      <strong>TimeStamp</strong>
+      <select id="archive-select" class="hidden" aria-label="Archive"></select>
+      <a id="fallback-reader-link" class="btn-link" href="/read/family/">Fallback Reader</a>
+    </div>
+    <div id="user-controls" class="topbar-group hidden">
+      <span id="user-name"></span>
+      <button id="btn-shell-settings" type="button">Themes</button>
+      <button id="btn-logout" type="button">Sign out</button>
+    </div>
+  </header>
+
+  <section id="login-screen" class="hidden">
+    <h1>Sign in to TimeStamp</h1>
+    <form id="login-form">
+      <label for="login-ident">Username or verified email</label>
+      <input id="login-ident" name="identifier" autocomplete="username" required>
+      <label for="login-pass">Password</label>
+      <input id="login-pass" name="password" type="password" autocomplete="current-password" required>
+      <div class="modal-actions">
+        <button id="btn-nostr" type="button">Sign in with Nostr</button>
+        <button class="primary" type="submit">Sign in</button>
+      </div>
+      <div id="login-error" class="error-msg"></div>
+    </form>
+  </section>
+
+  <iframe id="theme-frame" class="hidden" sandbox="allow-scripts" title="TimeStamp Theme"></iframe>
+
+  <dialog id="action-modal">
+    <form method="dialog" id="action-form">
+      <h2 id="action-title">Action</h2>
+      <div id="action-fields"></div>
+      <div id="action-error" class="error-msg"></div>
+      <div class="modal-actions">
+        <button id="action-cancel" type="button">Cancel</button>
+        <button id="action-submit" class="primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/shell/shell.js"></script>
+</body>
+</html>

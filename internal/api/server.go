@@ -322,6 +322,10 @@ func (s *Server) reservePasswordCheck(r *http.Request, targetUserID, ident strin
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/themes/") || strings.HasPrefix(r.URL.RawPath, "/themes/") || strings.HasPrefix(r.RequestURI, "/themes/") {
+		s.handleThemes(w, r)
+		return
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -421,6 +425,17 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/media/{mediaId}/words.json", s.withReadScope(s.handleMediaWordsJSON))
 	s.mux.HandleFunc("GET /api/v1/media/{mediaId}/captions.vtt", s.withReadScope(s.handleMediaCaptionsVTT))
 	s.mux.HandleFunc("PUT /api/v1/media/{mediaId}/transcript", s.withWriteScopeMaxBody(10<<20, s.handlePutMediaTranscript))
+
+	// Shell, sandboxed themes, personal theme API, and no-script fallback reader (SCHEMA.md §11.2)
+	s.mux.HandleFunc("GET /{$}", s.handleShellRoot)
+	s.mux.HandleFunc("GET /shell/{path...}", s.handleShellAsset)
+	s.mux.HandleFunc("GET /themes/{path...}", s.handleThemes)
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/theme", s.withReadScope(s.handleGetArchiveTheme))
+	s.mux.HandleFunc("GET /api/v1/me/themes", s.withThemeScope(s.handleListMeThemes))
+	s.mux.HandleFunc("PUT /api/v1/me/themes/{id}", s.withThemeUploadScope(s.handlePutMeTheme))
+	s.mux.HandleFunc("DELETE /api/v1/me/themes/{id}", s.withThemeScope(s.handleDeleteMeTheme))
+	s.mux.HandleFunc("GET /read/{slug}/", s.handleReaderList)
+	s.mux.HandleFunc("GET /read/{slug}/{entryId}", s.handleReaderEntry)
 }
 
 // SetPublicURL updates the server's configured canonical PublicURL (useful for tests or CLI flags).
@@ -687,9 +702,9 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, auth.ErrConflict), errors.Is(err, archive.ErrConflict):
 		status = http.StatusConflict
 		msg = err.Error()
-	case errors.Is(err, errInvalidTranscript):
+	case errors.Is(err, errInvalidTranscript), errors.Is(err, errInvalidTheme), errors.Is(err, errUnknownTheme):
 		status = http.StatusBadRequest
-		msg = errInvalidTranscript.Error()
+		msg = err.Error()
 	case errors.Is(err, auth.ErrInvalidBody):
 		status = http.StatusBadRequest
 		msg = auth.ErrInvalidBody.Error()

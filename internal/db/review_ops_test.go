@@ -94,3 +94,41 @@ func TestMustFix18_BackupIfStaleRetentionAndRestore(t *testing.T) {
 		t.Fatalf("expected Restore to reject corrupt backup")
 	}
 }
+
+func TestThemesIncludedInBackupAndRestore(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "timestamp.db")
+	backupsDir := filepath.Join(dir, "backups")
+	sqlDB, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer sqlDB.Close()
+
+	themeFile := filepath.Join(dir, "themes", "user", "u1", "my-theme", "theme.json")
+	if err := os.MkdirAll(filepath.Dir(themeFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(themeFile, []byte(`{"id":"my-theme"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outPath, err := Backup(context.Background(), sqlDB, backupsDir, time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("Backup: %v", err)
+	}
+	themesZip := CompanionThemesBackupPath(outPath)
+	if themesZip == "" {
+		t.Fatalf("expected companion themes-*.zip next to %s", outPath)
+	}
+
+	// Remove themes dir and restore from backup zip.
+	_ = os.RemoveAll(filepath.Join(dir, "themes"))
+	if err := RestoreThemes(themesZip, dir); err != nil {
+		t.Fatalf("RestoreThemes: %v", err)
+	}
+	got, err := os.ReadFile(themeFile)
+	if err != nil || string(got) != `{"id":"my-theme"}` {
+		t.Fatalf("expected restored theme file, got %q err=%v", string(got), err)
+	}
+}

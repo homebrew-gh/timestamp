@@ -124,7 +124,7 @@ func TestInvStoreDBOnlyStateSurvivesReindex(t *testing.T) {
 	r.mustOK("draft", code, res, 201)
 	code, res = r.do("PUT", "/preferences", map[string]any{"theme": "heirloom"})
 	r.mustOK("prefs", code, res, 200, 204)
-	code, res = r.do("PUT", "/display-defaults", map[string]any{"theme": "heirloom"})
+	code, res = r.do("PUT", "/display-defaults", map[string]any{"theme": "plain"})
 	r.mustOK("display defaults", code, res, 200, 204)
 	code, res = r.do("POST", "/invitations", map[string]any{"role": "contributor", "email": "x@example.com"})
 	r.mustOK("invite", code, res, 201)

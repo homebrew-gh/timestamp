@@ -1616,7 +1616,7 @@ The shell also sends `{v:1, event: "changed"}` when the sync feed reports a chan
 
 **The `theme` token scope.** The scopes a token may carry are `read`, `draft`, `write` and `backlink`; this section adds `theme`. A token with only `theme` may call `PUT`, `GET` and `DELETE /api/v1/me/themes...` and nothing else, so a person can hand their agent a theme-building key that cannot read the archive. The `theme` scope is never implied by `write`.
 
-Backups include `themes/` (personal and family themes are user work). Reindex never reads it.
+Backups include `themes/` (personal and family themes are user work, indexed in `[db]` table `user_themes` added by migration `0006`: `(user_id, theme_id) PRIMARY KEY`, `name`, `version`, `entry`, `serve_key UNIQUE`, `tokens_json`, `updated_utc`). Reindex never reads `themes/`.
 
 ### 11.3 The `capture` scope: a person's own agent files entries
 

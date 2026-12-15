@@ -337,6 +337,26 @@ func TestInvAuthR4DeviceNeverAuthenticatesAlone(t *testing.T) {
 		expected++
 		method := strings.Fields(row.pattern)[0]
 		path, body := row.build(fx)
+		if row.class == invAuthClassReader {
+			noFollow := *e.c
+			noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			req, err := http.NewRequest(method, e.ts.URL+path, nil)
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Header.Add("Origin", e.baseURL)
+			req.Header.Add("Cookie", invAuthCookieHdr(d))
+			resp, err := noFollow.Do(req)
+			if err != nil {
+				t.Fatalf("%s %s: %v", method, path, err)
+			}
+			_ = resp.Body.Close()
+			executed++
+			if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/" {
+				t.Errorf("[R4-A4] %s %s (%s) with only a device cookie -> %d Location=%q; want 303 Location=/ (device token never authenticates)", method, path, row.name, resp.StatusCode, resp.Header.Get("Location"))
+			}
+			continue
+		}
 		res := e.send(invAuthReq{method: method, path: path, jsonBody: body, header: invAuthHdr("Origin", e.baseURL, "Cookie", invAuthCookieHdr(d))})
 		executed++
 		if res.code != 401 {

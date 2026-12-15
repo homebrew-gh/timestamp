@@ -607,6 +607,12 @@ func runRestore(args []string) int {
 		fmt.Fprintf(os.Stderr, "restore failed: %v\n", err)
 		return 1
 	}
+	if themesZip := db.CompanionThemesBackupPath(backupPath); themesZip != "" {
+		if err := db.RestoreThemes(themesZip, *dataDir); err != nil {
+			fmt.Fprintf(os.Stderr, "restore themes failed: %v\n", err)
+			return 1
+		}
+	}
 	sqlDB, err := db.Open(cfg.DBPath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "reopen restored db: %v\n", err)
