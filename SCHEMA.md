@@ -37,10 +37,9 @@ These rules settle what is true when two copies disagree. Everything below follo
 ├── backups/
 │   └── timestamp-2026-12-13.db      # Nightly VACUUM INTO copy (accounts, tokens, prefs live only in the DB)
 ├── staging/
-│   └── world/                       # Nightly source-adapter captures (Citadel Wire Daily, weather, prices)
+│   └── world/                       # Nightly captures for dates with no entry yet (§10.9), kept 14 days
 │       └── 2026-12-12/
-│           ├── citadelwire.json
-│           └── openmeteo.json       # Promoted to archives/<slug>/world/ only if an entry lands on that date
+│           └── <archive id>.json    # Promoted to archives/<slug>/world/ only if an entry lands on that date
 └── archives/
     └── <archive-slug>/              # e.g., "family", "sam-research", "case-2026"
         ├── archive.json             # Archive metadata, kind, members (by username + role), adapter settings
@@ -817,7 +816,7 @@ CREATE TABLE entry_world_pins (
   PRIMARY KEY (entry_id, world_item_id)
 );
 
--- [db] Short-lived capture buffer; mirrors /data/staging/world/.
+-- [db] Reserved and unused: world staging is files only, in /data/staging/world/ (§10.9).
 CREATE TABLE world_staging (
   utc_date TEXT NOT NULL,
   adapter TEXT NOT NULL,
@@ -1373,7 +1372,7 @@ These are the mechanisms Phase 2 adds, agreed in `PHASE2_PROPOSALS.md` and `PHAS
   2. writes its files atomically, then `entry.state.json` (or the archive file);
   3. in one transaction updates the index and the job with `WHERE id = ? AND status = 'running' AND leased_by = ?`. If that matches 0 rows, the transaction rolls back and the worker restores the previous `entry.state.json` (INVARIANTS rule 3).
 - **Retries.** An unknown `kind` fails at once. A transient error requeues with `run_after_utc = now + min(30s · 2^(attempts−1), 1h)`; a permanent error, or `attempts >= max_attempts`, fails. Both clear `leased_by` and `lease_expires_utc` and set `last_error`.
-- **`dedupe_key`s** are exactly: `proxy:<entry>:<media>`, `thumb:<entry>:<media>`, `whisper:<entry>:<media>`, `ots_stamp:<entry>:<sha256 of entry.json>`, `ots_upgrade:<entry>`, `world_capture:<utc date>`. Producers insert with `ON CONFLICT DO NOTHING`.
+- **`dedupe_key`s** are exactly: `proxy:<entry>:<media>`, `thumb:<entry>:<media>`, `whisper:<entry>:<media>`, `ots_stamp:<entry>:<sha256 of entry.json>`, `ots_upgrade:<entry>`, `world_capture:<utc date>`, `world_promote:<archive id>:<utc date>`. Producers insert with `ON CONFLICT DO NOTHING`.
 - **What gets which job.** Only live (`deleted_utc IS NULL`), unencrypted (`encryption_mode = 'none'`), not fail-closed entries, and only `origin = 'local'` media:
   - `ffmpeg_proxy` for video and audio media with no `proxy_relpath`. Never for images.
   - `thumb` for image and video media missing `thumb_400_relpath` or `thumb_1080_relpath`.
@@ -1491,4 +1490,20 @@ AllowOutboundHostForTest(hostOrCIDR string)                 // as if listed in t
 OutboundClient(userSupplied bool) *http.Client              // the client feeds/webhooks (true) or admin integrations (false) use
 OutboundIPAllowed(addr netip.Addr) bool                     // the §10.4 address rule for user-supplied URLs
 TranscribeEndpointIsLocal(rawURL string, localFlag bool) bool
+RunSchedulerOnce(ctx context.Context) error                 // one scheduler pass at the server clock (§10.9)
 ```
+
+### 10.9 Scheduling, world days and sealing
+
+Added after the end-to-end check (`PHASE2_E2E_CHECK.md`, E1–E5).
+
+- **One scheduler.** `serve` runs one scheduler pass at startup and then every minute, using the server clock. Each pass queues `world_capture` for **yesterday's** UTC date `D` (`dedupe_key` `world_capture:<D>`, payload `{"utc_date":"<D>"}`), unless a job with that `dedupe_key` already exists in any status. So each date is captured once, after it has ended. Test seam: `RunSchedulerOnce(ctx context.Context) error` runs one pass (§10.8).
+- **Capture.** For each archive with `world_context_enabled = 1`, `world_capture` runs that archive's enabled adapters for `D`.
+  - If the archive has a live entry whose `date_about` range includes `D` (`date_start <= D <= date_end`), the items go straight into `world/<YYYY>/<D>.json` (as before).
+  - Otherwise they go to `staging/world/<D>/<archive id>.json`, in the same shape, and nothing is written under `archives/`.
+- **Promote on entry.** When an entry is created or revised (not encrypted) and a staging file exists for a date in its `date_about` range, the server queues `world_promote` (`dedupe_key` `world_promote:<archive id>:<D>`). It moves that staging file into `world/<YYYY>/<D>.json` under `LockArchive`, without calling any adapter again. Staging files older than 14 days are removed by `cleanup`. The `world_staging` table is reserved and unused: staging is files only.
+- **Weather is readable.** The Open-Meteo adapter asks for the captured date only (adds `start_date` and `end_date` = `D` to its URL, a custom one included), and the item's `summary` is one line built from that date's daily values, e.g. `High 12.3°C, low 4.5°C, precipitation 0.8 mm`. It is never the raw response.
+- **Calendars.** `serve --ots` with no `--ots-calendars` uses `https://a.pool.opentimestamps.org, https://b.pool.opentimestamps.org, https://a.pool.eternitywall.com, https://ots.btc.catallaxy.com`. A server with sealing on but no calendars (only reachable through `config.Config` directly) never reports a stamp as done: `ots_stamp` fails with `last_error` `no OTS calendars configured`.
+- **Stamp at every calendar.** `ots_stamp` submits the digest to every configured calendar and merges every answer into one proof (a fork per calendar, as the reference client does). It succeeds when at least one calendar answers, and fails transiently only when none does.
+- **Waiting for Bitcoin is not a failure.** When every pending calendar answers "not yet", `ots_upgrade` is requeued for `now + 1h` and the attempt doesn't count toward `max_attempts`. It fails only once the proof has been pending for 7 days (`last_error` `not anchored after 7 days`). Any other error is handled as in §10.2. Upgrade asks every pending calendar, and the first Bitcoin attestation wins.
+- **Proofs follow the reference format.** Every `entry.json.ots` the server writes is read without error by the reference client's `ots info`. CI runs that check when `TIMESTAMP_OTS_CLI` names the client.
