@@ -88,7 +88,7 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 
 **Done when (Met 13 Dec 2026):** Timelinize notes and Shoutrrr fork are recorded, and [`SCHEMA.md`](SCHEMA.md) (v0.1) + [`BRIEF.md`](BRIEF.md) + [`ROADMAP.md`](ROADMAP.md) are clean and consistent.
 
-### Phase 1: Core server & basic multi-user — In review (13 Dec 2026)
+### Phase 1: Core server & basic multi-user — Completed (14 Dec 2026)
 
 - Go binary: config, `/data/secrets/server.key` initialization on first startup, SQLite (`WAL` + `FTS5`) with `goose` migrations, plain-folder layout, stdlib `net/http` handlers.
 - Accounts and sign-in: **Sign in with Nostr** as the primary method, email and password for everyone else, several keys per account (rotation = add new, remove old, which ends that key's sessions), invitation-only joining by email link or npub, and admin password resets. The server only verifies one kind of thing, a NIP-98 signed event: the browser extension (NIP-07), Amber (NIP-55) and remote signers (NIP-46 `bunker://`) all run on the client and produce that same event, so the server opens no relay connections in this phase. Archive membership, and strict `private` vs. `family` visibility enforcement on every read (included early so real family dogfooding works cleanly).
@@ -109,7 +109,7 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 6. **Sign-in drill:** one person signs in with Amber and with a browser extension, another with only email and password; removing a key ends its sessions, and neither person can remove their last way in.
 7. **Invariant suites and drills pass** (`go test ./...` and `go test -tags drills ./internal/drills ./internal/api -timeout 40m`) as committed in `f62d094`, with no invariant test weakened and the mechanisms built as SCHEMA.md §6 and §8 specify. Spec changes go through a written proposal first, and any test changes in the same commit.
 
-**Phase 1 close-out (fixed 14 Dec 2026).** Phase 1 is done when checks 1–7 are met. The review after that round is a check against this bar, not a fresh hunt:
+**Phase 1 close-out (fixed 14 Dec 2026; met 14 Dec 2026 at `e6c57b7`, see [PHASE1_ROUND6_REVIEW.md](PHASE1_ROUND6_REVIEW.md)).** Phase 1 is done when checks 1–7 are met. The review after that round is a check against this bar, not a fresh hunt:
 - It replays every earlier exploit, runs the suites and drills, and confirms no test was weakened and no spec rule was quietly bypassed.
 - Anything else noticed along the way blocks Phase 1 only if ordinary use or an ordinary member can trigger it: data loss, a privacy leak, or account takeover.
 - Everything else goes on the Phase 2 list.
@@ -118,6 +118,10 @@ The server is assumed to face the internet someday, so the auth hardening stays 
 
 ### Phase 2: Media, transcripts, sealing & core world context
 
+- **Carried over from Phase 1 review** (the full list is in [PHASE1_ROUND5_REVIEW.md](PHASE1_ROUND5_REVIEW.md), "Not blocking: Phase 2 list"). Do these first:
+  - R5-D4: make every migration re-runnable after a crash, before writing the next one.
+  - R5-D5: keep unknown fields in shared copies.
+  - R5-D2 and R5-D3: the two fail-open cases.
 - Resumable uploads via `tus/tusd`; originals SHA-256 hashed on arrival.
 - `ffmpeg`/`ffprobe` playback proxies and thumbnails + pure-Go EXIF extraction.
 - Pluggable OpenAI-compatible transcription endpoint (`TRANSCRIBE_URL`), generating word timings (`transcript.words.json`) and WebVTT (`captions.vtt`), with transcripts indexed in FTS5.
