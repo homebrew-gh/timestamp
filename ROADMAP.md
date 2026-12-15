@@ -138,6 +138,8 @@ The server is assumed to face the internet someday, so the auth hardening stays 
 - Extract a thin shared headless browser client (`TimeStampCore`) and connect both [`index.html`](index.html) (Recordist 3D) and [`heirloom.html`](heirloom.html) (Heirloom Journal) to `/api/v1/...`, replacing `localStorage` demo data.
 - Ship the plain, accessible fallback reader inside the core binary so broken themes never lock anyone out.
 - Use it with family for real for several weeks across private and shared entries; fix every workflow and API paper cut.
+- **Agents file memories too** (see [PHASE3_PROPOSALS.md](PHASE3_PROPOSALS.md)): clients and personal agents can bring their own transcript with word timings, server transcription becomes optional, and a narrow `capture` scope lets a person's own agent file new entries wherever it was explicitly allowed, tagged as agent-filed. A thin MCP server over the same API (upload, create, attach transcript, get proof) moves here from Phase 4.
+- Record from a phone in the browser, play back with words highlighted, and show *Sealing… / Sealed* and the day's world context, so Phase 2's "Done when" can be shown end to end.
 
 **Done when:** Your own family has used it for real for several weeks across private and shared memories, and nothing had to be fixed by editing files by hand.
 

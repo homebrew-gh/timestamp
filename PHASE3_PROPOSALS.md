@@ -63,3 +63,50 @@ A short `docs/agents.md` showing the three calls an agent makes: upload the audi
 
 - **2026-12-15, Sam: capture (option b).** In Sam's words, the agent "should probably be able to just file them for you with a tag". A person's own agent files new entries directly, tagged as agent-filed (`revision.drafted_by: "agent:<label>"`, shown in the app). It can't edit, share, widen visibility or delete. SCHEMA §9 security invariant 2 changes for the `capture` scope only, together with its tests, when this is folded into the spec.
 - **2026-12-15, Sam: capture reaches wherever it's explicitly allowed.** The agent may file anywhere its token was explicitly given: the archives in `archive_ids` and the visibilities in `allowed_visibilities`. Nothing is implied, so a capture token with no explicit list can file nowhere. It never exceeds its owner's own rights (§9 invariant 5), never files `after_death`, and never files into someone else's private space. The spec must make the grant visible when the token is created ("can file to: family, private") and revocable like any token.
+
+---
+
+# Phase 3 plan (prep, 2026-12-15)
+
+## Where things stand
+
+- **Server:** Phase 2 code is in (`2192068`), and 251 tests pass. Phase 2 stays *In review* until the end-to-end check finishes: tonight's world capture for an entry's own day, then *Sealed* and reference `ots verify` tomorrow. Transcription also needs a service.
+- **Front-ends:** `index.html` (Recordist 3D) and `heirloom.html` (Heirloom Journal) run entirely on `js/data.js`. That is a synchronous `TimeStamp.Data` object holding a made-up family (Arthur, Clara, Elena, Sam), a hard-coded world-by-date table, and new entries saved to `localStorage`. Nothing talks to the server yet. Recordist can already record audio (`MediaRecorder` in `js/inspector.js`). Heirloom's "Add Memory" accepts a photo and typed text.
+- **Not specified anywhere yet:** how the server serves the web app, browser sign-in for these pages, and the fallback reader.
+
+## Milestones
+
+| # | Milestone | Who | Notes |
+|---|---|---|---|
+| M0 | Phase 2 close-out | Claude | Finish the end-to-end check; close Phase 2 on Sam's word. |
+| M1 | Serve the web app from the binary | spec+tests Claude, code Neon | `embed.FS` at `/`, same origin as `/api/v1`, so the existing cookie sign-in and CSRF rules apply unchanged. Strict CSP, no third-party scripts. Google Fonts are self-hosted or dropped. A sign-in page (password and Nostr). |
+| M2 | `TimeStampCore` (shared headless client) | Neon, reviewed by Claude | One small JS module with no build step. Async API: `signIn`, `listArchives`, `listEntries(scope, filters)`, `getEntry`, `createEntry` (tus upload + create), `revise`, `share`, `search`, `world(date)`, `media URLs`, `pins`. It maps server records to the shape the two UIs render (people → entities, `dateAbout` → `date_about`, visibility). `data.js` keeps only presentation helpers (`renderPhotoArt`, date formatting). |
+| M3 | Heirloom on the real API | Neon | First, because it is the simpler UI and its form already matches an entry. Add a **record** button (phone microphone through `MediaRecorder`), resumable upload, playback with **word highlighting** from `words.json`, *Sealing… / Sealed* badges, and the day's world items. This makes the full Phase 2 "Done when" demo possible on a phone. |
+| M4 | Recordist 3D on the real API | Neon | Same core. The 3D views read the same data. |
+| M5 | Fallback reader | spec+tests Claude, code Neon | A plain, accessible, server-rendered HTML reader inside the binary (`/read/...`), with no JavaScript required. It lists entries, shows text, plays audio, shows the transcript and the seal status. It uses the same permission checks, so hidden equals missing applies here too (rule 8). It is always reachable when a theme breaks. |
+| M6 | Bring your own transcript + optional server transcription | spec+tests Claude, code Neon | P3-1 and P3-2 above. |
+| M7 | `capture` scope + thin MCP server + agent recipe | spec+tests Claude, code Neon | P3-3 and P3-4, with Sam's decisions. |
+| M8 | Dogfooding | Sam and family | Several weeks of real use. Every paper cut goes into a running `PHASE3_PAPERCUTS.md` and gets fixed. |
+
+M1 and M6 don't depend on each other, so the server spec for both can be written first while Neon builds M2.
+
+## Decisions for Sam
+
+1. **Serve the app from the binary at `/`** (recommended), or keep the pages as separate static files on another origin? Same origin keeps sign-in simple and safe.
+2. **The made-up demo family:** remove it from the real app (recommended). A `timestamp demo` command can seed a separate demo archive through the API, so the themes can still be shown off.
+3. **Heirloom first** (recommended), then Recordist.
+4. **Phone recording in the browser** (a web app you add to the home screen) is enough for Phase 3 (recommended). Native apps stay under "Later".
+
+## Findings from Phase 3 prep (2026-12-15)
+
+- **E6: new audio is never transcribed.** Nothing sets `transcript.status = "pending"` when audio is created through the API. On the e2e server, the uploaded recording has transcript status `""` on disk and `none` in the index, and no `whisper` job was ever queued. The Phase 2 transcription tests pass only because they plant `pending` by hand. Fixed by SCHEMA §11.1, tested by `TestInvP3NewAudioGetsServerTranscript`.
+- **E7: the model name is fixed at `whisper-1`.** Speaches and other local servers need their own model name (for example `Systran/faster-whisper-small`). SCHEMA §11.1 adds `TRANSCRIBE_MODEL`.
+- **Route.** The supplied-transcript route sits at `PUT /api/v1/media/{mediaId}/transcript`, next to the existing `GET /api/v1/media/{mediaId}/words.json`, instead of the longer entry path in P3-1. An agent needs only the media id it got back from the create call.
+
+## Sam's decisions on the Phase 3 plan (2026-12-15)
+
+1. **Interchangeable front ends, served by the TimeStamp instance itself.** Each user can pick or configure the interface that suits them; the backend never changes. The front-end primitives and the theme model are still to be discussed with Sam before M1 is specified.
+2. **Demo family stays built in for now**, as a reference to check functionality.
+3. **Bare-minimum interfaces first.** Neither Heirloom nor Recordist needs its full themed layout in Phase 3; a plain interface that exercises every function is enough. (M3/M4 shrink accordingly.)
+4. **Recording from the web app**; native apps later.
+5. **E6/E7 are fixed before Phase 3 starts**, as Phase 2 close-out (the Phase 2 "Done when" needs a transcript). The §11.1 supplied-transcript work ships in the same change.

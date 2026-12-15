@@ -1491,6 +1491,7 @@ OutboundClient(userSupplied bool) *http.Client              // the client feeds/
 OutboundIPAllowed(addr netip.Addr) bool                     // the §10.4 address rule for user-supplied URLs
 TranscribeEndpointIsLocal(rawURL string, localFlag bool) bool
 RunSchedulerOnce(ctx context.Context) error                 // one scheduler pass at the server clock (§10.9)
+SetTranscriptionModel(model string)                         // TRANSCRIBE_MODEL (§11.1)
 ```
 
 ### 10.9 Scheduling, world days and sealing
@@ -1507,3 +1508,33 @@ Added after the end-to-end check (`PHASE2_E2E_CHECK.md`, E1–E5).
 - **Stamp at every calendar.** `ots_stamp` submits the digest to every configured calendar and merges every answer into one proof (a fork per calendar, as the reference client does). It succeeds when at least one calendar answers, and fails transiently only when none does.
 - **Waiting for Bitcoin is not a failure.** When every pending calendar answers "not yet", `ots_upgrade` is requeued for `now + 1h` and the attempt doesn't count toward `max_attempts`. It fails only once the proof has been pending for 7 days (`last_error` `not anchored after 7 days`). Any other error is handled as in §10.2. Upgrade asks every pending calendar, and the first Bitcoin attestation wins.
 - **Proofs follow the reference format.** Every `entry.json.ots` the server writes is read without error by the reference client's `ots info`. CI runs that check when `TIMESTAMP_OTS_CLI` names the client.
+
+---
+
+## 11. Phase 3 mechanisms (normative)
+
+### 11.1 Transcripts: server, supplied, corrected
+
+A transcript is a derived layer. It lives in `entry.state.json` and `media/<id>/transcript.words.json` + `captions.vtt`, and is never stamped. The seal covers the original media through its SHA-256 in `entry.json` (§0 rule 3), so changing a transcript never touches `entry.json` or `entry.json.ots`. A human correction (`transcript_corrections`, §2) is authored content and outranks every other source.
+
+- **New audio and video get the server transcript only when an endpoint is set.** When an entry with `origin = 'local'` audio or video media is created or revised, and is unencrypted, each such media item without a transcript gets `transcript.status = "pending"` and a `whisper` job **if `TRANSCRIBE_URL` is set**. Otherwise its status is `"none"` and no job is queued. Today nothing sets `pending`, so new audio is never transcribed (PHASE3_PROPOSALS.md, E6).
+- **Model name.** The request's `model` field is `TRANSCRIBE_MODEL` (`config.Config.TranscribeModel`, flag `--transcribe-model`), defaulting to `whisper-1`. Local servers such as Speaches need their own model name (E7).
+- **Supplied transcript.** `PUT /api/v1/media/{mediaId}/transcript`, next to the existing `GET /api/v1/media/{mediaId}/words.json` and `captions.vtt`:
+  - Body: `{ "text": string, "source": string, "language"?: string, "words"?: [{ "word": string, "start": number, "end": number, "confidence"?: number }] }`.
+  - `source` is 1–64 characters of `[A-Za-z0-9._/-]`. The stored model is `"client:" + source`.
+  - **Checks** (any failure → `400 {"error":"invalid transcript"}`, and nothing on disk or in the database changes):
+    - `text` is non-empty after trimming and at most 1 MiB.
+    - At most 200,000 words.
+    - For each word: `0 <= start <= end`, and starts never decrease.
+    - When the media's duration is known (probe or `entry.json`), every `end <= duration + 1`.
+    - When `words` is given, `strings.Fields(text)` equals the list of `strings.TrimSpace(word)`, in order.
+  - **Who:** the owner of the entry holding the media, or an archive `owner`/`contributor` who can see the entry (the transcript-correction rule, §2). A reader who can see it gets `403`. A token needs `write` (or `capture` for an entry it filed, §11.3). An entry or media item the caller can't see answers exactly like a missing one: `404 {"error":"not found"}` (rule 8). Encrypted, read-only or fail-closed entries get the same `409`s as other writes.
+  - **Effect:**
+    - The server writes `transcript.words.json` (the words array, or `[]`) and builds `captions.vtt` itself, cutting cues at most 7 seconds or 12 words long; with no words, one cue over the whole duration.
+    - It sets `transcript` to `{status: "ready", model: "client:<source>", words_relpath, vtt_relpath, text}`, plus `supplied_by_username` and `supplied_utc` (kept like unknown fields, rule 4), and indexes the text for search.
+    - It cancels any queued `whisper` job for that media (the job becomes `done`).
+    - Answers `200` with the media's transcript state.
+    - Supplying again replaces the earlier supplied transcript.
+  - **Locking:** `EntryLocker.Lock(entryID)`, disk first, then one transaction. If the transaction fails, the previous files and `entry.state.json` are restored (rule 3).
+- **At creation.** Each media item in `POST /entries` and in draft Done may carry `"transcript": {...}` with the same shape and checks. That item is then `ready` from the start and never gets a `whisper` job.
+- **Precedence.** A correction beats a supplied transcript, which beats server output. A `whisper` job that finds the transcript already `ready` from a `client:` source commits nothing (`done`).
