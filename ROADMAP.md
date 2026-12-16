@@ -116,7 +116,7 @@ Each phase ends with a check that must pass before moving on. No fixed dates: th
 
 The server is assumed to face the internet someday, so the auth hardening stays in scope.
 
-### Phase 2: Media, transcripts, sealing & core world context
+### Phase 2: Media, transcripts, sealing & core world context — Completed (16 Dec 2026)
 
 - **Carried over from Phase 1 review** (the full list is in [PHASE1_ROUND5_REVIEW.md](PHASE1_ROUND5_REVIEW.md), "Not blocking: Phase 2 list"). Do these first:
   - R5-D4: make every migration re-runnable after a crash, before writing the next one.
@@ -132,6 +132,16 @@ The server is assumed to face the internet someday, so the auth hardening stays 
 - **In-process Go world adapters** behind a small `WorldAdapter` interface (`context.WithTimeout` + panic recovery): Citadel Wire, Open-Meteo, and generic RSS, plus nightly staging buffer, promote-on-entry, and headline pins.
 
 **Done when:** Dictate an entry on a phone → it plays back with words highlighted → today's Citadel Wire + weather attaches automatically → it shows *Sealed* the next day → the `.ots` proof verifies independently with the reference OpenTimestamps CLI.
+
+**Closed by Sam on 16 Dec 2026.** What was seen working on the local test server:
+- An entry sealed in Bitcoin block 980292. Its `.ots` proof was read by the reference OpenTimestamps client, and the block's merkle root was checked against a public explorer.
+- Weather attached automatically (Open-Meteo).
+- A real voice note was recorded in the browser and transcribed by local Whisper (Speaches, distil-large-v3), with word timings stored.
+
+Not yet shown, carried into Phase 3:
+- Recording from a **phone**. The server so far only answers on the laptop; phone access arrives with the Start9 package or a tunnel.
+- **Citadel Wire** attaching. It is waiting on the feed URL from Sam.
+- **Word highlighting** during playback, checked by eye in a theme.
 
 ### Phase 3: Daily family app (dogfooding)
 
