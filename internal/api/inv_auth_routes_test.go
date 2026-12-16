@@ -35,6 +35,7 @@ const (
 	invAuthClassPrivWrite  = "privwrite"  // write scope + private visibility (hidden = 404 is a denial)
 	invAuthClassTheme      = "theme"      // needs theme scope (or human session/NIP-98)
 	invAuthClassReader     = "reader"     // HTML fallback reader: 303 to / when unauthenticated, read scope otherwise
+	invAuthClassMCP        = "mcp"        // /mcp: only an mcp-kind key passes (SCHEMA §11.4); sessions and other tokens get 403
 	// logout works with an expired or revoked cookie (SCHEMA §8): anonymous may get 2xx
 	// (it just clears cookies) or 401; a token calling it may be refused or end only
 	// itself, never the user's sessions (R4-A8).
@@ -196,6 +197,12 @@ var invAuthRouteTable = []invAuthRouteRow{
 	}, false},
 	{"GET /api/v1/archives/{slug}/entries/{id}", "get private entry", invAuthClassPrivRead, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/entries/" + fx.privEntry, nil
+	}, false},
+	{"GET /api/v1/archives/{slug}/entries/{id}/proof", "family entry proof", invAuthClassRead, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entries/" + fx.famEntry + "/proof", nil
+	}, false},
+	{"POST /mcp", "mcp initialize", invAuthClassMCP, func(*invAuthFixture) (string, any) {
+		return "/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "sweep", "version": "1"}}}
 	}, false},
 	{"POST /api/v1/archives/{slug}/entries", "create family entry", invAuthClassWrite, func(*invAuthFixture) (string, any) {
 		return invAuthF + "/entries", map[string]any{"type": "text", "visibility": "family", "times": invAuthDate, "title": "T"}
@@ -407,6 +414,8 @@ func invAuthExpectAllowed(sp invAuthSpec, row invAuthRouteRow) bool {
 		return sp.has("theme")
 	case invAuthClassReader:
 		return sp.has("read")
+	case invAuthClassMCP:
+		return !sp.session && sp.kind == "mcp"
 	}
 	return false
 }

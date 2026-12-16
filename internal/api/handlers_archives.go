@@ -112,6 +112,22 @@ func (s *Server) handleListArchives(w http.ResponseWriter, r *http.Request, p *a
 		it.WorldContextEnabled = wInt == 1
 		out = append(out, it)
 	}
+	if !p.HasScope("read") {
+		// SCHEMA §11.4: a capture-only key learns only where it may file.
+		type slim struct {
+			ID    string `json:"id"`
+			Slug  string `json:"slug"`
+			Title string `json:"title"`
+		}
+		lim := []slim{}
+		for _, it := range out {
+			if !p.AllowsArchive("*") {
+				lim = append(lim, slim{ID: it.ID, Slug: it.Slug, Title: it.Title})
+			}
+		}
+		s.writeJSON(w, http.StatusOK, map[string]any{"archives": lim})
+		return
+	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"archives": out})
 }
 

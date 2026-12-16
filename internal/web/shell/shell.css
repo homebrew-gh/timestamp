@@ -87,3 +87,13 @@ dialog#action-modal::backdrop { background: rgba(0,0,0,0.45); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 .error-msg { color: var(--ts-danger); margin-top: 8px; }
 .hidden { display: none !important; }
+
+.check-group { display: flex; flex-direction: column; gap: 4px; }
+.check-group .check-row { display: flex; align-items: center; gap: 6px; font-weight: normal; margin: 0; }
+.check-group .check-row input { width: auto; margin: 0; }
+.key-list { margin: 0; padding-left: 1.2em; }
+.key-list button { margin-left: 6px; }
+
+.pw-wrap { position: relative; display: block; }
+.pw-wrap input { width: 100%; padding-right: 2.5em; box-sizing: border-box; }
+.pw-toggle { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); border: none; background: transparent; padding: 2px 6px; cursor: pointer; line-height: 1; }

@@ -20,7 +20,9 @@ import (
 	"github.com/homebrew-gh/timestamp/internal/auth"
 	"github.com/homebrew-gh/timestamp/internal/config"
 	"github.com/homebrew-gh/timestamp/internal/db"
+	"github.com/homebrew-gh/timestamp/internal/mcpserver"
 	"github.com/homebrew-gh/timestamp/internal/secrets"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/sys/unix"
 )
 
@@ -51,6 +53,8 @@ func main() {
 		os.Exit(runReclaim(os.Args[2:]))
 	case "secrets":
 		os.Exit(runSecrets(os.Args[2:]))
+	case "mcp":
+		os.Exit(runMCP(os.Args[2:]))
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", os.Args[1])
 		usage()
@@ -73,6 +77,7 @@ Commands:
   backup     Write a VACUUM INTO SQLite backup copy to <data>/backups/
   restore    Restore timestamp.db from a backup snapshot and reconcile disk
   secrets    Manage encryption keys (rotate-key)
+  mcp        Serve MCP tools on stdio for a local agent (key in TIMESTAMP_TOKEN)
   version    Print version`)
 }
 
@@ -721,4 +726,27 @@ func splitCSVList(raw string) []string {
 		}
 	}
 	return out
+}
+
+// runMCP serves the MCP tools on stdio (SCHEMA §11.4). It never opens a data
+// folder: every tool call goes over HTTP to --server with TIMESTAMP_TOKEN.
+func runMCP(args []string) int {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	server := fs.String("server", "http://127.0.0.1:8080", "TimeStamp server base URL")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	tok := strings.TrimSpace(os.Getenv("TIMESTAMP_TOKEN"))
+	if tok == "" {
+		fmt.Fprintln(os.Stderr, "timestamp mcp:", mcpserver.ErrNoToken)
+		return 2
+	}
+	api := &mcpserver.API{Base: strings.TrimRight(*server, "/"), Token: tok, Client: &http.Client{Timeout: 5 * time.Minute}}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := mcpserver.New(api, version).Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintln(os.Stderr, "timestamp mcp:", err)
+		return 1
+	}
+	return 0
 }

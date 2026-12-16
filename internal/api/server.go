@@ -369,7 +369,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/admin/credentials/{id}", s.withHumanAuth(s.handleDeleteCredential))
 
 	// Archives, members/invitations, preferences, exports
-	s.mux.HandleFunc("GET /api/v1/archives", s.withReadScope(s.handleListArchives))
+	s.mux.HandleFunc("GET /api/v1/archives", s.withAnyScope([]string{"read", "capture"}, s.handleListArchives))
 	s.mux.HandleFunc("POST /api/v1/archives", s.withWriteScope(s.handleCreateArchive))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/preferences", s.withReadScope(s.handleGetUserPrefs))
 	s.mux.HandleFunc("PUT /api/v1/archives/{slug}/preferences", s.withWriteScope(s.handlePutUserPrefs))
@@ -396,6 +396,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries", s.withReadScope(s.handleListEntries))
 	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries", s.withAnyScope([]string{"write", "capture"}, s.handleCreateEntry))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries/{id}", s.withReadScope(s.handleGetEntry))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries/{id}/proof", s.withReadScope(s.handleGetEntryProof))
+	s.mux.Handle("POST /mcp", s.mcpHandler())
 	s.mux.HandleFunc("PATCH /api/v1/archives/{slug}/entries/{id}", s.withWriteScope(s.handlePatchEntry))
 	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/entries/{id}", s.withWriteScope(s.handleDeleteEntry))
 	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries/{id}/restore", s.withWriteScope(s.handleRestoreEntry))

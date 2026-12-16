@@ -133,3 +133,16 @@ Milestones change to match:
   - Added `"user_themes": true` (`SCHEMA §11.2, migration 0006`) to `invStoreDBOnlyTables` in [internal/api/inv_store_rig_test.go](internal/api/inv_store_rig_test.go) because `themes/` is excluded from `reindex` (`[db]` table backed up via `backups/`).
   - Updated `TestInvStoreDBOnlyStateSurvivesReindex` in [internal/api/inv_store_forgiveness_test.go](internal/api/inv_store_forgiveness_test.go#L127) (`PUT /display-defaults`) from `"heirloom"` to `"plain"` because §11.2 validates family archive default themes (`"Until then, family themes are only the built-ins"` -> `400 {"error":"unknown theme"}`), and currently only `"plain"` is built in.
   - Updated `TestInvAuthR4DeviceNeverAuthenticatesAlone` in [internal/api/inv_auth_r4_devices_test.go](internal/api/inv_auth_r4_devices_test.go#L333-L355) so `invAuthClassReader` (`/read/{slug}/` and `/read/{slug}/{entryId}`) uses a non-redirecting client (`ErrUseLastResponse`) and asserts `303` `Location: /` rather than following the redirect to `200 /`.
+
+## Agent access plan (Sam, 2026-12-15)
+
+1. **Keys first**, like Mealie: MCP over stdio (`timestamp mcp`) and HTTP (`/mcp`, bearer key), using the existing scoped, hashed, revocable tokens.
+2. **Edit a key's access** (new): add or remove archives and visibilities on an existing key without re-issuing it. Widening needs a human session; changes apply on the next request.
+3. **Then hosted-agent connectors** (OAuth sign-in for apps like Claude), because Sam has no self-hosted agent yet. This needs the TimeStamp server reachable over public HTTPS (for example through a tunnel); that is part of its design.
+
+## Claude notes (implementing while Neon is out of quota)
+
+- **Part 3 (§11.3):** finished Neon's capture work. Fixed `TestMigration0006UserThemesAndFKCheck` to use `DownTo(5)` once 0007 existed. Added `TestP3CaptureExternalIDNeverReadsBack`.
+- **Step 1 MCP (§11.4), protected test updates:**
+  - `inv_auth_routes_test.go`: added class `invAuthClassMCP` (only an `mcp`-kind key passes; sessions and other tokens get 403). Added rows for `POST /mcp` and `GET .../entries/{id}/proof` (read class, family entry). There is no private-proof row: with no proof, a visible entry also answers 404, so that cell can't tell a denial from a missing proof. The privacy sweep covers hidden equals missing instead.
+  - `inv_priv_sweep_test.go`: added `GET entries/{id}/proof` (RULE-8).

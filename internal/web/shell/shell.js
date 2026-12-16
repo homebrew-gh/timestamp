@@ -481,5 +481,107 @@
     actionCancel.onclick = () => modal.close();
   });
 
+  // Agent keys (SCHEMA §11.4): mint, show once, list and revoke mcp keys.
+  function el(tag, props, text) {
+    const e = Object.assign(document.createElement(tag), props || {});
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+
+  function checkboxGroup(label, options) {
+    const box = el("div", { className: "check-group" });
+    const inputs = [];
+    for (const o of options) {
+      const cb = el("input", { type: "checkbox", value: o.value, checked: !!o.checked });
+      const lb = el("label", { className: "check-row" });
+      lb.appendChild(cb);
+      lb.appendChild(document.createTextNode(" " + o.text));
+      box.appendChild(lb);
+      inputs.push(cb);
+    }
+    addField(label, box);
+    return () => inputs.filter((i) => i.checked).map((i) => i.value);
+  }
+
+  document.getElementById("btn-agent-keys").addEventListener("click", async () => {
+    const listed = await api("GET", "/api/v1/auth/tokens").catch(() => ({ tokens: [] }));
+    const keys = ((listed && listed.tokens) || []).filter((k) => k.kind === "mcp");
+    let nameIn, getScopes, getArchives, getVis;
+    openModal("Agent keys", () => {
+      const list = el("ul", { className: "key-list" });
+      if (keys.length === 0) list.appendChild(el("li", {}, "No agent keys yet."));
+      for (const k of keys) {
+        const li = el("li", {}, (k.label || k.id) + " · " + (k.scopes || []).join(", ") + " · " + (k.allowed_visibilities || []).join(", ") + " ");
+        const rv = el("button", { type: "button" }, "Revoke");
+        rv.onclick = async () => {
+          if (!confirm("Revoke the key \"" + (k.label || k.id) + "\"? The agent loses access immediately.")) return;
+          await api("DELETE", "/api/v1/auth/tokens/" + encodeURIComponent(k.id));
+          li.remove();
+        };
+        li.appendChild(rv);
+        list.appendChild(li);
+      }
+      addField("Your agent keys", list);
+      nameIn = addField("New key name (shown on what it files)", el("input", { placeholder: "Hermes" }));
+      getScopes = checkboxGroup("It may", [
+        { value: "read", text: "read what it can see" },
+        { value: "draft", text: "propose drafts for you to approve" },
+        { value: "capture", text: "file new entries directly (tagged as filed by it)" },
+      ]);
+      getArchives = checkboxGroup("Archives", archives.map((a) => ({ value: a.id, text: a.title || a.slug, checked: a.slug === currentArchive })));
+      getVis = checkboxGroup("Visibilities", [
+        { value: "private", text: "private" },
+        { value: "family", text: "family", checked: true },
+        { value: "public", text: "public" },
+      ]);
+    }, async () => {
+      const label = nameIn.value.trim();
+      const scopes = getScopes();
+      if (!label || scopes.length === 0) throw new Error("Give the key a name and at least one permission.");
+      const res = await api("POST", "/api/v1/auth/tokens", {
+        kind: "mcp", label, scopes, archive_ids: getArchives(), allowed_visibilities: getVis(),
+      });
+      const origin = window.location.origin;
+      openModal("Key for " + label, () => {
+        addField("Copy it now: it is shown only once", el("input", { value: res.token, readOnly: true }));
+        addField("Agent on another machine (MCP over HTTP)", el("textarea", { readOnly: true, rows: 3,
+          value: "URL: " + origin + "/mcp\nHeader: Authorization: Bearer " + res.token }));
+        addField("Agent on this machine (stdio)", el("textarea", { readOnly: true, rows: 3,
+          value: "TIMESTAMP_TOKEN=" + res.token + " timestamp mcp --server " + origin }));
+      }, async () => { modal.close(); });
+      actionCancel.onclick = () => modal.close();
+    });
+    actionCancel.onclick = () => modal.close();
+  });
+
+  // Show/hide toggle on every password field, so long passwords can be checked.
+  function addRevealToggles(root) {
+    for (const inp of root.querySelectorAll('input[type="password"]:not([data-reveal])')) {
+      inp.dataset.reveal = "1";
+      const wrap = el("span", { className: "pw-wrap" });
+      inp.parentNode.insertBefore(wrap, inp);
+      wrap.appendChild(inp);
+      const btn = el("button", { type: "button", className: "pw-toggle", title: "Show password" }, "👁");
+      btn.setAttribute("aria-label", "Show password");
+      btn.setAttribute("aria-pressed", "false");
+      btn.onclick = () => {
+        const show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        btn.setAttribute("aria-pressed", String(show));
+        btn.setAttribute("aria-label", show ? "Hide password" : "Show password");
+        btn.title = show ? "Hide password" : "Show password";
+        btn.textContent = show ? "🙈" : "👁";
+        inp.focus();
+      };
+      wrap.appendChild(btn);
+    }
+  }
+  addRevealToggles(document);
+  // Hide it again after sign-in attempts, so it isn't left showing.
+  document.getElementById("login-form").addEventListener("submit", () => {
+    const pw = document.getElementById("login-pass");
+    if (pw.type === "text") pw.nextSibling.click();
+  }, true);
+
   refreshSession();
 })();
