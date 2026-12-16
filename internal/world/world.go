@@ -73,10 +73,23 @@ type rssAdapter struct{}
 func (rssAdapter) Name() string { return "rss" }
 
 func (rssAdapter) Capture(ctx context.Context, client *http.Client, cfg map[string]any, utcDate string) ([]archive.WorldItemManifest, error) {
+	return captureFeed(ctx, client, cfg, utcDate, "rss")
+}
+
+// feedItem is one RSS item or Atom entry, before it is turned into a world item.
+type feedItem struct {
+	title, link, summary, date, category string
+}
+
+// captureFeed fetches an RSS or Atom feed and keeps only the items published on
+// utcDate (SCHEMA.md §10.9 "Feeds keep only the captured day", E9). A feed
+// carries many days at once. An item with no parseable date can't be placed,
+// so it is kept as "current" for the day being captured, with no item_time.
+func captureFeed(ctx context.Context, client *http.Client, cfg map[string]any, utcDate, adapter string) ([]archive.WorldItemManifest, error) {
 	rawURL, _ := cfg["url"].(string)
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
-		return nil, errors.New("rss url missing")
+		return nil, fmt.Errorf("%s url missing", adapter)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -92,7 +105,7 @@ func (rssAdapter) Capture(ctx context.Context, client *http.Client, cfg map[stri
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("rss status %d", resp.StatusCode)
+		return nil, fmt.Errorf("%s status %d", adapter, resp.StatusCode)
 	}
 
 	var rss struct {
@@ -103,81 +116,107 @@ func (rssAdapter) Capture(ctx context.Context, client *http.Client, cfg map[stri
 				Link        string `xml:"link"`
 				Description string `xml:"description"`
 				PubDate     string `xml:"pubDate"`
+				Category    string `xml:"category"`
 			} `xml:"item"`
 		} `xml:"channel"`
 	}
 	var atom struct {
 		Title   string `xml:"title"`
 		Entries []struct {
-			Title   string `xml:"title"`
-			Summary string `xml:"summary"`
-			Updated string `xml:"updated"`
-			Link    struct {
+			Title     string `xml:"title"`
+			Summary   string `xml:"summary"`
+			Updated   string `xml:"updated"`
+			Published string `xml:"published"`
+			Link      struct {
 				Href string `xml:"href,attr"`
 			} `xml:"link"`
 		} `xml:"entry"`
 	}
 
-	var out []archive.WorldItemManifest
-	if xml.Unmarshal(body, &rss) == nil && len(rss.Channel.Items) > 0 {
-		srcName := strings.TrimSpace(rss.Channel.Title)
+	var srcName string
+	var items []feedItem
+	switch {
+	case xml.Unmarshal(body, &rss) == nil && len(rss.Channel.Items) > 0:
+		srcName = strings.TrimSpace(rss.Channel.Title)
 		if srcName == "" {
 			srcName = "RSS"
 		}
 		for _, it := range rss.Channel.Items {
-			hl := strings.TrimSpace(it.Title)
-			if hl == "" {
-				continue
-			}
-			var sumPtr, urlPtr *string
-			if s := strings.TrimSpace(it.Description); s != "" {
-				sumPtr = &s
-			}
-			if u := strings.TrimSpace(it.Link); u != "" {
-				urlPtr = &u
-			}
-			out = append(out, archive.WorldItemManifest{
-				ID:         deterministicWorldID("rss", utcDate, hl),
-				Adapter:    "rss",
-				Topic:      "news",
-				Headline:   hl,
-				Summary:    sumPtr,
-				SourceName: srcName,
-				SourceURL:  urlPtr,
-			})
+			items = append(items, feedItem{it.Title, it.Link, it.Description, it.PubDate, it.Category})
 		}
-		return out, nil
-	}
-	if xml.Unmarshal(body, &atom) == nil && len(atom.Entries) > 0 {
-		srcName := strings.TrimSpace(atom.Title)
+	case xml.Unmarshal(body, &atom) == nil && len(atom.Entries) > 0:
+		srcName = strings.TrimSpace(atom.Title)
 		if srcName == "" {
 			srcName = "Atom"
 		}
 		for _, it := range atom.Entries {
-			hl := strings.TrimSpace(it.Title)
-			if hl == "" {
+			d := it.Published
+			if strings.TrimSpace(d) == "" {
+				d = it.Updated
+			}
+			items = append(items, feedItem{it.Title, it.Link.Href, it.Summary, d, ""})
+		}
+	default:
+		return nil, errors.New("unrecognized feed XML")
+	}
+
+	var out []archive.WorldItemManifest
+	for _, it := range items {
+		hl := strings.TrimSpace(it.title)
+		if hl == "" {
+			continue
+		}
+		var timePtr *string
+		if when, ok := parseFeedTime(it.date); ok {
+			if when.Format("2006-01-02") != utcDate {
 				continue
 			}
-			var sumPtr, urlPtr *string
-			if s := strings.TrimSpace(it.Summary); s != "" {
-				sumPtr = &s
-			}
-			if u := strings.TrimSpace(it.Link.Href); u != "" {
-				urlPtr = &u
-			}
-			out = append(out, archive.WorldItemManifest{
-				ID:         deterministicWorldID("rss", utcDate, hl),
-				Adapter:    "rss",
-				Topic:      "news",
-				Headline:   hl,
-				Summary:    sumPtr,
-				SourceName: srcName,
-				SourceURL:  urlPtr,
-			})
+			t := when.Format(time.RFC3339)
+			timePtr = &t
 		}
-		return out, nil
+		var sumPtr, urlPtr, edPtr *string
+		if s := strings.TrimSpace(it.summary); s != "" {
+			sumPtr = &s
+		}
+		if u := strings.TrimSpace(it.link); u != "" {
+			urlPtr = &u
+		}
+		if adapter == "citadelwire" {
+			// The source's own label: "DAILY WIRE" -> "daily".
+			if f := strings.Fields(strings.ToLower(it.category)); len(f) > 0 {
+				ed := f[0]
+				edPtr = &ed
+			}
+		}
+		out = append(out, archive.WorldItemManifest{
+			ID:         deterministicWorldID(adapter, utcDate, hl),
+			ItemTime:   timePtr,
+			Adapter:    adapter,
+			Edition:    edPtr,
+			Topic:      "news",
+			Headline:   hl,
+			Summary:    sumPtr,
+			SourceName: srcName,
+			SourceURL:  urlPtr,
+		})
 	}
-	return nil, errors.New("unrecognized feed XML")
+	return out, nil
+}
+
+// parseFeedTime reads the date formats feeds use (RFC 822/1123 for RSS, RFC 3339
+// for Atom) and returns the time in UTC.
+func parseFeedTime(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC1123Z, time.RFC1123, time.RFC3339, time.RFC3339Nano,
+		"Mon, 2 Jan 2006 15:04:05 -0700", "Mon, 2 Jan 2006 15:04:05 MST", "2 Jan 2006 15:04:05 -0700"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
 }
 
 type openMeteoAdapter struct{}
@@ -329,8 +368,7 @@ func (citadelWireAdapter) Capture(ctx context.Context, client *http.Client, cfg 
 	if rawURL == "" {
 		return nil, errors.New("citadelwire url missing")
 	}
-	// Reuse RSS parsing when XML, or accept plain JSON item list.
-	return rssAdapter{}.Capture(ctx, client, map[string]any{"url": rawURL}, utcDate)
+	return captureFeed(ctx, client, map[string]any{"url": rawURL}, utcDate, "citadelwire")
 }
 
 func deterministicWorldID(adapter, utcDate, headline string) string {

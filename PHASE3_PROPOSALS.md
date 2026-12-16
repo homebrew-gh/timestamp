@@ -163,3 +163,7 @@ Milestones change to match:
   2. check the download size against free disk space, and warn when the model is likely too big for the box's RAM.
   3. after downloading, transcribe a short bundled test clip. TimeStamp switches to the new model only if that succeeds; otherwise the previous model stays.
 - **Keeping Speaches current (once the repo is on GitHub):** pin an exact Speaches release and digest in the package (never `latest`). Renovate or Dependabot opens a PR when a new release appears. CI on that PR runs a real test transcription with the new image. Users get it only when Sam publishes a new package version. The same bot covers Go modules.
+
+### E9: a feed's whole history attached to every day (found 2026-12-16 with Sam's Citadel Wire URL)
+- **Symptom:** `https://citadelwire.com/feed/daily.xml` carries 13 daily items. The RSS adapter, which Citadel Wire reused, kept every item for every captured day, so each day's world context would have listed two weeks of headlines. Items were also all labeled adapter `rss`, with no `item_time` or `edition`.
+- **Fix:** keep only items published on the captured UTC day. Undated items are still kept, since they can't be placed and the Phase 2 world tests rely on them. Also set `item_time`, the real adapter name, and the Citadel Wire `edition`. SCHEMA §10.9 has the new rule. Tests: `TestFeedsKeepOnlyTheCapturedDay` and `TestCitadelWireDailyEdition`. Checked against the live feed: 15 Dec and 14 Dec each get exactly their own Daily Wire.
