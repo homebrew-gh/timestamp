@@ -146,3 +146,20 @@ Milestones change to match:
 - **Step 1 MCP (§11.4), protected test updates:**
   - `inv_auth_routes_test.go`: added class `invAuthClassMCP` (only an `mcp`-kind key passes; sessions and other tokens get 403). Added rows for `POST /mcp` and `GET .../entries/{id}/proof` (read class, family entry). There is no private-proof row: with no proof, a visible entry also answers 404, so that cell can't tell a denial from a missing proof. The privacy sweep covers hidden equals missing instead.
   - `inv_priv_sweep_test.go`: added `GET entries/{id}/proof` (RULE-8).
+
+### E8: transcription cut off after 15 seconds (found 2026-12-16 with a real voice note)
+- **Symptom:** a 10 s voice note sent to local CPU Whisper (Speaches) failed with "timeout awaiting response headers".
+- **Cause:** every outbound client used the 15 s response-header timeout from §10.4. Whisper servers send no headers until the transcript is ready, so the 10-minute transcription limit could never be reached.
+- **Fix:** a client whose whole-request limit is longer than the 20 s default (transcription only) waits for headers for that whole limit. Every other client keeps 15 s. Test: `TestHeaderTimeoutFollowsLongRequestTimeout`.
+- **Spec:** SCHEMA §10.4 now says the header limit for transcription is its 10-minute limit.
+- **Setup note:** the server needs `--outbound-allowed-hosts 127.0.0.1` for local Whisper at 127.0.0.1. Without it, the call is blocked by policy (as the spec intends). The docs/agents.md recipe should say so.
+
+## Decision: Whisper on Start9 (Sam, 2026-12-16)
+- Bundle Speaches inside the TimeStamp Start9 package as an optional second container. Only TimeStamp can reach it; nothing is exposed on the LAN.
+- The package config gets a place to choose and load the model: off / a short preset list (e.g. small, distil-large-v3) / a custom Hugging Face model id. Choosing one downloads it into the package's own storage, so it's included in Start9 backups, and sets `TRANSCRIBE_URL`, `TRANSCRIBE_MODEL` and the outbound allowlist automatically.
+- Not Ollama for now: stock Ollama doesn't serve `/v1/audio/transcriptions` for Whisper (checked 2026-12-16). Revisit before packaging.
+- **Choosing a model** takes a Hugging Face model id, not a URL. Before switching, the package must:
+  1. confirm the id is in Speaches' own registry of speech-to-text models (`GET /v1/registry`, filtered to automatic-speech-recognition). Anything else is refused before any download.
+  2. check the download size against free disk space, and warn when the model is likely too big for the box's RAM.
+  3. after downloading, transcribe a short bundled test clip. TimeStamp switches to the new model only if that succeeds; otherwise the previous model stays.
+- **Keeping Speaches current (once the repo is on GitHub):** pin an exact Speaches release and digest in the package (never `latest`). Renovate or Dependabot opens a PR when a new release appears. CI on that PR runs a real test transcription with the new image. Users get it only when Sam publishes a new package version. The same bot covers Go modules.

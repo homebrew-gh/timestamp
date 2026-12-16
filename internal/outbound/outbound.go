@@ -204,6 +204,13 @@ func NewClient(policy Policy) *http.Client {
 		maxRedir = DefaultMaxRedirects
 	}
 
+	// Servers like Whisper send no headers until the work is done, so a long
+	// request (transcription) waits for headers as long as it may run at all.
+	headerTimeout := DefaultResponseHeader
+	if timeout > DefaultRequestTimeout {
+		headerTimeout = timeout
+	}
+
 	var proxyFn func(*http.Request) (*url.URL, error)
 	if !policy.UserSupplied && policy.ProxyURL != nil {
 		u := *policy.ProxyURL
@@ -213,7 +220,7 @@ func NewClient(policy Policy) *http.Client {
 	tr := &http.Transport{
 		Proxy:                 proxyFn, // explicitly nil unless admin configured proxy; never ProxyFromEnvironment
 		TLSHandshakeTimeout:   DefaultTLSHandshake,
-		ResponseHeaderTimeout: DefaultResponseHeader,
+		ResponseHeaderTimeout: headerTimeout,
 		IdleConnTimeout:       30 * time.Second,
 		MaxIdleConns:          16,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},

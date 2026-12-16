@@ -163,16 +163,20 @@
     return new Promise((resolve) => {
       actionCancel.onclick = () => { modal.close(); resolve({ done: false }); };
       if (kind === "new" || kind === "record") {
-        const titleIn = addField("Title", Object.assign(document.createElement("input"), { required: true }));
-        const bodyIn = addField("Notes", document.createElement("textarea"));
-        const visIn = addField("Visibility", document.createElement("select"));
+        // Fields are built inside openModal's build step: openModal clears the
+        // form first, so anything added before it would be wiped.
+        let titleIn, bodyIn, visIn, dateIn;
+        let fileIn = null;
+        const build = () => {
+        titleIn = addField("Title", Object.assign(document.createElement("input"), { required: true }));
+        bodyIn = addField("Notes", document.createElement("textarea"));
+        visIn = addField("Visibility", document.createElement("select"));
         for (const v of ["private", "family", "public"]) {
           visIn.appendChild(Object.assign(document.createElement("option"), { value: v, textContent: v }));
         }
-        const dateIn = addField("Date (YYYY-MM-DD)", Object.assign(document.createElement("input"), {
-          value: new Date().toISOString().slice(0, 10),
+        dateIn = addField("Date (YYYY-MM-DD)", Object.assign(document.createElement("input"), {
+          value: new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10), // local date, not UTC
         }));
-        let fileIn = null;
         if (kind === "record") {
           const recBtn = document.createElement("button");
           recBtn.type = "button";
@@ -180,16 +184,26 @@
           const status = document.createElement("span");
           status.textContent = " Idle";
           let chunks = [];
+          const playback = Object.assign(document.createElement("audio"), { controls: true, className: "hidden" });
           recBtn.onclick = async () => {
             if (!activeRecorder || activeRecorder.state === "inactive") {
-              const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+              let stream;
+              try {
+                stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+              } catch (err) {
+                status.textContent = " Microphone unavailable: " + (err.message || err.name || "permission denied");
+                return;
+              }
               activeRecorder = new MediaRecorder(stream);
               chunks = [];
               activeRecorder.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
               activeRecorder.onstop = () => {
-                recordedBlob = new Blob(chunks, { type: "audio/webm" });
-                status.textContent = " Recorded (" + recordedBlob.size + " bytes)";
+                const type = (activeRecorder && activeRecorder.mimeType) || "audio/webm";
+                recordedBlob = new Blob(chunks, { type });
+                status.textContent = " Recorded " + Math.round(recordedBlob.size / 1024) + " KB. Listen back, then Save.";
                 recBtn.textContent = "Re-record";
+                playback.src = URL.createObjectURL(recordedBlob);
+                playback.classList.remove("hidden");
                 stream.getTracks().forEach((t) => t.stop());
               };
               activeRecorder.start();
@@ -201,13 +215,24 @@
           };
           addField("Voice Recording", recBtn);
           actionFields.appendChild(status);
+          actionFields.appendChild(playback);
         } else {
           fileIn = addField("Attachment (optional)", Object.assign(document.createElement("input"), { type: "file" }));
         }
-        openModal(kind === "record" ? "Record Memory" : "New Entry", () => {}, async () => {
+        };
+        openModal(kind === "record" ? "Record Memory" : "New Entry", build, async () => {
+          if (kind === "record" && !recordedBlob) throw new Error("Record something first (or use New for a text entry).");
           const media = [];
           if (recordedBlob) {
-            const up = await tusUpload(currentArchive, recordedBlob, "recording.webm");
+            // Browsers record in different containers: Chrome webm, Firefox ogg,
+            // Safari mp4. The server checks the bytes against the extension.
+            // Decide from the file's own first bytes, not the browser's label.
+            const head = new Uint8Array(await recordedBlob.slice(0, 12).arrayBuffer());
+            const ascii = (from, to) => String.fromCharCode(...head.slice(from, to));
+            let ext = "webm";
+            if (ascii(0, 4) === "OggS") ext = "ogg";
+            else if (ascii(4, 8) === "ftyp") ext = "m4a";
+            const up = await tusUpload(currentArchive, recordedBlob, "recording." + ext);
             media.push({ upload_id: up, role: "primary" });
           } else if (fileIn && fileIn.files && fileIn.files[0]) {
             const up = await tusUpload(currentArchive, fileIn.files[0], fileIn.files[0].name);
