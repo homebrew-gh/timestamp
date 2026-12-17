@@ -109,3 +109,35 @@ func PlainDarkTokens() map[string]any {
 	}
 	return out
 }
+
+//go:embed palettes/*.json
+var embeddedPalettes embed.FS
+
+// Palette is a colour-only theme (SCHEMA §11.2, "Palettes").
+type Palette struct {
+	ID     string         `json:"id"`
+	Name   string         `json:"name"`
+	Tokens map[string]any `json:"tokens"`
+}
+
+// BuiltinPaletteIDs lists the built-in palettes in display order.
+var BuiltinPaletteIDs = []string{"high-contrast", "sepia"}
+
+// BuiltinPalette returns a built-in palette by id.
+func BuiltinPalette(id string) (Palette, bool) {
+	for _, b := range BuiltinPaletteIDs {
+		if b != id {
+			continue
+		}
+		raw, err := fs.ReadFile(embeddedPalettes, "palettes/"+id+".json")
+		if err != nil {
+			return Palette{}, false
+		}
+		var p Palette
+		if json.Unmarshal(raw, &p) != nil || p.ID != id {
+			return Palette{}, false
+		}
+		return p, true
+	}
+	return Palette{}, false
+}

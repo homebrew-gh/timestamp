@@ -285,6 +285,9 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"GET /api/v1/me/themes", "list personal themes", invAuthClassTheme, invAuthP("/api/v1/me/themes"), false},
 	{"PUT /api/v1/me/themes/{id}", "upload personal theme", invAuthClassTheme, invAuthP("/api/v1/me/themes/x"), false},
 	{"DELETE /api/v1/me/themes/{id}", "delete personal theme", invAuthClassTheme, invAuthP("/api/v1/me/themes/x"), false},
+	{"GET /api/v1/me/palettes", "list palettes", invAuthClassTheme, invAuthP("/api/v1/me/palettes"), false},
+	{"PUT /api/v1/me/palettes/{id}", "upload personal palette", invAuthClassTheme, invAuthP("/api/v1/me/palettes/x"), false},
+	{"DELETE /api/v1/me/palettes/{id}", "delete personal palette", invAuthClassTheme, invAuthP("/api/v1/me/palettes/x"), false},
 	{"GET /read/{slug}/", "fallback reader list", invAuthClassReader, invAuthP("/read/family/"), false},
 	{"GET /read/{slug}/{entryId}", "fallback reader entry", invAuthClassReader, invAuthP("/read/family/nonexistent"), false},
 

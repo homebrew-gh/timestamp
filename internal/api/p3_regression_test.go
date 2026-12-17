@@ -161,6 +161,7 @@ func TestP3ThemeContrastReindexAndReaderPagination(t *testing.T) {
 		"color.bg":      "#111111",
 		"color.surface": "#222222",
 		"color.text":    "#eeeeee",
+		"color.muted":   "#aaaaaa", // readable, so only the danger pair is under test
 		"color.danger":  "#330000", // low contrast on #222222 -> resets danger + surface, then text
 	})
 	if badDanger["color.danger"] != "#b91c1c" || badDanger["color.surface"] != "#f5f5f5" {

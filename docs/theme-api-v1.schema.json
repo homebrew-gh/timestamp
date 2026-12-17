@@ -1073,7 +1073,8 @@
               "source",
               "mode",
               "tokens",
-              "modes"
+              "modes",
+              "palette"
             ],
             "properties": {
               "id": {
@@ -1106,6 +1107,29 @@
                   ]
                 },
                 "description": "The modes this theme offers."
+              },
+              "palette": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "id",
+                      "name"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                ],
+                "description": "The colour-only palette the person laid over this theme, if any. Its colours are already in tokens."
               }
             }
           }

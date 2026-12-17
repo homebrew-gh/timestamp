@@ -10,15 +10,15 @@ import (
 	"time"
 )
 
-// Serve runs a kit instance with the theme installed until ctx ends. It
-// re-installs the theme whenever a file in the folder changes, so the person
-// (or their agent) only has to reload the browser.
+// Serve runs a kit instance with the theme folder (or a palette file over
+// plain) installed until ctx ends. It re-installs it whenever a file
+// changes, so the person (or their agent) only has to reload the browser.
 func Serve(ctx context.Context, folder, listen, dataset string, out io.Writer) error {
-	if problems, warnings := CheckPackage(folder); len(problems) > 0 {
+	if problems, warnings := Validate(folder); len(problems) > 0 {
 		for _, p := range problems {
 			fmt.Fprintln(out, "problem:", p)
 		}
-		return fmt.Errorf("the theme folder has %d problem(s)", len(problems))
+		return fmt.Errorf("%s has %d problem(s)", folder, len(problems))
 	} else {
 		for _, w := range warnings {
 			fmt.Fprintln(out, "warning:", w)
@@ -29,7 +29,7 @@ func Serve(ctx context.Context, folder, listen, dataset string, out io.Writer) e
 		return err
 	}
 	defer in.Close()
-	if err := in.InstallTheme(folder); err != nil {
+	if err := in.Install(folder); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "Theme kit running at %s with the %q demo data.\nSign in as %s / %s. Nothing here is real or kept.\nEdit the theme files and reload the browser; press Ctrl+C to stop.\n",
@@ -47,11 +47,11 @@ func Serve(ctx context.Context, folder, listen, dataset string, out io.Writer) e
 				continue
 			}
 			last = h
-			if problems, _ := CheckPackage(folder); len(problems) > 0 {
+			if problems, _ := Validate(folder); len(problems) > 0 {
 				fmt.Fprintf(out, "%s not reloaded: %s\n", time.Now().Format("15:04:05"), problems[0])
 				continue
 			}
-			if err := in.InstallTheme(folder); err != nil {
+			if err := in.Install(folder); err != nil {
 				fmt.Fprintf(out, "%s not reloaded: %v\n", time.Now().Format("15:04:05"), err)
 				continue
 			}

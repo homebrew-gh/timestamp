@@ -628,7 +628,22 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 	}
 	// withTokens adds the checked base set, the set for each mode offered,
 	// and the person's mode setting (SCHEMA §11.2, "Choosing a theme").
+	var palette web.Palette
+	paletteSource := ""
+	if strings.TrimSpace(userPrefsRaw) != "" {
+		var m map[string]any
+		if json.Unmarshal([]byte(userPrefsRaw), &m) == nil {
+			if id, _ := m["palette"].(string); id != "" {
+				palette, paletteSource, _ = s.resolvePalette(p.UserID, strings.TrimSpace(id))
+			}
+		}
+	}
 	withTokens := func(res map[string]any, raw map[string]any) map[string]any {
+		res["palette"] = nil
+		if paletteSource != "" {
+			raw = layerPalette(raw, palette.Tokens)
+			res["palette"] = map[string]any{"id": palette.ID, "name": palette.Name, "source": paletteSource}
+		}
 		base, modes := themeTokenSets(raw)
 		res["tokens"] = base
 		res["modes"] = modes
@@ -797,8 +812,8 @@ func storedThemeTokens(raw map[string]any) map[string]any {
 }
 
 // sanitizeTokensOver merges raw tokens over def and enforces a >= 4.5:1
-// WCAG contrast ratio on (text, bg), (text, surface), (on_accent, accent),
-// and (danger, surface), falling back both colors of any failing pair to def.
+// WCAG contrast ratio on (text, bg), (text, surface), (muted, bg), (muted,
+// surface), (on_accent, accent) and (danger, surface), falling back both colors of any failing pair to def.
 func sanitizeTokensOver(raw map[string]any, def map[string]any) map[string]any {
 	out := make(map[string]any, len(def))
 	for k, v := range def {
@@ -831,6 +846,8 @@ func sanitizeTokensOver(raw map[string]any, def map[string]any) map[string]any {
 	pairs := [][2]string{
 		{"color.text", "color.bg"},
 		{"color.text", "color.surface"},
+		{"color.muted", "color.bg"},
+		{"color.muted", "color.surface"},
 		{"color.on_accent", "color.accent"},
 		{"color.danger", "color.surface"},
 	}

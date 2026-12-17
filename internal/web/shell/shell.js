@@ -441,6 +441,7 @@
             mode: shown ? shown.mode : "light",
             tokens: shown ? shown.tokens : (currentTheme.tokens || {}),
             modes: Object.keys(currentTheme.modes || {}).sort(),
+            palette: currentTheme.palette ? { id: currentTheme.palette.id, name: currentTheme.palette.name } : null,
           },
         };
       case "timeline": {
@@ -605,7 +606,9 @@
   document.getElementById("btn-shell-settings").addEventListener("click", async () => {
     const mine = await api("GET", "/api/v1/me/themes").catch(() => ({ themes: [] }));
     const list = (mine && mine.themes) || [];
-    let sel, idIn, zipIn;
+    const pals = await api("GET", "/api/v1/me/palettes").catch(() => ({ palettes: [] }));
+    const palList = (pals && pals.palettes) || [];
+    let sel, idIn, zipIn, palSel, palIn;
     openModal("Themes", () => {
       sel = addField("Active Theme", document.createElement("select"));
       sel.appendChild(Object.assign(document.createElement("option"), { value: "plain", textContent: "Plain (built-in)" }));
@@ -615,13 +618,28 @@
       if (currentTheme && currentTheme.id) sel.value = currentTheme.id;
       idIn = addField("Upload Personal Theme ID", Object.assign(document.createElement("input"), { placeholder: "my-theme" }));
       zipIn = addField("Theme Zip", Object.assign(document.createElement("input"), { type: "file", accept: ".zip" }));
+      // Palettes (SCHEMA §11.2): colours only, laid over whichever theme is active.
+      palSel = addField("Colours", document.createElement("select"));
+      palSel.appendChild(Object.assign(document.createElement("option"), { value: "", textContent: "The theme's own colours" }));
+      for (const pa of palList) {
+        const label = pa.name + (pa.source === "builtin" ? " (built-in)" : "") + (pa.modes.length < 2 ? " (" + pa.modes[0] + " only)" : "");
+        palSel.appendChild(Object.assign(document.createElement("option"), { value: pa.id, textContent: label }));
+      }
+      palSel.value = (currentTheme && currentTheme.palette && currentTheme.palette.id) || "";
+      palIn = addField("Upload Palette (.json)", Object.assign(document.createElement("input"), { type: "file", accept: ".json,application/json" }));
     }, async () => {
       if (zipIn.files && zipIn.files[0] && idIn.value.trim()) {
         await api("PUT", "/api/v1/me/themes/" + encodeURIComponent(idIn.value.trim()), zipIn.files[0], { "Content-Type": "application/zip" });
         sel.value = idIn.value.trim();
       }
+      if (palIn.files && palIn.files[0]) {
+        const pal = JSON.parse(await palIn.files[0].text());
+        await api("PUT", "/api/v1/me/palettes/" + encodeURIComponent(String(pal.id || "")), pal);
+        palSel.value = pal.id;
+      }
       const prefs = await api("GET", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences");
       prefs.theme = sel.value;
+      prefs.palette = palSel.value;
       await api("PUT", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences", prefs);
       modal.close();
       await loadThemeForArchive(currentArchive);

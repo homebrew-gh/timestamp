@@ -82,12 +82,18 @@ func CheckPackage(folder string) (problems, warnings []string) {
 	if total > maxBytes {
 		problems = append(problems, fmt.Sprintf("%d bytes; the limit is %d", total, maxBytes))
 	}
-	clean, modes := api.ThemeTokenSets(man.Tokens)
+	warnings = append(warnings, tokenWarnings(man.Tokens)...)
+	return problems, warnings
+}
+
+// tokenWarnings names each token the server won't use as given.
+func tokenWarnings(tokens map[string]any) (warnings []string) {
+	clean, modes := api.ThemeTokenSets(tokens)
 	other := "dark"
 	if clean["mode"] == "dark" {
 		other = "light"
 	}
-	for k, v := range man.Tokens {
+	for k, v := range tokens {
 		if k == "light" || k == "dark" {
 			if k != other {
 				warnings = append(warnings, fmt.Sprintf("token %s is ignored: the top-level colours already are the %s set", k, k))
@@ -109,7 +115,7 @@ func CheckPackage(folder string) (problems, warnings []string) {
 			warnings = append(warnings, fmt.Sprintf("token %s = %v was not accepted (invalid, out of range, or below 4.5:1 contrast); the built-in screens use %v", k, v, clean[k]))
 		}
 	}
-	return problems, warnings
+	return warnings
 }
 
 // Result is what one dataset run found.
@@ -174,7 +180,7 @@ func checkOne(actx context.Context, folder, dataset string, opt CheckOptions) (R
 		return res, err
 	}
 	defer in.Close()
-	if err := in.InstallTheme(folder); err != nil {
+	if err := in.Install(folder); err != nil {
 		return res, err
 	}
 

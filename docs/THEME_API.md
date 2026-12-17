@@ -113,7 +113,7 @@ Exact argument and result shapes are in [`theme-api-v1.schema.json`](theme-api-v
 | Op | Args | Returns |
 |---|---|---|
 | `capabilities` | none | What this server offers: API version, ops, events, limits, features, and what this person may do here. |
-| `session` | none | The person (`username`, `display_name`), their archives, the current archive, and `theme`: its id, the `mode` shown now (`light` or `dark`), the `tokens` shown now, and the `modes` it offers. |
+| `session` | none | The person (`username`, `display_name`), their archives, the current archive, and `theme`: its id, the `mode` shown now (`light` or `dark`), the `tokens` shown now, the `modes` it offers, and the `palette` the person laid over it (or `null`). |
 | `timeline` | `archive?, scope?, from?, to?, q?, people?, types?, order?, limit?, cursor?` | `{ entries: EntrySummary[], next_cursor }` |
 | `entry` | `archive?, id` | `Entry`: an `EntrySummary` plus the full text, media details, transcripts, seal, revisions, world pins and that day's world. |
 | `day` | `archive?, date` | `{ date, world: WorldItem[], entries: EntrySummary[] }` |
@@ -327,6 +327,26 @@ my-theme/
 - **Tokens** style the built-in screens (record, edit, share, delete), so they match the theme. Every token is optional. Any text and background pair below a 4.5:1 contrast ratio is replaced with the plain theme's colours, so warnings stay readable.
 - **Light and dark.** The top-level colours are the theme's `mode`. To offer the other mode too, add an object named after it (`dark` above, or `light` in a dark theme) with just its colours; fonts, `radius` and `space` are shared. Any colour it leaves out comes from the plain theme's set for that mode. Each person picks Auto, Light or Dark in the shell's top bar; a theme with one mode always shows that one. Use the colours from `session.theme.tokens` and the `tokens` event, rather than hard-coding them, and your theme follows the switch for free. The `plain` theme shows how.
 
+**Palettes: colours without code.** If you only want different colours, make a palette instead of a theme. A palette is one JSON file, and it restyles whichever theme the person uses:
+
+```json
+{
+  "id": "ocean",
+  "name": "Ocean",
+  "tokens": {
+    "color.bg": "#eef6fb", "color.surface": "#dcecf5", "color.text": "#0b2533",
+    "color.accent": "#0b6e99", "color.on_accent": "#ffffff",
+    "dark": { "color.bg": "#0b1d26", "color.surface": "#12303f", "color.text": "#d8eef7",
+              "color.accent": "#4fc3f7", "color.on_accent": "#0b1d26" }
+  }
+}
+```
+
+- `tokens` follows the rules above. A palette replaces **all** of the theme's colours, in both modes, so it decides which modes are offered. It may also set fonts, `radius` and `space`; otherwise the theme's are kept.
+- At most 16 KiB. The `id` follows the theme id rules and can't be a built-in's (`high-contrast`, `sepia`).
+- Install it with `PUT /api/v1/me/palettes/{id}` and `Content-Type: application/json`, using the same `theme`-scope key. The person picks it under Themes, in the Colours list. `GET /api/v1/me/palettes` lists the built-ins and the person's own; `DELETE` removes one.
+- A theme needs nothing special to support palettes: if it takes its colours from `session.theme.tokens` and the `tokens` event, palettes just work.
+
 **Installing.** Zip the folder (with `theme.json` at the top of the zip) and send it with `PUT /api/v1/me/themes/{id}` and `Content-Type: application/zip`. Use a key with only the `theme` scope: it can install themes and nothing else, and it can't read the archive. The person then picks the theme in Settings.
 
 ## 8. Building one: the recipe
@@ -350,6 +370,7 @@ Things that commonly go wrong:
 The kit is a real TimeStamp server and the real shell, started on your own machine with made-up demo data in a temporary folder. Nothing is real and nothing is kept, so a theme behaves exactly as it will when installed, including errors.
 
 - **`timestamp theme serve [--listen 127.0.0.1:18480] [--data family] <folder>`** checks the package, installs the theme for a demo person and prints the address. Sign in as `demo` / `demo-theme-kit`. When a file in the folder changes, the theme is reinstalled; refresh the browser.
+- Both commands also take a palette file (`timestamp theme check ocean.json`) instead of a folder. They then check the palette and show it over the built-in `plain` theme.
 - **`timestamp theme check [--data a,b] [--out theme-check] [--chrome path] <folder>`** checks the package (section 7), then loads the theme in headless Chrome or Chromium against each demo archive, at desktop (1280×800) and phone (360×740) sizes, and then with the device switched to dark. It fails on script errors, blocked network requests (the CSP), theme API misuse (`invalid_args`, `unknown_op`, `too_large`) and a theme that never calls the shell. It saves the screenshots to `--out`, because a theme can pass and still look wrong: look at them. It needs Chrome or Chromium installed.
 
 The demo archives (`--data`):
@@ -383,6 +404,7 @@ The first shell (Phase 3, before 17 Dec 2026) passed the server's raw route outp
 | Errors | A plain string. | `{code, message}`. |
 | `changed` event | Without `archive`. | Carries `archive`. Changes made elsewhere follow with the sync feed (Phase 4). |
 | Theme kit | Missing | `timestamp theme serve` and `timestamp theme check`. |
+| Palettes | Colours came only with a whole theme. | Colour-only palettes laid over any theme; two built-ins. |
 | Light and dark | One look per theme. | A theme may carry both; each person picks Auto, Light or Dark; `tokens` event. |
 
 Not done yet: `changed` for changes made outside this browser tab (needs the Phase 4 sync feed).

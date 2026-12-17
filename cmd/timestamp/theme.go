@@ -16,7 +16,7 @@ import (
 // runTheme is `timestamp theme serve|check <folder>` (docs/THEME_API.md §9).
 func runTheme(args []string) int {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: timestamp theme serve|check [flags] <theme folder>")
+		fmt.Fprintln(os.Stderr, "usage: timestamp theme serve|check [flags] <theme folder | palette.json>")
 		return 2
 	}
 	sub, rest := args[0], args[1:]
@@ -29,7 +29,7 @@ func runTheme(args []string) int {
 		dataset := fs.String("data", "family", "demo data: "+strings.Join(themekit.Datasets, ", "))
 		_ = fs.Parse(reorderFlagsFirst(rest, map[string]bool{"listen": true, "data": true}))
 		if fs.NArg() != 1 {
-			fmt.Fprintln(os.Stderr, "usage: timestamp theme serve [--listen addr] [--data dataset] <theme folder>")
+			fmt.Fprintln(os.Stderr, "usage: timestamp theme serve [--listen addr] [--data dataset] <theme folder | palette.json>")
 			return 2
 		}
 		if err := themekit.Serve(ctx, fs.Arg(0), *listen, *dataset, os.Stdout); err != nil {
@@ -44,11 +44,11 @@ func runTheme(args []string) int {
 		only := fs.String("data", "", "comma-separated demo datasets to use (default all: "+strings.Join(themekit.Datasets, ", ")+")")
 		_ = fs.Parse(reorderFlagsFirst(rest, map[string]bool{"out": true, "chrome": true, "data": true}))
 		if fs.NArg() != 1 {
-			fmt.Fprintln(os.Stderr, "usage: timestamp theme check [--out folder] [--chrome path] [--data a,b] <theme folder>")
+			fmt.Fprintln(os.Stderr, "usage: timestamp theme check [--out folder] [--chrome path] [--data a,b] <theme folder | palette.json>")
 			return 2
 		}
 		folder := fs.Arg(0)
-		problems, warnings := themekit.CheckPackage(folder)
+		problems, warnings := themekit.Validate(folder)
 		for _, w := range warnings {
 			fmt.Println("warning:", w)
 		}
@@ -56,7 +56,7 @@ func runTheme(args []string) int {
 			for _, p := range problems {
 				fmt.Println("problem:", p)
 			}
-			fmt.Printf("FAIL: the package has %d problem(s); fix them before the browser check.\n", len(problems))
+			fmt.Printf("FAIL: %d problem(s); fix them before the browser check.\n", len(problems))
 			return 1
 		}
 		var datasets []string
@@ -92,6 +92,6 @@ func runTheme(args []string) int {
 		fmt.Println("PASS: the theme loaded cleanly against every demo archive. Look at the screenshots too.")
 		return 0
 	}
-	fmt.Fprintln(os.Stderr, "usage: timestamp theme serve|check [flags] <theme folder>")
+	fmt.Fprintln(os.Stderr, "usage: timestamp theme serve|check [flags] <theme folder | palette.json>")
 	return 2
 }

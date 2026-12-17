@@ -49,7 +49,7 @@ func TestThemeModesPlainOffersBothAndPrefDefaultsToSystem(t *testing.T) {
 		t.Errorf("plain's dark set reuses light colours: light %v / %v, dark %v / %v", light["color.bg"], light["color.text"], dark["color.bg"], dark["color.text"])
 	}
 	for _, set := range []map[string]any{light, dark} {
-		for _, pair := range [][2]string{{"color.text", "color.bg"}, {"color.text", "color.surface"}, {"color.on_accent", "color.accent"}, {"color.danger", "color.surface"}} {
+		for _, pair := range [][2]string{{"color.text", "color.bg"}, {"color.text", "color.surface"}, {"color.muted", "color.bg"}, {"color.muted", "color.surface"}, {"color.on_accent", "color.accent"}, {"color.danger", "color.surface"}} {
 			fg, _ := set[pair[0]].(string)
 			bg, _ := set[pair[1]].(string)
 			if r := contrastRatio(fg, bg); r < 4.5 {

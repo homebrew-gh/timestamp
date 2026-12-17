@@ -444,6 +444,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/me/themes", s.withThemeScope(s.handleListMeThemes))
 	s.mux.HandleFunc("PUT /api/v1/me/themes/{id}", s.withThemeUploadScope(s.handlePutMeTheme))
 	s.mux.HandleFunc("DELETE /api/v1/me/themes/{id}", s.withThemeScope(s.handleDeleteMeTheme))
+	s.mux.HandleFunc("GET /api/v1/me/palettes", s.withThemeScope(s.handleListMePalettes))
+	s.mux.HandleFunc("PUT /api/v1/me/palettes/{id}", s.withThemeScope(s.handlePutMePalette))
+	s.mux.HandleFunc("DELETE /api/v1/me/palettes/{id}", s.withThemeScope(s.handleDeleteMePalette))
 	s.mux.HandleFunc("GET /read/{slug}/", s.handleReaderList)
 	s.mux.HandleFunc("GET /read/{slug}/{entryId}", s.handleReaderEntry)
 }
@@ -712,7 +715,7 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, auth.ErrConflict), errors.Is(err, archive.ErrConflict):
 		status = http.StatusConflict
 		msg = err.Error()
-	case errors.Is(err, errInvalidTranscript), errors.Is(err, errInvalidTheme), errors.Is(err, errUnknownTheme):
+	case errors.Is(err, errInvalidTranscript), errors.Is(err, errInvalidTheme), errors.Is(err, errUnknownTheme), errors.Is(err, errInvalidPalette):
 		status = http.StatusBadRequest
 		msg = err.Error()
 	case errors.Is(err, auth.ErrInvalidBody):

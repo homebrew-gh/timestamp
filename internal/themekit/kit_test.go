@@ -120,3 +120,21 @@ setTimeout(function(){ notDefinedAnywhere(); }, 200);
 		}
 	})
 }
+
+func TestPaletteCheck(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "bad.json")
+	os.WriteFile(bad, []byte(`{"id":"sepia","name":"","tokens":"red"}`), 0o644)
+	if problems, _ := Validate(bad); len(problems) < 3 {
+		t.Errorf("a built-in id, no name and non-object tokens gave only %v", problems)
+	}
+	ok := filepath.Join(dir, "ok.json")
+	os.WriteFile(ok, []byte(`{"id":"ocean","name":"Ocean","tokens":{"color.bg":"#ffffff","dark":{"color.bg":"#0b1d26","color.muted":"#333333"}}}`), 0o644)
+	problems, warnings := Validate(ok)
+	if len(problems) > 0 {
+		t.Fatalf("valid palette: %v", problems)
+	}
+	if !strings.Contains(strings.Join(warnings, "\n"), "color.muted") {
+		t.Errorf("unreadable dark muted colour gave no warning: %v", warnings)
+	}
+}
