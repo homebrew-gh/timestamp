@@ -1,0 +1,22 @@
+{
+  "id": "nightglass",
+  "name": "Nightglass",
+  "version": "0.1.0",
+  "api": 1,
+  "entry": "index.html",
+  "description": "Neon-noir memories on a rain-streaked street. Flip through them like a wall of album sleeves; turn one over to read, listen and see the world that night.",
+  "tokens": {
+    "mode": "dark",
+    "color.bg": "#07080d",
+    "color.surface": "#11141e",
+    "color.text": "#e4eefc",
+    "color.muted": "#8f99b0",
+    "color.accent": "#ff3d8b",
+    "color.on_accent": "#0a0208",
+    "color.danger": "#ff6b6b",
+    "font.body": "'Fira Sans Condensed', 'Roboto Condensed', 'Arial Narrow', system-ui, sans-serif",
+    "font.heading": "'Fira Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace",
+    "radius": 2,
+    "space": 10
+  }
+}

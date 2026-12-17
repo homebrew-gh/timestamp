@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Nightglass</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <canvas id="rain" aria-hidden="true"></canvas>
+  <div class="glow" aria-hidden="true"></div>
+
+  <header class="hud">
+    <div class="brand">
+      <span class="sig" aria-hidden="true">◢</span>
+      <span id="archive-title">TIMESTAMP</span>
+      <span id="who" class="dim"></span>
+    </div>
+    <div id="search-form" class="search" role="search">
+      <span class="dim" aria-hidden="true">&gt;_</span>
+      <input id="q" type="search" placeholder="search memories" aria-label="Search memories" autocomplete="off">
+    </div>
+    <nav class="types" aria-label="Filter by type">
+      <button type="button" data-type="" class="on">all</button>
+      <button type="button" data-type="text">text</button>
+      <button type="button" data-type="audio">voice</button>
+      <button type="button" data-type="photo">photo</button>
+      <button type="button" data-type="video">video</button>
+    </nav>
+    <div class="cmds">
+      <span id="filter-person" class="pill" hidden></span>
+      <button type="button" id="btn-sfx" class="ghost" title="Sound effects">sfx:off</button>
+      <button type="button" id="btn-record" class="neon" hidden>● rec</button>
+      <button type="button" id="btn-new" class="neon alt" hidden>+ new</button>
+    </div>
+  </header>
+
+  <main id="stage" tabindex="0" aria-label="Memories. Use the arrow keys to move and Enter to open.">
+    <div id="flow" class="flow"></div>
+    <div id="empty" class="empty" hidden></div>
+  </main>
+
+  <section class="readout" aria-live="polite">
+    <div id="r-date" class="r-date"></div>
+    <h1 id="r-title" class="r-title"></h1>
+    <div id="r-meta" class="r-meta dim"></div>
+  </section>
+
+  <footer class="scrub">
+    <button type="button" id="prev" class="ghost" aria-label="Previous memory">◀</button>
+    <div id="track" class="track" role="slider" aria-label="Move through time" tabindex="0">
+      <div id="ticks" class="ticks"></div>
+      <div id="thumb" class="thumbmark"></div>
+    </div>
+    <button type="button" id="next" class="ghost" aria-label="Next memory">▶</button>
+    <span id="count" class="dim count"></span>
+  </footer>
+
+  <div id="detail" class="detail" hidden role="dialog" aria-modal="true" aria-labelledby="d-title">
+    <div class="detail-card" id="detail-card">
+      <button type="button" class="close ghost" id="d-close" aria-label="Close">✕</button>
+      <div id="d-body"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
