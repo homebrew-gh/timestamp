@@ -815,8 +815,63 @@
           "type": "number",
           "minimum": 4,
           "maximum": 16
+        },
+        "light": {
+          "type": "object",
+          "description": "Only the colours for light mode, when the top-level mode is the other one. Fonts, radius and space are shared.",
+          "properties": {
+            "color.bg": {
+              "type": "string"
+            },
+            "color.surface": {
+              "type": "string"
+            },
+            "color.text": {
+              "type": "string"
+            },
+            "color.muted": {
+              "type": "string"
+            },
+            "color.accent": {
+              "type": "string"
+            },
+            "color.on_accent": {
+              "type": "string"
+            },
+            "color.danger": {
+              "type": "string"
+            }
+          }
+        },
+        "dark": {
+          "type": "object",
+          "description": "Only the colours for dark mode, when the top-level mode is the other one. Fonts, radius and space are shared.",
+          "properties": {
+            "color.bg": {
+              "type": "string"
+            },
+            "color.surface": {
+              "type": "string"
+            },
+            "color.text": {
+              "type": "string"
+            },
+            "color.muted": {
+              "type": "string"
+            },
+            "color.accent": {
+              "type": "string"
+            },
+            "color.on_accent": {
+              "type": "string"
+            },
+            "color.danger": {
+              "type": "string"
+            }
+          }
         }
-      }
+      },
+      "description": "Style tokens. In theme.json and palettes the top-level colours are for `mode`; an object named after the other mode carries that mode's colours. Sets returned by the shell (session.theme.tokens, the tokens event) are already resolved for the mode shown and have no such object."
     },
     "Error": {
       "type": "object",

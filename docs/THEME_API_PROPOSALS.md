@@ -1,6 +1,8 @@
 # Theme API v1: problems found building a theme from the docs alone
 
-Date: 17 Dec 2026. Written while building `themes/nightglass` (a neon-noir cover-flow theme) as a new user's agent would: only `docs/THEME_API.md`, `docs/theme-api-v1.schema.json`, the `capabilities` call and `timestamp theme serve` / `theme check`. Server source and `SCHEMA.md` were not read. Each finding says what happened, why it matters and a proposed fix. Nothing here has been changed in the server or the docs.
+Date: 17 Dec 2026. Written while building `themes/nightglass` (a neon-noir cover-flow theme) as a new user's agent would: only `docs/THEME_API.md`, `docs/theme-api-v1.schema.json`, the `capabilities` call and `timestamp theme serve` / `theme check`. Server source and `SCHEMA.md` were not read. Each finding says what happened, why it matters and a proposed fix.
+
+**Status (17 Dec, later):** the guide and schema now cover findings 1–9 and 11 as they behave today, plus the positioning notes: classic-script helper, the §3 rows on modules, fonts, forms and focus, how to get the kit and `plain`, fonts as CSS stacks, `light`/`dark` in the schema's `Tokens`, palettes making any theme light or dark, the licence-notice tip, and archive-neutral wording. The server-side fixes (a CORS header for theme files so modules and fonts work, the phone top bar, the HiDPI check and the kit polish in 15–20) are in a separate thread. Findings 10, 12, 13 and 14 are still open.
 
 Where I had to step outside the allowed sources:
 - **Built the `timestamp` binary from the repo** (`go build ./cmd/timestamp`), because the guide never says where the kit comes from (finding 6).
