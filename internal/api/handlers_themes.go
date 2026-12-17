@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"mime"
 	"net/http"
@@ -478,7 +479,7 @@ func (s *Server) handlePutMeTheme(w http.ResponseWriter, r *http.Request, p *aut
 	}
 	removeStage = false
 
-	sanitizedTokens := sanitizeThemeTokens(pkg.manifest.Tokens)
+	sanitizedTokens := storedThemeTokens(pkg.manifest.Tokens)
 	tokensBytes, _ := json.Marshal(sanitizedTokens)
 	nowStr := s.now().UTC().Format(time.RFC3339)
 
@@ -616,6 +617,25 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 		acc.ArchiveID,
 	).Scan(&archPrefsRaw)
 
+	modePref := "system"
+	if strings.TrimSpace(userPrefsRaw) != "" {
+		var m map[string]any
+		if json.Unmarshal([]byte(userPrefsRaw), &m) == nil {
+			if v, _ := m["mode"].(string); v == "light" || v == "dark" {
+				modePref = v
+			}
+		}
+	}
+	// withTokens adds the checked base set, the set for each mode offered,
+	// and the person's mode setting (SCHEMA §11.2, "Choosing a theme").
+	withTokens := func(res map[string]any, raw map[string]any) map[string]any {
+		base, modes := themeTokenSets(raw)
+		res["tokens"] = base
+		res["modes"] = modes
+		res["mode_pref"] = modePref
+		return res
+	}
+
 	resolvePersonal := func(id string) (map[string]any, bool) {
 		if !validThemeIDRe.MatchString(id) {
 			return nil, false
@@ -629,12 +649,11 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 		}
 		var tk map[string]any
 		_ = json.Unmarshal([]byte(tokensRaw), &tk)
-		return map[string]any{
+		return withTokens(map[string]any{
 			"id":     id,
 			"source": "personal",
 			"url":    "/themes/k/" + key + "/" + entry,
-			"tokens": sanitizeThemeTokens(tk),
-		}, true
+		}, tk), true
 	}
 
 	resolveFamily := func(id string) (map[string]any, bool) {
@@ -653,12 +672,11 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 		if json.Unmarshal(raw, &man) != nil || man.ID != id || man.API != 1 || man.Entry == "" {
 			return nil, false
 		}
-		return map[string]any{
+		return withTokens(map[string]any{
 			"id":     id,
 			"source": "family",
 			"url":    "/themes/archive/" + acc.ArchiveID + "/" + id + "/" + man.Entry,
-			"tokens": sanitizeThemeTokens(man.Tokens),
-		}, true
+		}, man.Tokens), true
 	}
 
 	resolveBuiltin := func(id string) (map[string]any, bool) {
@@ -666,12 +684,11 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 		if !ok {
 			return nil, false
 		}
-		return map[string]any{
+		return withTokens(map[string]any{
 			"id":     man.ID,
 			"source": "builtin",
 			"url":    "/themes/builtin/" + man.ID + "/" + man.Entry,
-			"tokens": sanitizeThemeTokens(man.Tokens),
-		}, true
+		}, man.Tokens), true
 	}
 
 	// 1. Caller's personal choice (personal -> family -> builtin)
@@ -707,11 +724,82 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 	s.writeJSON(w, http.StatusOK, plainRes)
 }
 
-// sanitizeThemeTokens merges raw tokens over plain defaults and enforces a >= 4.5:1
-// WCAG contrast ratio on (text, bg), (text, surface), (on_accent, accent), and (danger, surface),
-// falling back both colors of any failing pair to plain defaults (SCHEMA.md §11.2).
+// themeColorKeys are the tokens that differ between light and dark.
+var themeColorKeys = []string{"color.bg", "color.surface", "color.text", "color.muted", "color.accent", "color.on_accent", "color.danger"}
+
+func otherThemeMode(m string) string {
+	if m == "dark" {
+		return "light"
+	}
+	return "dark"
+}
+
+func plainTokensFor(mode string) map[string]any {
+	if mode == "dark" {
+		return web.PlainDarkTokens()
+	}
+	return web.PlainDefaultTokens()
+}
+
+// sanitizeThemeTokens returns the theme's checked base set (SCHEMA §11.2).
 func sanitizeThemeTokens(raw map[string]any) map[string]any {
-	def := web.PlainDefaultTokens()
+	base, _ := themeTokenSets(raw)
+	return base
+}
+
+// themeTokenSets returns the checked base set and a checked full set for
+// each mode the theme offers (SCHEMA §11.2, "Light and dark"). The other
+// mode's set takes only colours from the nested object; fonts, radius and
+// space are shared, and any colour left out or failing the contrast guard
+// comes from plain's set for that mode.
+func themeTokenSets(raw map[string]any) (base map[string]any, modes map[string]map[string]any) {
+	mode := "light"
+	if m, ok := raw["mode"].(string); ok && m == "dark" {
+		mode = "dark"
+	}
+	base = sanitizeTokensOver(raw, plainTokensFor(mode))
+	base["mode"] = mode
+	modes = map[string]map[string]any{mode: base}
+	other := otherThemeMode(mode)
+	if nested, ok := raw[other].(map[string]any); ok {
+		merged := map[string]any{}
+		for _, k := range []string{"font.body", "font.heading", "radius", "space"} {
+			if v, ok := base[k]; ok {
+				merged[k] = v
+			}
+		}
+		for _, k := range themeColorKeys {
+			if v, ok := nested[k]; ok {
+				merged[k] = v
+			}
+		}
+		set := sanitizeTokensOver(merged, plainTokensFor(other))
+		set["mode"] = other
+		modes[other] = set
+	}
+	return base, modes
+}
+
+// storedThemeTokens is what user_themes.tokens_json keeps: the checked base
+// set plus the checked colours of the other mode, if the theme has one.
+func storedThemeTokens(raw map[string]any) map[string]any {
+	base, modes := themeTokenSets(raw)
+	out := maps.Clone(base)
+	other := otherThemeMode(base["mode"].(string))
+	if set, ok := modes[other]; ok {
+		colours := map[string]any{}
+		for _, k := range themeColorKeys {
+			colours[k] = set[k]
+		}
+		out[other] = colours
+	}
+	return out
+}
+
+// sanitizeTokensOver merges raw tokens over def and enforces a >= 4.5:1
+// WCAG contrast ratio on (text, bg), (text, surface), (on_accent, accent),
+// and (danger, surface), falling back both colors of any failing pair to def.
+func sanitizeTokensOver(raw map[string]any, def map[string]any) map[string]any {
 	out := make(map[string]any, len(def))
 	for k, v := range def {
 		out[k] = v
@@ -720,10 +808,7 @@ func sanitizeThemeTokens(raw map[string]any) map[string]any {
 		return out
 	}
 
-	if m, ok := raw["mode"].(string); ok && (m == "light" || m == "dark") {
-		out["mode"] = m
-	}
-	for _, ck := range []string{"color.bg", "color.surface", "color.text", "color.muted", "color.accent", "color.on_accent", "color.danger"} {
+	for _, ck := range themeColorKeys {
 		if sv, ok := raw[ck].(string); ok {
 			trimmed := strings.TrimSpace(sv)
 			if _, valid := parseCSSColor(trimmed); valid {

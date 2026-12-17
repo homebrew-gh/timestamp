@@ -113,7 +113,7 @@ Exact argument and result shapes are in [`theme-api-v1.schema.json`](theme-api-v
 | Op | Args | Returns |
 |---|---|---|
 | `capabilities` | none | What this server offers: API version, ops, events, limits, features, and what this person may do here. |
-| `session` | none | The person (`username`, `display_name`), their archives, the current archive, and this theme's id and tokens. |
+| `session` | none | The person (`username`, `display_name`), their archives, the current archive, and `theme`: its id, the `mode` shown now (`light` or `dark`), the `tokens` shown now, and the `modes` it offers. |
 | `timeline` | `archive?, scope?, from?, to?, q?, people?, types?, order?, limit?, cursor?` | `{ entries: EntrySummary[], next_cursor }` |
 | `entry` | `archive?, id` | `Entry`: an `EntrySummary` plus the full text, media details, transcripts, seal, revisions, world pins and that day's world. |
 | `day` | `archive?, date` | `{ date, world: WorldItem[], entries: EntrySummary[] }` |
@@ -157,6 +157,7 @@ Check `capabilities.can` (archive-wide) and `entry.can` (per entry) before showi
 
 | Event | When | What to do |
 |---|---|---|
+| `tokens` | The light or dark look changed: the person picked another mode, or their device switched under "Auto". Carries `mode` and `tokens`. | Re-apply your colours. |
 | `changed` | Something in the archive changed because the person finished an action. Carries `archive`. (Changes made elsewhere will also send it once the sync feed exists, ROADMAP Phase 4.) | Reload what's on screen. |
 
 ## 6. Shared shapes
@@ -310,7 +311,12 @@ my-theme/
     "color.muted": "#555555", "color.accent": "#1d4ed8", "color.on_accent": "#ffffff",
     "color.danger": "#b91c1c",
     "font.body": "Atkinson Hyperlegible", "font.heading": "Fraunces",
-    "radius": 8, "space": 10
+    "radius": 8, "space": 10,
+    "dark": {
+      "color.bg": "#121417", "color.surface": "#1c1f24", "color.text": "#e8e8e8",
+      "color.muted": "#a0a4ab", "color.accent": "#7aa2f7", "color.on_accent": "#0b0d10",
+      "color.danger": "#ff8a80"
+    }
   }
 }
 ```
@@ -319,6 +325,7 @@ my-theme/
 - Allowed file types: `.html .js .css .json .png .jpg .jpeg .webp .svg .woff2 .woff .ttf .otf .mp3 .ogg .wav .opus`.
 - At most 2,000 files and 50 MiB.
 - **Tokens** style the built-in screens (record, edit, share, delete), so they match the theme. Every token is optional. Any text and background pair below a 4.5:1 contrast ratio is replaced with the plain theme's colours, so warnings stay readable.
+- **Light and dark.** The top-level colours are the theme's `mode`. To offer the other mode too, add an object named after it (`dark` above, or `light` in a dark theme) with just its colours; fonts, `radius` and `space` are shared. Any colour it leaves out comes from the plain theme's set for that mode. Each person picks Auto, Light or Dark in the shell's top bar; a theme with one mode always shows that one. Use the colours from `session.theme.tokens` and the `tokens` event, rather than hard-coding them, and your theme follows the switch for free. The `plain` theme shows how.
 
 **Installing.** Zip the folder (with `theme.json` at the top of the zip) and send it with `PUT /api/v1/me/themes/{id}` and `Content-Type: application/zip`. Use a key with only the `theme` scope: it can install themes and nothing else, and it can't read the archive. The person then picks the theme in Settings.
 
@@ -343,7 +350,7 @@ Things that commonly go wrong:
 The kit is a real TimeStamp server and the real shell, started on your own machine with made-up demo data in a temporary folder. Nothing is real and nothing is kept, so a theme behaves exactly as it will when installed, including errors.
 
 - **`timestamp theme serve [--listen 127.0.0.1:18480] [--data family] <folder>`** checks the package, installs the theme for a demo person and prints the address. Sign in as `demo` / `demo-theme-kit`. When a file in the folder changes, the theme is reinstalled; refresh the browser.
-- **`timestamp theme check [--data a,b] [--out theme-check] [--chrome path] <folder>`** checks the package (section 7), then loads the theme in headless Chrome or Chromium against each demo archive, at desktop (1280×800) and phone (360×740) sizes. It fails on script errors, blocked network requests (the CSP), theme API misuse (`invalid_args`, `unknown_op`, `too_large`) and a theme that never calls the shell. It saves the screenshots to `--out`, because a theme can pass and still look wrong: look at them. It needs Chrome or Chromium installed.
+- **`timestamp theme check [--data a,b] [--out theme-check] [--chrome path] <folder>`** checks the package (section 7), then loads the theme in headless Chrome or Chromium against each demo archive, at desktop (1280×800) and phone (360×740) sizes, and then with the device switched to dark. It fails on script errors, blocked network requests (the CSP), theme API misuse (`invalid_args`, `unknown_op`, `too_large`) and a theme that never calls the shell. It saves the screenshots to `--out`, because a theme can pass and still look wrong: look at them. It needs Chrome or Chromium installed.
 
 The demo archives (`--data`):
 
@@ -376,5 +383,6 @@ The first shell (Phase 3, before 17 Dec 2026) passed the server's raw route outp
 | Errors | A plain string. | `{code, message}`. |
 | `changed` event | Without `archive`. | Carries `archive`. Changes made elsewhere follow with the sync feed (Phase 4). |
 | Theme kit | Missing | `timestamp theme serve` and `timestamp theme check`. |
+| Light and dark | One look per theme. | A theme may carry both; each person picks Auto, Light or Dark; `tokens` event. |
 
-Not done yet: a `tokens` event for light and dark mode switching (the shell has no mode switch yet), and `changed` for changes made outside this browser tab.
+Not done yet: `changed` for changes made outside this browser tab (needs the Phase 4 sync feed).

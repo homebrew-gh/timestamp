@@ -1564,7 +1564,9 @@ So a theme has an opaque origin. It sends no cookies, cannot call `/api/v1` or a
 
 **Theme package.** A folder containing `theme.json`, `{id, name, version, api: 1, entry: "index.html", tokens: {...}}`, plus files with these extensions only: `.html .js .css .json .png .jpg .jpeg .webp .svg .woff2 .woff .ttf .otf .mp3 .ogg .wav .opus`. At most 2,000 files and 50 MiB in total. Paths are checked with `SafeJoinInside`. `.svg` is served as `image/svg+xml` under the same sandbox CSP.
 
-**Style tokens.** `tokens` may set: `mode` (`light`\|`dark`), `color.bg`, `color.surface`, `color.text`, `color.muted`, `color.accent`, `color.on_accent`, `color.danger`, `font.body`, `font.heading` (a family name, optionally with a font file in the package), `radius` (0–24 px) and `space` (4–16 px). Action screens apply them with one guard: each text/background pair (`text` on `bg` and `surface`, `on_accent` on `accent`, `danger` on `surface`) must reach a 4.5:1 contrast ratio. A pair that fails falls back to the built-in default for both of its colours, so a theme cannot hide a warning.
+**Style tokens.** `tokens` may set: `mode` (`light`\|`dark`), `color.bg`, `color.surface`, `color.text`, `color.muted`, `color.accent`, `color.on_accent`, `color.danger`, `font.body`, `font.heading` (a family name, optionally with a font file in the package), `radius` (0–24 px) and `space` (4–16 px). Action screens apply them with one guard: each text/background pair (`text` on `bg` and `surface`, `on_accent` on `accent`, `danger` on `surface`) must reach a 4.5:1 contrast ratio. A pair that fails falls back, both colours, to `plain`'s set for the theme's mode, so a theme cannot hide a warning.
+
+**Light and dark.** The colours at the top level of `tokens` belong to the theme's `mode` (`light` if not given). `tokens` may also hold an object named after the other mode (`dark` in a light theme, `light` in a dark one) with that mode's `color.*` values; fonts, `radius` and `space` are shared. That set gets the same contrast guard. Any colour it leaves out, and both colours of any pair that fails, come from `plain`'s set for that mode, never from the theme's other mode. A theme without that object offers only its own mode. `plain` offers both. Personal themes are stored with both sets already checked.
 
 **Where themes live and how they are served** (presentation only: never under `archives/`, never in an export of entries). A sandboxed frame has an opaque origin, so its file requests carry no usable cookies. Theme files are therefore served by unguessable path, not by session:
 
@@ -1589,9 +1591,12 @@ So a theme has an opaque origin. It sends no cookies, cannot call `/api/v1` or a
 
 - `archive_preferences.prefs_json.theme` is the admin's default for the archive. It is set through the existing `PUT /api/v1/archives/{slug}/display-defaults`, which already needs the archive `owner` role (others get `403`). A body whose `theme` names neither a built-in nor a family theme gets `400 {"error":"unknown theme"}`, and nothing changes.
 - `user_preferences.prefs_json.theme` is the person's own choice, written through the existing `PUT /api/v1/archives/{slug}/preferences`.
+- `user_preferences.prefs_json.mode` is the person's light or dark choice for that archive: `light`, `dark` or `system` (follow the device). Missing or any other value means `system`. It is written the same way, and the shell keeps the other keys when it writes.
 - `GET /api/v1/archives/{slug}/theme` gives the shell the effective theme: `{id, source: "personal"|"family"|"builtin", url, tokens}`.
   - The person's choice wins if it names a theme they can load; then the archive default; then `plain`.
-  - `tokens` are already checked: each text/background pair that fails the 4.5:1 contrast guard is replaced, both colours, by `plain`'s values.
+  - `tokens` are already checked: each text/background pair that fails the 4.5:1 contrast guard is replaced, both colours, by `plain`'s values for that mode.
+  - It also carries `modes`, an object with a full checked token set for each mode the theme offers (`light`, `dark` or both), and `mode_pref`, the person's `mode` setting (`light`, `dark` or `system`). `tokens` stays the theme's own base set.
+  - The shell shows the set for `mode_pref` when the theme offers it, uses the device's `prefers-color-scheme` for `system`, and otherwise the theme's only mode. Whenever the set shown changes (the person switches, or the device does under `system`), it restyles its own screens and sends the theme `{v: 1, event: "tokens", mode, tokens}`. Theme API `session.theme` carries the current `mode` and `tokens` and the list of `modes` offered (`docs/THEME_API.md`).
 - The fallback reader never depends on any theme.
 
 **Fallback reader routes.**

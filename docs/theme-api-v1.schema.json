@@ -907,7 +907,8 @@
         "event": {
           "type": "string",
           "examples": [
-            "changed"
+            "changed",
+            "tokens"
           ]
         },
         "archive": {
@@ -915,8 +916,15 @@
         },
         "tokens": {
           "$ref": "#/$defs/Tokens"
+        },
+        "mode": {
+          "enum": [
+            "light",
+            "dark"
+          ]
         }
-      }
+      },
+      "description": "changed carries archive; tokens carries mode and tokens, sent when the set shown changes."
     }
   },
   "ops": {
@@ -1063,7 +1071,9 @@
             "required": [
               "id",
               "source",
-              "tokens"
+              "mode",
+              "tokens",
+              "modes"
             ],
             "properties": {
               "id": {
@@ -1077,7 +1087,25 @@
                 ]
               },
               "tokens": {
-                "$ref": "#/$defs/Tokens"
+                "$ref": "#/$defs/Tokens",
+                "description": "The checked token set shown now."
+              },
+              "mode": {
+                "enum": [
+                  "light",
+                  "dark"
+                ],
+                "description": "The mode shown now."
+              },
+              "modes": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "light",
+                    "dark"
+                  ]
+                },
+                "description": "The modes this theme offers."
               }
             }
           }

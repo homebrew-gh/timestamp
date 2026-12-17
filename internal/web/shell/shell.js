@@ -4,6 +4,7 @@
   const archiveSelect = document.getElementById("archive-select");
   const readerLink = document.getElementById("fallback-reader-link");
   const themeFrame = document.getElementById("theme-frame");
+  const modeSelect = document.getElementById("mode-select");
   const modal = document.getElementById("action-modal");
   const actionTitle = document.getElementById("action-title");
   const actionFields = document.getElementById("action-fields");
@@ -63,7 +64,37 @@
     }
     if (typeof tokens.radius === "number") root.setProperty("--ts-radius", tokens.radius + "px");
     if (typeof tokens.space === "number") root.setProperty("--ts-space", tokens.space + "px");
+    root.setProperty("color-scheme", tokens.mode === "dark" ? "dark" : "light");
   }
+
+  // Light and dark (SCHEMA §11.2): the set shown is the person's setting when
+  // the theme offers it, the device's for "system", else the theme's only mode.
+  const darkQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  let shown = null; // { mode, tokens }
+
+  function pickShown() {
+    const modes = (currentTheme && currentTheme.modes) || {};
+    const pref = (currentTheme && currentTheme.mode_pref) || "system";
+    const want = pref === "system" ? (darkQuery && darkQuery.matches ? "dark" : "light") : pref;
+    if (modes[want]) return { mode: want, tokens: modes[want] };
+    const base = (currentTheme && currentTheme.tokens) || {};
+    return { mode: base.mode === "dark" ? "dark" : "light", tokens: base };
+  }
+
+  // applyShown restyles the shell and, when tell is set and the set changed,
+  // sends the theme the tokens event.
+  function applyShown(tell) {
+    if (!currentTheme) return;
+    const next = pickShown();
+    const changed = !shown || shown.mode !== next.mode || JSON.stringify(shown.tokens) !== JSON.stringify(next.tokens);
+    shown = next;
+    applyTokens(next.tokens);
+    if (modeSelect) modeSelect.value = currentTheme.mode_pref || "system";
+    if (tell && changed && themeFrame.contentWindow) {
+      themeFrame.contentWindow.postMessage({ v: 1, event: "tokens", mode: next.mode, tokens: next.tokens }, "*");
+    }
+  }
+  if (darkQuery && darkQuery.addEventListener) darkQuery.addEventListener("change", () => applyShown(true));
 
   // Theme API v1 (docs/THEME_API.md): tell the theme its archive changed.
   function notifyChanged() {
@@ -78,7 +109,8 @@
     currentArchive = slug;
     setReaderHref(slug);
     currentTheme = await api("GET", "/api/v1/archives/" + encodeURIComponent(slug) + "/theme");
-    applyTokens(currentTheme.tokens);
+    shown = null;
+    applyShown(false);
     themeFrame.classList.remove("hidden");
     themeFrame.src = currentTheme.url;
   }
@@ -353,7 +385,7 @@
   // ---- Theme API v1 (docs/THEME_API.md, SCHEMA §11.2 and §11.5) ----
   const THEME_OPS = ["capabilities", "session", "timeline", "entry", "day", "calendar", "people", "media", "seal",
     "prefs.get", "prefs.set", "action", "open_reader", "open_link"];
-  const THEME_EVENTS = ["changed"];
+  const THEME_EVENTS = ["changed", "tokens"];
   // Links a theme may open: only ones the shell itself handed out.
   const linksGiven = new Set();
 
@@ -403,7 +435,13 @@
           display_name: currentUser.display_name || currentUser.username,
           archives: archives.map((a) => ({ slug: a.slug, title: a.title, kind: a.kind, role: a.role })),
           current_archive: currentArchive,
-          theme: { id: currentTheme.id, source: currentTheme.source, tokens: currentTheme.tokens || {} },
+          theme: {
+            id: currentTheme.id,
+            source: currentTheme.source,
+            mode: shown ? shown.mode : "light",
+            tokens: shown ? shown.tokens : (currentTheme.tokens || {}),
+            modes: Object.keys(currentTheme.modes || {}).sort(),
+          },
         };
       case "timeline": {
         const qs = new URLSearchParams();
@@ -692,6 +730,23 @@
     const pw = document.getElementById("login-pass");
     if (pw.type === "text") pw.nextSibling.click();
   }, true);
+
+  if (modeSelect) {
+    modeSelect.addEventListener("change", async () => {
+      if (!currentArchive || !currentTheme) return;
+      const value = modeSelect.value;
+      const path = "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences";
+      try {
+        const prefs = (await api("GET", path)) || {};
+        prefs.mode = value;
+        await api("PUT", path, prefs);
+        currentTheme.mode_pref = value;
+        applyShown(true);
+      } catch (_) {
+        modeSelect.value = currentTheme.mode_pref || "system";
+      }
+    });
+  }
 
   refreshSession();
 })();

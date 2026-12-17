@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/chromedp"
 
 	"github.com/homebrew-gh/timestamp/internal/api"
@@ -80,8 +82,29 @@ func CheckPackage(folder string) (problems, warnings []string) {
 	if total > maxBytes {
 		problems = append(problems, fmt.Sprintf("%d bytes; the limit is %d", total, maxBytes))
 	}
-	clean := api.SanitizeThemeTokens(man.Tokens)
+	clean, modes := api.ThemeTokenSets(man.Tokens)
+	other := "dark"
+	if clean["mode"] == "dark" {
+		other = "light"
+	}
 	for k, v := range man.Tokens {
+		if k == "light" || k == "dark" {
+			if k != other {
+				warnings = append(warnings, fmt.Sprintf("token %s is ignored: the top-level colours already are the %s set", k, k))
+				continue
+			}
+			nested, _ := v.(map[string]any)
+			if nested == nil {
+				warnings = append(warnings, fmt.Sprintf("token %s should be an object of colour tokens", k))
+				continue
+			}
+			for nk, nv := range nested {
+				if cv, ok := modes[other][nk]; !ok || !strings.HasPrefix(nk, "color.") || fmt.Sprint(cv) != fmt.Sprint(nv) {
+					warnings = append(warnings, fmt.Sprintf("%s token %s = %v was not accepted (only colours, valid, at 4.5:1 contrast); the built-in screens use %v", k, nk, nv, modes[other][nk]))
+				}
+			}
+			continue
+		}
 		if cv, ok := clean[k]; !ok || fmt.Sprint(cv) != fmt.Sprint(v) {
 			warnings = append(warnings, fmt.Sprintf("token %s = %v was not accepted (invalid, out of range, or below 4.5:1 contrast); the built-in screens use %v", k, v, clean[k]))
 		}
@@ -245,6 +268,20 @@ func checkOne(actx context.Context, folder, dataset string, opt CheckOptions) (R
 	}
 	if err == nil {
 		err = shot("phone")
+	}
+	if err == nil {
+		// The device switches to dark: the shell sends the tokens event
+		// (SCHEMA §11.2, "Light and dark"), and a theme that follows it
+		// turns dark here.
+		err = chromedp.Do(bctx, chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+			_, err := cdp.Call(ctx, t, emulation.SetEmulatedMedia, emulation.SetEmulatedMediaParams{
+				Features: []*emulation.MediaFeature{{Name: "prefers-color-scheme", Value: "dark"}},
+			})
+			return err
+		}), chromedp.Sleep(time.Second))
+	}
+	if err == nil {
+		err = shot("phone-dark")
 	}
 	if err == nil {
 		res.ThemeCalls, err = chromedp.Run(bctx, chromedp.Evaluate[int](`window.__tsThemeCalls || 0`))

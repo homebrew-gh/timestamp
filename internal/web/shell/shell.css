@@ -6,6 +6,7 @@
   --ts-accent: #1d4ed8;
   --ts-on-accent: #ffffff;
   --ts-danger: #b91c1c;
+  --ts-border: color-mix(in srgb, var(--ts-text) 20%, var(--ts-bg));
   --ts-radius: 6px;
   --ts-space: 8px;
 }
@@ -26,14 +27,14 @@ body {
   gap: var(--ts-space);
   padding: calc(var(--ts-space) * 1.2) calc(var(--ts-space) * 2);
   background: var(--ts-surface);
-  border-bottom: 1px solid #d4d4d4;
+  border-bottom: 1px solid var(--ts-border);
 }
 .topbar-group { display: flex; align-items: center; gap: var(--ts-space); flex-wrap: wrap; }
 button, input, select, textarea {
   font: inherit;
   border-radius: var(--ts-radius);
   padding: 6px 10px;
-  border: 1px solid #bdbdbd;
+  border: 1px solid var(--ts-border);
   background: var(--ts-bg);
   color: var(--ts-text);
 }
@@ -50,7 +51,7 @@ a.btn-link {
   display: inline-block;
   padding: 6px 10px;
   border-radius: var(--ts-radius);
-  border: 1px solid #bdbdbd;
+  border: 1px solid var(--ts-border);
   text-decoration: none;
   color: var(--ts-text);
   background: var(--ts-bg);
@@ -61,7 +62,7 @@ a.btn-link {
   padding: 24px;
   background: var(--ts-surface);
   border-radius: var(--ts-radius);
-  border: 1px solid #d4d4d4;
+  border: 1px solid var(--ts-border);
 }
 #login-screen label { display: block; margin-top: 10px; font-weight: 600; }
 #login-screen input { width: 100%; margin-top: 4px; }
@@ -75,7 +76,7 @@ dialog#action-modal {
   max-width: 520px;
   width: calc(100% - 24px);
   border-radius: var(--ts-radius);
-  border: 1px solid #bdbdbd;
+  border: 1px solid var(--ts-border);
   background: var(--ts-surface);
   color: var(--ts-text);
   padding: 18px;

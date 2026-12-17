@@ -24,8 +24,8 @@ func ThemeLimits() (maxFiles int, maxBytes int64, extensions []string, idPattern
 	return maxThemeFileCount, maxThemeTotalBytes, extensions, validThemeIDRe
 }
 
-// SanitizeThemeTokens applies the token rules and contrast guard of SCHEMA
-// §11.2, exactly as GET .../theme does.
-func SanitizeThemeTokens(raw map[string]any) map[string]any {
-	return sanitizeThemeTokens(raw)
+// ThemeTokenSets applies the token rules and contrast guard of SCHEMA
+// §11.2: the checked base set and a full set per mode the theme offers.
+func ThemeTokenSets(raw map[string]any) (map[string]any, map[string]map[string]any) {
+	return themeTokenSets(raw)
 }

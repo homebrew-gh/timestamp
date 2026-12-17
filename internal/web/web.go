@@ -60,10 +60,14 @@ func BuiltinThemeManifestFor(id string) (BuiltinThemeManifest, bool) {
 	return man, true
 }
 
-// PlainDefaultTokens returns a fresh map of the built-in plain theme's validated default tokens.
+// PlainDefaultTokens returns a fresh map of the built-in plain theme's validated
+// default tokens for light mode (its base set, without the nested dark set).
 func PlainDefaultTokens() map[string]any {
 	if man, ok := BuiltinThemeManifestFor("plain"); ok && man.Tokens != nil {
-		return maps.Clone(man.Tokens)
+		out := maps.Clone(man.Tokens)
+		delete(out, "dark")
+		delete(out, "light")
+		return out
 	}
 	return map[string]any{
 		"mode":            "light",
@@ -79,4 +83,29 @@ func PlainDefaultTokens() map[string]any {
 		"radius":          float64(6),
 		"space":           float64(8),
 	}
+}
+
+// PlainDarkTokens returns plain's dark set: the light defaults with plain's
+// dark colours over them (SCHEMA §11.2, "Light and dark").
+func PlainDarkTokens() map[string]any {
+	out := PlainDefaultTokens()
+	out["mode"] = "dark"
+	dark := map[string]any{
+		"color.bg":        "#121417",
+		"color.surface":   "#1c1f24",
+		"color.text":      "#e8e8e8",
+		"color.muted":     "#a0a4ab",
+		"color.accent":    "#7aa2f7",
+		"color.on_accent": "#0b0d10",
+		"color.danger":    "#ff8a80",
+	}
+	if man, ok := BuiltinThemeManifestFor("plain"); ok {
+		if d, ok := man.Tokens["dark"].(map[string]any); ok {
+			dark = d
+		}
+	}
+	for k, v := range dark {
+		out[k] = v
+	}
+	return out
 }

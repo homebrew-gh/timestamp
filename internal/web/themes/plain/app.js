@@ -292,11 +292,26 @@
     });
   }
 
+  // ---- Style tokens: follow the person's light or dark choice ----
+  const tokenVars = {
+    "color.bg": "--bg", "color.surface": "--surface", "color.text": "--text", "color.muted": "--muted",
+    "color.accent": "--accent", "color.on_accent": "--on-accent", "color.danger": "--danger",
+  };
+  function applyTokens(mode, tokens) {
+    const root = document.documentElement.style;
+    for (const [k, v] of Object.entries(tokenVars)) {
+      if (typeof tokens[k] === "string") root.setProperty(v, tokens[k]);
+    }
+    root.setProperty("color-scheme", mode === "dark" ? "dark" : "light");
+  }
+  on("tokens", (msg) => applyTokens(msg.mode, msg.tokens || {}));
+
   // ---- Start-up ----
   async function init() {
     try {
       caps = await call("capabilities");
       const sess = await call("session");
+      applyTokens(sess.theme.mode, sess.theme.tokens);
       $("archive-title").textContent = (sess.archives.find((a) => a.slug === sess.current_archive) || {}).title || "TimeStamp";
       $("session-info").textContent = " · " + sess.display_name;
       $("btn-record").hidden = !caps.can.record;
