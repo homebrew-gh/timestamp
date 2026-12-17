@@ -173,6 +173,12 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 		{"entities", "/entities"}, {"links", "/entity-links"}, {"events", "/shared-events"},
 		{"drafts", "/drafts"}, {"drafts", "/drafts?drafted_by=agent"},
 		{"get", "/entries/" + samFam}, {"get", "/entries/" + shareCopy}, {"get", "/entries/" + cellFam},
+		// View routes (SCHEMA §11.5) mirror the routes above and must hide exactly the same.
+		{"list", "/view/entries"}, {"list", "/view/entries?scope=mine"}, {"list", "/view/entries?q=quokka"},
+		{"list", "/view/entries?people=" + privEnt}, {"list", "/view/entries?order=oldest&limit=3"},
+		{"list", "/view/entries?types=photo,text&from=1980-01-01&to=1980-12-31"},
+		{"wall", "/view/calendar/1980"}, {"entities", "/view/people"},
+		{"vget", "/view/entries/" + samFam}, {"vget", "/view/entries/" + shareCopy}, {"vget", "/view/entries/" + cellFam},
 	}
 	cov := newInvPrivCoverage()
 	want := 0
@@ -183,7 +189,7 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 	}
 	for _, c := range callers {
 		callerNames = append(callerNames, c.name)
-		want += len(paths) + len(c.hidden.dates)
+		want += len(paths) + 2*len(c.hidden.dates)
 	}
 
 	for _, c := range callers {
@@ -208,10 +214,14 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 			check := func(kind, path string) {
 				code, body := se.rawIn(c.slug, "GET", path, c.tok, nil)
 				cov.hit(c.name, kind, path, false, code)
-				if kind == "get" && c.slug != "" {
+				if (kind == "get" || kind == "vget") && c.slug != "" {
 					// The entry lives in another archive: it must be exactly a missing one.
-					id := strings.TrimPrefix(path, "/entries/")
-					if ok, diff := se.sameAsMissing(c.slug, "GET", "/entries/%s", c.tok, id, invPrivFakeEntryID, nil); !ok {
+					prefix := "/entries/"
+					if kind == "vget" {
+						prefix = "/view/entries/"
+					}
+					id := strings.TrimPrefix(path, prefix)
+					if ok, diff := se.sameAsMissing(c.slug, "GET", prefix+"%s", c.tok, id, invPrivFakeEntryID, nil); !ok {
 						t.Errorf("[RULE-8] %s GET of a family-archive entry from %s differs from a missing one: %s", c.name, c.slug, diff)
 					}
 					return
@@ -247,6 +257,11 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 				if c.slug == "" && (code != 200 || len(invPrivList(w, "items")) != 0) {
 					t.Errorf("[%s] %s GET /world/%s -> %d with %d items; a world day must stay empty unless the caller can see an entry on it", label("world", d), c.name, d, code, len(invPrivList(w, "items")))
 				}
+				code, vd := se.jsIn(c.slug, "GET", "/view/days/"+d, c.tok, nil)
+				cov.hit(c.name, "world", "/view/days/{date}", false, code)
+				if c.slug == "" && (code != 200 || len(invPrivList(vd, "world")) != 0 || len(invPrivList(vd, "entries")) != 0) {
+					t.Errorf("[%s] %s GET /view/days/%s -> %d with %d world items and %d entries; a day only hidden entries occupy must be empty", label("world", d), c.name, d, code, len(invPrivList(vd, "world")), len(invPrivList(vd, "entries")))
+				}
 			}
 			// Counts in a cell a visible entry shares with hidden ones count only what the caller may see.
 			if c.cell >= 0 {
@@ -257,12 +272,26 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 				if code, w := se.js("GET", "/world/"+cell, c.tok, nil); code != 200 || len(invPrivList(w, "items")) != 1 {
 					t.Errorf("[RULE-9] %s: world day %s has a visible entry but answered %d with %d items", c.name, cell, code, len(invPrivList(w, "items")))
 				}
+				if code, vd := se.js("GET", "/view/days/"+cell, c.tok, nil); code != 200 || len(invPrivList(vd, "world")) != 1 || len(invPrivList(vd, "entries")) != c.cell {
+					t.Errorf("[RULE-9] %s: /view/days/%s -> %d with %d world items and %d entries, want 1 and %d", c.name, cell, code, len(invPrivList(vd, "world")), len(invPrivList(vd, "entries")), c.cell)
+				}
+				_, vc := se.js("GET", "/view/calendar/1980", c.tok, nil)
+				vcount := 0
+				for _, dd := range invPrivList(vc, "days") {
+					if m, ok := dd.(map[string]any); ok && m["date"] == cell {
+						n, _ := m["count"].(float64)
+						vcount = int(n)
+					}
+				}
+				if vcount != c.cell {
+					t.Errorf("[RULE-9] %s: /view/calendar count for %s is %d, want %d", c.name, cell, vcount, c.cell)
+				}
 			}
 		})
 	}
 	cov.check(t, "read-path sweep", want, callerNames, nil, nil)
-	if len(callers) < 7 || len(paths) < 18 {
-		t.Errorf("[RULE-23] read-path sweep table shrank: %d callers (floor 7), %d paths (floor 18)", len(callers), len(paths))
+	if len(callers) < 7 || len(paths) < 29 {
+		t.Errorf("[RULE-23] read-path sweep table shrank: %d callers (floor 7), %d paths (floor 29)", len(callers), len(paths))
 	}
 
 	// The owner still sees everything of their own.
@@ -289,6 +318,12 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 		has("/shared-events", privEv)
 		has("/drafts", draftID)
 		has("/entries/"+narrowed, narrowedMedia)
+		has("/view/entries", priv)
+		has("/view/entries?people="+privEnt, priv)
+		has("/view/people", privEnt)
+		has("/view/calendar/1980", "1980-01-01")
+		has("/view/days/1980-01-01", "invpriv-wi-1980-01-01")
+		has("/view/entries/"+narrowed, narrowedMedia)
 		code, g := se.js("GET", "/entries/"+priv, e.sam, nil)
 		pins := invPrivList(g, "world_pins")
 		if code != 200 || len(pins) != 1 {

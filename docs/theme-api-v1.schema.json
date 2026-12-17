@@ -1,0 +1,1553 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "timestamp:theme-api:v1",
+  "title": "TimeStamp Theme API v1",
+  "description": "DRAFT 2026-12-16. Messages between a theme (sandboxed iframe) and the TimeStamp shell. See THEME_API.md. Objects allow extra properties: themes must ignore fields they don't know.",
+  "$defs": {
+    "Slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+    },
+    "Id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "Day": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    },
+    "Utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "EntryType": {
+      "type": "string",
+      "description": "May gain values; render unknown ones generically.",
+      "examples": [
+        "text",
+        "audio",
+        "video",
+        "photo"
+      ]
+    },
+    "Visibility": {
+      "type": "string",
+      "examples": [
+        "private",
+        "family",
+        "after_death",
+        "public"
+      ]
+    },
+    "SealStatus": {
+      "type": "string",
+      "examples": [
+        "none",
+        "pending",
+        "verified",
+        "failed"
+      ]
+    },
+    "TranscriptStatus": {
+      "type": "string",
+      "examples": [
+        "none",
+        "pending",
+        "ready",
+        "failed"
+      ]
+    },
+    "FuzzyDate": {
+      "type": "object",
+      "required": [
+        "sort",
+        "start",
+        "end",
+        "precision",
+        "label"
+      ],
+      "properties": {
+        "sort": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "start": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "end": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "precision": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "examples": [
+            "exact",
+            "month",
+            "season",
+            "year",
+            "range",
+            "approx",
+            "before",
+            "after"
+          ]
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The person's own wording; show it instead of a formatted date when present."
+        }
+      },
+      "description": "Entries always have sort, start, end and precision. A person's birth or death date may leave some of them null."
+    },
+    "Archive": {
+      "type": "object",
+      "required": [
+        "slug",
+        "title",
+        "kind",
+        "role"
+      ],
+      "properties": {
+        "slug": {
+          "$ref": "#/$defs/Slug"
+        },
+        "title": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "examples": [
+            "family",
+            "personal",
+            "research",
+            "case"
+          ]
+        },
+        "role": {
+          "type": "string",
+          "examples": [
+            "owner",
+            "contributor",
+            "reader"
+          ]
+        }
+      }
+    },
+    "Person": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "name",
+        "short_name",
+        "birth",
+        "death",
+        "shared"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "type": "string",
+          "examples": [
+            "person",
+            "place",
+            "organization",
+            "project"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "short_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "birth": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/FuzzyDate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "death": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/FuzzyDate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "shared": {
+          "type": "boolean",
+          "description": "true for archive-wide records, false for the person's own private ones."
+        }
+      }
+    },
+    "MediaSummary": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "role",
+        "duration_sec",
+        "width",
+        "height",
+        "has_thumb",
+        "transcript"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "type": "string",
+          "examples": [
+            "audio",
+            "video",
+            "photo",
+            "file"
+          ]
+        },
+        "role": {
+          "type": "string",
+          "examples": [
+            "primary",
+            "attachment"
+          ]
+        },
+        "duration_sec": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "width": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "height": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "has_thumb": {
+          "type": "boolean"
+        },
+        "transcript": {
+          "$ref": "#/$defs/TranscriptStatus"
+        }
+      }
+    },
+    "Transcript": {
+      "type": "object",
+      "required": [
+        "status",
+        "origin",
+        "language",
+        "text"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/TranscriptStatus"
+        },
+        "origin": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "examples": [
+            "server",
+            "supplied",
+            "corrected"
+          ]
+        },
+        "language": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "MediaDetail": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "role",
+        "duration_sec",
+        "width",
+        "height",
+        "has_thumb",
+        "transcript",
+        "mime"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "type": "string",
+          "examples": [
+            "audio",
+            "video",
+            "photo",
+            "file"
+          ]
+        },
+        "role": {
+          "type": "string",
+          "examples": [
+            "primary",
+            "attachment"
+          ]
+        },
+        "duration_sec": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "width": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "height": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "has_thumb": {
+          "type": "boolean"
+        },
+        "transcript": {
+          "$ref": "#/$defs/Transcript"
+        },
+        "mime": {
+          "type": "string"
+        }
+      }
+    },
+    "Seal": {
+      "type": "object",
+      "required": [
+        "status",
+        "btc_block",
+        "verified_utc"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/SealStatus"
+        },
+        "btc_block": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "verified_utc": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Utc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "Word": {
+      "type": "object",
+      "required": [
+        "word",
+        "start",
+        "end"
+      ],
+      "properties": {
+        "word": {
+          "type": "string"
+        },
+        "start": {
+          "type": "number",
+          "minimum": 0
+        },
+        "end": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "WorldItem": {
+      "type": "object",
+      "required": [
+        "id",
+        "date",
+        "time",
+        "topic",
+        "headline",
+        "summary",
+        "ai_generated",
+        "source",
+        "source_url",
+        "edition"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "date": {
+          "$ref": "#/$defs/Day"
+        },
+        "time": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "topic": {
+          "type": "string",
+          "examples": [
+            "Geopolitics",
+            "Markets",
+            "Tech",
+            "Culture",
+            "Sports",
+            "Weather",
+            "Local"
+          ]
+        },
+        "headline": {
+          "type": "string"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ai_generated": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string"
+        },
+        "source_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "edition": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "EntryCommon": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "title",
+        "excerpt",
+        "date",
+        "recorded_utc",
+        "visibility",
+        "owner",
+        "mine",
+        "people",
+        "tags",
+        "place",
+        "filed_by_agent",
+        "shared_event_id"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "type": {
+          "$ref": "#/$defs/EntryType"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "excerpt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 280
+        },
+        "date": {
+          "$ref": "#/$defs/FuzzyDate"
+        },
+        "recorded_utc": {
+          "$ref": "#/$defs/Utc"
+        },
+        "visibility": {
+          "$ref": "#/$defs/Visibility"
+        },
+        "owner": {
+          "type": "object",
+          "required": [
+            "username",
+            "display_name"
+          ],
+          "properties": {
+            "username": {
+              "type": "string"
+            },
+            "display_name": {
+              "type": "string"
+            }
+          }
+        },
+        "mine": {
+          "type": "boolean"
+        },
+        "people": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "place": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filed_by_agent": {
+          "type": "boolean"
+        },
+        "shared_event_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "EntrySummary": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/EntryCommon"
+        }
+      ],
+      "type": "object",
+      "required": [
+        "media",
+        "seal"
+      ],
+      "properties": {
+        "media": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MediaSummary"
+          }
+        },
+        "seal": {
+          "$ref": "#/$defs/SealStatus"
+        }
+      }
+    },
+    "Entry": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/EntryCommon"
+        }
+      ],
+      "type": "object",
+      "required": [
+        "text",
+        "caption",
+        "location",
+        "sources",
+        "media",
+        "seal",
+        "revisions",
+        "world_pins",
+        "world",
+        "can"
+      ],
+      "properties": {
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "location": {
+          "type": "object",
+          "required": [
+            "label",
+            "lat",
+            "lon"
+          ],
+          "properties": {
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lat": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "lon": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          }
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "url",
+              "citation",
+              "note"
+            ],
+            "properties": {
+              "url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "citation": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "media": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MediaDetail"
+          }
+        },
+        "seal": {
+          "$ref": "#/$defs/Seal"
+        },
+        "revisions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "version",
+              "created_utc",
+              "by",
+              "filed_by_agent"
+            ],
+            "properties": {
+              "version": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "created_utc": {
+                "$ref": "#/$defs/Utc"
+              },
+              "by": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "filed_by_agent": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "world_pins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "world": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorldItem"
+          }
+        },
+        "can": {
+          "$ref": "#/$defs/EntryCan"
+        }
+      }
+    },
+    "EntryCan": {
+      "type": "object",
+      "required": [
+        "edit",
+        "share",
+        "delete",
+        "correct_transcript"
+      ],
+      "properties": {
+        "edit": {
+          "type": "boolean"
+        },
+        "share": {
+          "type": "boolean"
+        },
+        "delete": {
+          "type": "boolean"
+        },
+        "correct_transcript": {
+          "type": "boolean"
+        }
+      }
+    },
+    "Tokens": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "light",
+            "dark"
+          ]
+        },
+        "color.bg": {
+          "type": "string"
+        },
+        "color.surface": {
+          "type": "string"
+        },
+        "color.text": {
+          "type": "string"
+        },
+        "color.muted": {
+          "type": "string"
+        },
+        "color.accent": {
+          "type": "string"
+        },
+        "color.on_accent": {
+          "type": "string"
+        },
+        "color.danger": {
+          "type": "string"
+        },
+        "font.body": {
+          "type": "string"
+        },
+        "font.heading": {
+          "type": "string"
+        },
+        "radius": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 24
+        },
+        "space": {
+          "type": "number",
+          "minimum": 4,
+          "maximum": 16
+        }
+      }
+    },
+    "Error": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "examples": [
+            "not_found",
+            "forbidden",
+            "invalid_args",
+            "unknown_op",
+            "too_large",
+            "unavailable"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "ArchiveArg": {
+      "$ref": "#/$defs/Slug",
+      "description": "Optional. Defaults to the archive the person has open."
+    }
+  },
+  "messages": {
+    "request": {
+      "type": "object",
+      "required": [
+        "v",
+        "id",
+        "op"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "op": {
+          "type": "string"
+        },
+        "args": {
+          "type": "object"
+        }
+      }
+    },
+    "reply": {
+      "type": "object",
+      "required": [
+        "v",
+        "id",
+        "ok"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "result": {},
+        "error": {
+          "$ref": "#/$defs/Error"
+        }
+      }
+    },
+    "event": {
+      "type": "object",
+      "required": [
+        "v",
+        "event"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "event": {
+          "type": "string",
+          "examples": [
+            "changed"
+          ]
+        },
+        "archive": {
+          "$ref": "#/$defs/Slug"
+        },
+        "tokens": {
+          "$ref": "#/$defs/Tokens"
+        }
+      }
+    }
+  },
+  "ops": {
+    "capabilities": {
+      "args": {
+        "type": "object",
+        "maxProperties": 0
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "api",
+          "ops",
+          "events",
+          "limits",
+          "features",
+          "can"
+        ],
+        "properties": {
+          "api": {
+            "const": 1
+          },
+          "server_version": {
+            "type": "string"
+          },
+          "ops": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "limits": {
+            "type": "object",
+            "required": [
+              "timeline_max_limit",
+              "prefs_max_bytes",
+              "excerpt_max_chars",
+              "thumb_sizes"
+            ],
+            "properties": {
+              "timeline_max_limit": {
+                "type": "integer"
+              },
+              "prefs_max_bytes": {
+                "type": "integer"
+              },
+              "excerpt_max_chars": {
+                "type": "integer"
+              },
+              "thumb_sizes": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "features": {
+            "type": "object",
+            "required": [
+              "transcription",
+              "world_context",
+              "sealing"
+            ],
+            "properties": {
+              "transcription": {
+                "type": "boolean",
+                "description": "The server can transcribe new audio itself."
+              },
+              "world_context": {
+                "type": "boolean",
+                "description": "World items are captured for this archive."
+              },
+              "sealing": {
+                "type": "boolean"
+              }
+            }
+          },
+          "can": {
+            "type": "object",
+            "description": "What this person may do in the current archive.",
+            "required": [
+              "record",
+              "new",
+              "share",
+              "correct_transcript"
+            ],
+            "properties": {
+              "record": {
+                "type": "boolean"
+              },
+              "new": {
+                "type": "boolean"
+              },
+              "share": {
+                "type": "boolean"
+              },
+              "correct_transcript": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    },
+    "session": {
+      "args": {
+        "type": "object",
+        "maxProperties": 0
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "username",
+          "display_name",
+          "archives",
+          "current_archive",
+          "theme"
+        ],
+        "properties": {
+          "username": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "archives": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Archive"
+            }
+          },
+          "current_archive": {
+            "$ref": "#/$defs/Slug"
+          },
+          "theme": {
+            "type": "object",
+            "required": [
+              "id",
+              "source",
+              "tokens"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "source": {
+                "enum": [
+                  "personal",
+                  "family",
+                  "builtin"
+                ]
+              },
+              "tokens": {
+                "$ref": "#/$defs/Tokens"
+              }
+            }
+          }
+        }
+      }
+    },
+    "timeline": {
+      "args": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "archive": {
+            "$ref": "#/$defs/ArchiveArg"
+          },
+          "scope": {
+            "enum": [
+              "all",
+              "mine",
+              "family"
+            ],
+            "default": "all"
+          },
+          "from": {
+            "$ref": "#/$defs/Day"
+          },
+          "to": {
+            "$ref": "#/$defs/Day"
+          },
+          "q": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "maxItems": 50
+          },
+          "types": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/EntryType"
+            }
+          },
+          "order": {
+            "enum": [
+              "newest",
+              "oldest"
+            ],
+            "default": "newest"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 200
+          },
+          "cursor": {
+            "type": "string"
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "entries",
+          "next_cursor"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/EntrySummary"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "entry": {
+      "args": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "archive": {
+            "$ref": "#/$defs/ArchiveArg"
+          },
+          "id": {
+            "$ref": "#/$defs/Id"
+          }
+        }
+      },
+      "result": {
+        "$ref": "#/$defs/Entry"
+      }
+    },
+    "day": {
+      "args": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "date"
+        ],
+        "properties": {
+          "archive": {
+            "$ref": "#/$defs/ArchiveArg"
+          },
+          "date": {
+            "$ref": "#/$defs/Day"
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "date",
+          "world",
+          "entries"
+        ],
+        "properties": {
+          "date": {
+            "$ref": "#/$defs/Day"
+          },
+          "world": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/WorldItem"
+            }
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/EntrySummary"
+            }
+          }
+        }
+      }
+    },
+    "calendar": {
+      "args": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "year"
+        ],
+        "properties": {
+          "archive": {
+            "$ref": "#/$defs/ArchiveArg"
+          },
+          "year": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9999
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "year",
+          "days"
+        ],
+        "properties": {
+          "year": {
+            "type": "integer"
+          },
+          "days": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "date",
+                "count"
+              ],
+              "properties": {
+                "date": {
+                  "$ref": "#/$defs/Day"
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "people": {
+      "args": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "archive": {
+            "$ref": "#/$defs/ArchiveArg"
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "people"
+        ],
+        "properties": {
+          "people": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Person"
+            }
+          }
+        }
+      }
+    },
+    "media": {
+      "args": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "mediaId",
+          "kind"
+        ],
+        "properties": {
+          "mediaId": {
+            "$ref": "#/$defs/Id"
+          },
+          "kind": {
+            "enum": [
+              "proxy",
+              "thumb",
+              "original",
+              "words",
+              "vtt"
+            ]
+          },
+          "size": {
+            "enum": [
+              400,
+              1080
+            ],
+            "description": "Thumbnails only."
+          }
+        }
+      },
+      "result": {
+        "description": "kind 'words' returns Word[]; every other kind returns a Blob (structured-cloned, not JSON).",
+        "oneOf": [
+          {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Word"
+            }
+          },
+          {
+            "description": "Blob"
+          }
+        ]
+      }
+    },
+    "seal": {
+      "args": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "entryId"
+        ],
+        "properties": {
+          "archive": {
+            "$ref": "#/$defs/ArchiveArg"
+          },
+          "entryId": {
+            "$ref": "#/$defs/Id"
+          }
+        }
+      },
+      "result": {
+        "$ref": "#/$defs/Seal"
+      }
+    },
+    "prefs.get": {
+      "args": {
+        "type": "object",
+        "maxProperties": 0
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "value"
+        ],
+        "properties": {
+          "value": {}
+        }
+      }
+    },
+    "prefs.set": {
+      "args": {
+        "type": "object",
+        "required": [
+          "value"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "value": {
+            "description": "Any JSON, at most 64 KiB serialized."
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        }
+      }
+    },
+    "action": {
+      "args": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "record",
+              "new",
+              "edit",
+              "share",
+              "delete",
+              "correct_transcript"
+            ]
+          },
+          "entryId": {
+            "$ref": "#/$defs/Id"
+          },
+          "mediaId": {
+            "$ref": "#/$defs/Id"
+          },
+          "prefill": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Only for record and new. The person can change everything before saving.",
+            "properties": {
+              "date": {
+                "$ref": "#/$defs/Day"
+              },
+              "people": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Id"
+                }
+              },
+              "title": {
+                "type": "string",
+                "maxLength": 200
+              }
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "edit",
+                    "share",
+                    "delete"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "entryId"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "const": "correct_transcript"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "entryId",
+                "mediaId"
+              ]
+            }
+          }
+        ]
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "done"
+        ],
+        "properties": {
+          "done": {
+            "type": "boolean"
+          },
+          "entryId": {
+            "$ref": "#/$defs/Id"
+          }
+        }
+      }
+    },
+    "open_reader": {
+      "args": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "entryId": {
+            "$ref": "#/$defs/Id"
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        }
+      }
+    },
+    "open_link": {
+      "args": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri"
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        }
+      }
+    }
+  }
+}

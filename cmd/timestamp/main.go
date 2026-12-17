@@ -55,6 +55,8 @@ func main() {
 		os.Exit(runSecrets(os.Args[2:]))
 	case "mcp":
 		os.Exit(runMCP(os.Args[2:]))
+	case "theme":
+		os.Exit(runTheme(os.Args[2:]))
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", os.Args[1])
 		usage()
@@ -78,6 +80,7 @@ Commands:
   restore    Restore timestamp.db from a backup snapshot and reconcile disk
   secrets    Manage encryption keys (rotate-key)
   mcp        Serve MCP tools on stdio for a local agent (key in TIMESTAMP_TOKEN)
+  theme      Build and check a theme against demo data (theme serve|check <folder>)
   version    Print version`)
 }
 

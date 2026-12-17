@@ -1,0 +1,380 @@
+# TimeStamp Theme API v1
+
+Status: **implemented (17 Dec 2026).** This page and the JSON Schema are the normative theme contract; `SCHEMA.md` §11.2 points here, and §11.5 specifies the server routes the shell forwards to. Go tests check every route's output against the schema. Section 10 lists what changed from the first shell.
+
+This page is the whole contract for building a TimeStamp front end. An agent, or a person, should be able to build a working theme from this page and [`theme-api-v1.schema.json`](theme-api-v1.schema.json) alone, without reading the server code or the rest of `SCHEMA.md`.
+
+It says **what a theme can do**. It never says what a theme should look like. A timeline, a calendar, a photo wall, a family tree, a printed-book look, a single "today in your family" card: all of these are built from the same few calls.
+
+---
+
+## 1. What a theme is
+
+A theme is a folder of static files (HTML, JS, CSS, images, fonts, sounds) that shows a person's archive however it likes.
+
+**A theme can:**
+- read everything its person can see: entries, people, media, transcripts with word timings, the world on any day, and each entry's seal;
+- play audio and video, and show photos;
+- keep its own settings for its person (up to 64 KiB of JSON);
+- ask TimeStamp to open a built-in screen to record, add, edit, share or delete, or to correct a transcript.
+
+**A theme cannot**, by design:
+- change anything by itself. Every change goes through a built-in screen that the person completes;
+- see anything its person can't see;
+- talk to the network, including TimeStamp's own API and any other website;
+- read cookies, sign-in details or other people's settings.
+
+Because of this, a broken or badly written theme can never lose data or leak it. The worst it can do is look wrong, and the plain reader (`/read/…`) is always one click away.
+
+## 2. Three layers
+
+| Layer | Who makes it | What it does |
+|---|---|---|
+| **Shell** | TimeStamp, built in | Signs the person in, loads their theme, answers the theme's calls, owns every screen that changes data. |
+| **Theme** | Anyone, often the person's agent | Shows the archive. Display only. |
+| **Plain reader** | TimeStamp, built in | Server-rendered HTML with no JavaScript. Always works. |
+
+## 3. The frame a theme runs in
+
+The shell loads the theme's entry file in `<iframe sandbox="allow-scripts">`, with a strict content policy. In practice this means:
+
+| You can | You can't (and what to do instead) |
+|---|---|
+| Run your own scripts and styles from the theme folder | Load scripts, styles or fonts from a CDN. Put them in the theme folder. |
+| Use inline `style` attributes and `<style>` blocks | Use inline `<script>`. Put scripts in `.js` files. |
+| Show images from the folder, `blob:` and `data:` URLs | Use `fetch`, `XMLHttpRequest`, `WebSocket` or `EventSource`. Use the calls in section 5. |
+| Play media from `blob:` URLs | Use `localStorage`, `sessionStorage`, `indexedDB` or cookies; they throw. Use `prefs.get` / `prefs.set`. |
+| Use the keyboard, pointer, `requestAnimationFrame`, canvas, CSS 3D, WebGL | Use `alert`, `confirm`, `prompt`, `window.open` or forms that submit. Draw your own dialogs; use `open_link` for links. |
+|  | Navigate the page. Use `open_reader` or `action`. |
+
+The theme fills the whole window under the shell's thin top bar. It should work from 360 px wide (a phone) upward.
+
+## 4. Talking to the shell
+
+Every call is a message to `parent`, and every answer comes back as a message.
+
+```js
+// Request
+parent.postMessage({ v: 1, id: "7", op: "timeline", args: { limit: 50 } }, "*");
+
+// Success
+{ v: 1, id: "7", ok: true,  result: { … } }
+
+// Failure
+{ v: 1, id: "7", ok: false, error: { code: "not_found", message: "not found" } }
+```
+
+- `id` is any string you choose; the answer carries the same `id`. Calls may overlap.
+- `args` may be left out when an op takes none.
+- The shell also sends **events**, which have `event` and no `id`: `{ v: 1, event: "changed", archive: "family" }`.
+
+A complete helper, which you can copy into any theme:
+
+```js
+const pending = new Map(); let next = 1;
+export function call(op, args = {}) {
+  return new Promise((resolve, reject) => {
+    const id = String(next++);
+    pending.set(id, { resolve, reject });
+    parent.postMessage({ v: 1, id, op, args }, "*");
+  });
+}
+const listeners = {};
+export function on(event, fn) { (listeners[event] ||= []).push(fn); }
+addEventListener("message", (e) => {
+  const m = e.data;
+  if (e.source !== parent || !m || m.v !== 1) return;
+  if (m.event) return (listeners[m.event] || []).forEach((fn) => fn(m));
+  const p = pending.get(m.id); if (!p) return;
+  pending.delete(m.id);
+  m.ok ? p.resolve(m.result) : p.reject(Object.assign(new Error(m.error.message), { code: m.error.code }));
+});
+```
+
+**Start-up.** Call `capabilities` first, then `session`. Don't assume any op or field that `capabilities` doesn't list.
+
+### Error codes
+
+| `code` | Meaning | What a theme should do |
+|---|---|---|
+| `not_found` | The record doesn't exist **or** the person can't see it. The two are deliberately identical. | Show "not found" and move on. |
+| `forbidden` | The person can't do this (for example, a reader asking to edit). | Hide or disable that control. |
+| `invalid_args` | The arguments don't match the schema. | Fix the call. |
+| `unknown_op` | The op doesn't exist in this server's version. | Check `capabilities` and degrade. |
+| `too_large` | `prefs.set` is over 64 KiB. | Store less. |
+| `unavailable` | The server can't be reached or is busy. | Show a retry option. |
+
+## 5. Operations
+
+Every data op takes an optional `archive` (the archive's slug). Leaving it out means the archive the person currently has open. All reads use the person's own permissions.
+
+Exact argument and result shapes are in [`theme-api-v1.schema.json`](theme-api-v1.schema.json), under `ops.<name>.args` and `ops.<name>.result`. The shared shapes, such as `EntrySummary`, are in section 6.
+
+| Op | Args | Returns |
+|---|---|---|
+| `capabilities` | none | What this server offers: API version, ops, events, limits, features, and what this person may do here. |
+| `session` | none | The person (`username`, `display_name`), their archives, the current archive, and this theme's id and tokens. |
+| `timeline` | `archive?, scope?, from?, to?, q?, people?, types?, order?, limit?, cursor?` | `{ entries: EntrySummary[], next_cursor }` |
+| `entry` | `archive?, id` | `Entry`: an `EntrySummary` plus the full text, media details, transcripts, seal, revisions, world pins and that day's world. |
+| `day` | `archive?, date` | `{ date, world: WorldItem[], entries: EntrySummary[] }` |
+| `calendar` | `archive?, year` | `{ year, days: [{ date, count }] }`, for heat maps and year walls. Days with no entries are left out. |
+| `people` | `archive?` | `{ people: Person[] }`: people, places, organizations and projects. |
+| `media` | `mediaId, kind, size?` | `kind` is `proxy`, `thumb`, `original`, `words` or `vtt`. `words` returns `Word[]`; the others return a `Blob`. `size` is `400` or `1080` for thumbnails. |
+| `seal` | `archive?, entryId` | `Seal` |
+| `prefs.get` | none | `{ value }`: this theme's own settings for this person (`{}` at first). |
+| `prefs.set` | `value` | `{ ok: true }`. Any JSON up to 64 KiB. |
+| `action` | `kind, entryId?, mediaId?, prefill?` | Opens a built-in screen. Resolves `{ done, entryId? }` when the person finishes (`done: true`) or cancels. |
+| `open_reader` | `entryId?` | Opens the plain reader, at that entry if given. |
+| `open_link` | `url` | Opens a web link in a new tab. Only links that the shell itself returned to the theme (a world item's `source_url`, an entry's `sources[].url`) are allowed; anything else is `forbidden`. |
+
+### `timeline` in detail
+
+- `scope`: `all` (default, everything the person can see), `mine` (entries they own) or `family` (family-visible entries).
+- `from`, `to`: `YYYY-MM-DD`, inclusive, compared with each entry's `date.sort`.
+- `q`: full-text search over titles, text, captions and transcripts.
+- `people`: an array of up to 50 `Person` ids; an entry matches if it mentions **any** of them.
+- `types`: an array of `text`, `audio`, `video`, `photo`.
+- `order`: `newest` (default) or `oldest`.
+- `limit`: 1–200, default 200.
+- `cursor`: pass the `next_cursor` from the previous page. `next_cursor` is `null` when there is nothing more. Cursors are opaque strings; don't build them.
+
+### `action` kinds
+
+| `kind` | Needs | What the person sees |
+|---|---|---|
+| `record` | none | The record screen: microphone, title, date, who can see it. |
+| `new` | none | The new-entry screen: text, photo or file upload. |
+| `edit` | `entryId` | The edit screen for that entry. |
+| `share` | `entryId` | The share screen (private to family, and so on). |
+| `delete` | `entryId` | The delete screen with its confirmation. |
+| `correct_transcript` | `entryId`, `mediaId` | The transcript editor. |
+
+`prefill` may carry `{ date: "YYYY-MM-DD", people: [id…], title }` for `record` and `new`, so a theme can open "add a memory for this day" or "for Grandma". The person can still change everything before saving.
+
+Check `capabilities.can` (archive-wide) and `entry.can` (per entry) before showing a button. Asking anyway is harmless: the shell answers `forbidden`.
+
+### Events
+
+| Event | When | What to do |
+|---|---|---|
+| `changed` | Something in the archive changed because the person finished an action. Carries `archive`. (Changes made elsewhere will also send it once the sync feed exists, ROADMAP Phase 4.) | Reload what's on screen. |
+
+## 6. Shared shapes
+
+Every field below is present on every object (as `null` when unknown), unless it is marked optional. **Ignore fields you don't know**, because later versions add fields. **Expect new enum values** (for example a new entry `type`) and render something generic for them.
+
+### `FuzzyDate`
+
+Memories often have vague dates ("summer 1969", "the early 50s"). Every date in TimeStamp is one of these.
+
+```json
+{ "sort": "1969-07-20", "start": "1969-07-20", "end": "1969-07-20", "precision": "exact", "label": null }
+```
+
+- `sort` is the day to place it on a line or grid. Always present on entries; a person's birth or death date may leave `sort`, `start`, `end` or `precision` as `null`.
+- `start` and `end` are the earliest and latest it could be (`YYYY-MM-DD`).
+- `precision` is `exact`, `month`, `season`, `year`, `range` or `approx`, and for people's birth and death also `before` or `after`.
+- `label` is the person's own wording ("Christmas, around 1958") or `null`. When present, show it instead of a formatted date.
+
+### `EntrySummary`
+
+```json
+{
+  "id": "0195a8b2-…",
+  "type": "audio",
+  "title": "The night of the landing",
+  "excerpt": "Grandpa Arthur remembers watching Apollo 11 at the neighbors' house.",
+  "date": { "sort": "1969-07-20", "start": "1969-07-20", "end": "1969-07-20", "precision": "exact", "label": null },
+  "recorded_utc": "2026-03-03T19:42:10Z",
+  "visibility": "family",
+  "owner": { "username": "sam", "display_name": "Sam" },
+  "mine": true,
+  "people": ["0195a8a1-…10", "0195a8a1-…11"],
+  "tags": ["apollo-11"],
+  "place": "Oak Ridge Living Room",
+  "media": [
+    { "id": "0195a8b3-…", "kind": "audio", "role": "primary", "duration_sec": 38.4,
+      "width": null, "height": null, "has_thumb": false, "transcript": "ready" }
+  ],
+  "seal": "verified",
+  "filed_by_agent": false,
+  "shared_event_id": null
+}
+```
+
+- `type`: `text`, `audio`, `video`, `photo`.
+- `title` may be `null`; fall back to the date.
+- `excerpt` is the start of the caption or text, at most 280 characters, or `null`.
+- `visibility`: `private`, `family`, `after_death` or `public`.
+- `media[].kind`: `audio`, `video`, `photo` or `file`. `transcript` is `none`, `pending`, `ready` or `failed`.
+- `seal`: `none`, `pending` (stamped, waiting for a Bitcoin block), `verified` or `failed`.
+- `filed_by_agent` is `true` only for the owner, for entries their agent filed. Everyone else sees `false`.
+
+### `Entry`
+
+An `EntrySummary` plus:
+
+```json
+{
+  "text": "…the full body…",
+  "caption": "…",
+  "location": { "label": "Oak Ridge Living Room", "lat": null, "lon": null },
+  "sources": [{ "url": "https://…", "citation": "NASA Apollo 11 mission page", "note": null }],
+  "media": [ { "…every MediaSummary field…": "",
+               "mime": "audio/flac",
+               "transcript": { "status": "ready", "origin": "server", "language": "en", "text": "…" } } ],
+  "seal": { "status": "verified", "btc_block": 938412, "verified_utc": "2026-03-04T01:12:00Z" },
+  "revisions": [{ "version": 1, "created_utc": "2026-03-03T19:42:10Z", "by": "sam", "filed_by_agent": false }],
+  "world_pins": ["0195a8c0-…42"],
+  "world": [ "…WorldItem…" ],
+  "can": { "edit": true, "share": true, "delete": true, "correct_transcript": true }
+}
+```
+
+- In `Entry`, `media[].transcript` is an object rather than a status string. `origin` is `server`, `supplied` (from the person's agent) or `corrected` (by a person). Word timings come from `media {kind: "words"}`.
+- `seal` is a `Seal` object rather than a status string.
+- `world` is that day's world, the same as `day.world`. `world_pins` are the items someone marked as mattering to this memory.
+
+### `Word`
+
+```json
+{ "word": "landing", "start": 12.48, "end": 12.91 }
+```
+
+Seconds from the start of the media. Use them to highlight words during playback.
+
+### `Seal`
+
+```json
+{ "status": "verified", "btc_block": 938412, "verified_utc": "2026-03-04T01:12:00Z" }
+```
+
+A sealed entry is provably unchanged since that Bitcoin block. Show it however you like; "Sealed in block 938,412" is plenty.
+
+### `Person`
+
+```json
+{
+  "id": "0195a8a1-…10", "kind": "person", "name": "Arthur Cornwell", "short_name": "Grandpa Arthur",
+  "birth": { "…FuzzyDate…": "" }, "death": null, "shared": true
+}
+```
+
+- `kind`: `person`, `place`, `organization` or `project`.
+- `shared` is `true` for archive-wide records and `false` for the person's own private ones.
+
+### `WorldItem`
+
+```json
+{
+  "id": "0195a8c0-…42", "date": "1969-07-20", "time": "20:17", "topic": "Tech",
+  "headline": "Eagle has landed", "summary": "…", "ai_generated": false,
+  "source": "AP", "source_url": "https://…", "edition": null
+}
+```
+
+`topic` is one of `Geopolitics`, `Markets`, `Tech`, `Culture`, `Sports`, `Weather`, `Local`, and may gain more.
+
+### `Archive`
+
+```json
+{ "slug": "family", "title": "The Cornwells", "kind": "family", "role": "contributor" }
+```
+
+`role` is the person's role there: `owner`, `contributor` or `reader`.
+
+## 7. The theme package
+
+```
+my-theme/
+  theme.json
+  index.html
+  app.js
+  style.css
+  fonts/…  images/…  sounds/…
+```
+
+`theme.json`:
+
+```json
+{
+  "id": "my-theme",
+  "name": "My theme",
+  "version": "1.0.0",
+  "api": 1,
+  "entry": "index.html",
+  "description": "A calm, large-print timeline for Grandma.",
+  "tokens": {
+    "mode": "light",
+    "color.bg": "#ffffff", "color.surface": "#f5f5f5", "color.text": "#1a1a1a",
+    "color.muted": "#555555", "color.accent": "#1d4ed8", "color.on_accent": "#ffffff",
+    "color.danger": "#b91c1c",
+    "font.body": "Atkinson Hyperlegible", "font.heading": "Fraunces",
+    "radius": 8, "space": 10
+  }
+}
+```
+
+- `id`: 1–40 characters of `a-z`, `0-9` and `-`.
+- Allowed file types: `.html .js .css .json .png .jpg .jpeg .webp .svg .woff2 .woff .ttf .otf .mp3 .ogg .wav .opus`.
+- At most 2,000 files and 50 MiB.
+- **Tokens** style the built-in screens (record, edit, share, delete), so they match the theme. Every token is optional. Any text and background pair below a 4.5:1 contrast ratio is replaced with the plain theme's colours, so warnings stay readable.
+
+**Installing.** Zip the folder (with `theme.json` at the top of the zip) and send it with `PUT /api/v1/me/themes/{id}` and `Content-Type: application/zip`. Use a key with only the `theme` scope: it can install themes and nothing else, and it can't read the archive. The person then picks the theme in Settings.
+
+## 8. Building one: the recipe
+
+1. Copy the `plain` theme as a starting point, or start from an empty folder with the helper in section 4.
+2. Call `capabilities` and `session`. Render the person's name and archives.
+3. Page through `timeline` with `cursor` until `next_cursor` is `null`, or only as far as you need.
+4. On a click, call `entry`. Get thumbnails with `media {kind: "thumb", size: 400}`, and audio with `media {kind: "proxy"}`. Turn each `Blob` into `URL.createObjectURL(blob)`.
+5. Offer `action {kind: "record"}` where it makes sense, and reload when `changed` arrives.
+6. Keep any settings with `prefs.set`.
+7. Check the theme with the theme kit (section 9), then install it.
+
+Things that commonly go wrong:
+- **Assuming every entry has a title, media or an exact date.** Many don't. Use `label`, then `sort`, then "Undated".
+- **Loading every entry's details up front.** Use `EntrySummary` for lists and call `entry` only when it's opened.
+- **Forgetting to revoke object URLs.** Call `URL.revokeObjectURL` when an item leaves the screen.
+- **Hard-coding archive slugs, people or the demo family.** Everything comes from `session` and `people`.
+
+## 9. The theme kit
+
+The kit is a real TimeStamp server and the real shell, started on your own machine with made-up demo data in a temporary folder. Nothing is real and nothing is kept, so a theme behaves exactly as it will when installed, including errors.
+
+- **`timestamp theme serve [--listen 127.0.0.1:18480] [--data family] <folder>`** checks the package, installs the theme for a demo person and prints the address. Sign in as `demo` / `demo-theme-kit`. When a file in the folder changes, the theme is reinstalled; refresh the browser.
+- **`timestamp theme check [--data a,b] [--out theme-check] [--chrome path] <folder>`** checks the package (section 7), then loads the theme in headless Chrome or Chromium against each demo archive, at desktop (1280×800) and phone (360×740) sizes. It fails on script errors, blocked network requests (the CSP), theme API misuse (`invalid_args`, `unknown_op`, `too_large`) and a theme that never calls the shell. It saves the screenshots to `--out`, because a theme can pass and still look wrong: look at them. It needs Chrome or Chromium installed.
+
+The demo archives (`--data`):
+
+| Name | What's in it |
+|---|---|
+| `empty` | No entries. |
+| `one` | One text entry, dated today. |
+| `family` | The demo family: a few people and places, about 30 entries over 70 years, photos, voice notes with word timings, an agent-filed entry and world items. |
+| `large` | 1,000 text entries, for paging. |
+| `odd` | Entries without a title, a very long title, emoji and other scripts, season and range dates, a year before 1000 and one in 2099, a photo kept elsewhere, and audio with no transcript. |
+
+The shell also logs every misuse to the browser console as `[theme-api] misuse: <op> -> <code>: <message>`, so it shows up while building too.
+
+## 10. What changed from the first shell
+
+The first shell (Phase 3, before 17 Dec 2026) passed the server's raw route output through. No third-party themes existed, so the API stayed `api: 1`, and the built-in `plain` theme was updated at the same time.
+
+| Area | Before | Now |
+|---|---|---|
+| `capabilities` | Missing | New op. |
+| `timeline` paging | Fixed 16 Dec 2026 (E10). | `limit` and `cursor`, `next_cursor`. |
+| `timeline` filters | `people` and `types` dropped, no `q`. | `q`, `people` (any of), `types`, `order`. |
+| Result shapes | Raw rows and files. | `EntrySummary` and `Entry`, from the view routes of `SCHEMA.md` §11.5. Summaries carry `media`, `people` and `excerpt`. |
+| `archive` argument | Only `timeline`. | Every data op. |
+| `calendar`, `people` | Not ops. | New ops. |
+| `media {kind: "words"}` | A `Blob`. | Parsed `Word[]`. |
+| `entry.can`, `capabilities.can` | Missing | New. |
+| `action` `prefill` | Missing | New. |
+| `open_link` | Missing | New, limited to links the shell returned. |
+| Errors | A plain string. | `{code, message}`. |
+| `changed` event | Without `archive`. | Carries `archive`. Changes made elsewhere follow with the sync feed (Phase 4). |
+| Theme kit | Missing | `timestamp theme serve` and `timestamp theme check`. |
+
+Not done yet: a `tokens` event for light and dark mode switching (the shell has no mode switch yet), and `changed` for changes made outside this browser tab.

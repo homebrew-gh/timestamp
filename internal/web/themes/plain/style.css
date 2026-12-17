@@ -59,3 +59,10 @@ main {
 img.thumb { max-width: 100%; border-radius: 6px; display: block; margin-top: 8px; }
 audio, video { width: 100%; margin-top: 8px; }
 pre.transcript { white-space: pre-wrap; background: #ffffff; padding: 8px; border-radius: 6px; border: 1px solid #e0e0e0; }
+.filters { margin-bottom: 12px; }
+.filters input[type="search"] { min-width: 16em; }
+.day-chip { font-size: 0.85em; padding: 2px 8px; }
+.world-item { margin: 6px 0; }
+.words span { cursor: pointer; border-radius: 3px; }
+.words span.now { background: #fde68a; }
+[hidden] { display: none !important; }

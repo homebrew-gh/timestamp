@@ -36,7 +36,9 @@
         const j = await resp.json();
         if (j && j.error) msg = j.error;
       } catch (_) {}
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = resp.status;
+      throw err;
     }
     if (resp.status === 204) return null;
     const ct = resp.headers.get("Content-Type") || "";
@@ -61,6 +63,11 @@
     }
     if (typeof tokens.radius === "number") root.setProperty("--ts-radius", tokens.radius + "px");
     if (typeof tokens.space === "number") root.setProperty("--ts-space", tokens.space + "px");
+  }
+
+  // Theme API v1 (docs/THEME_API.md): tell the theme its archive changed.
+  function notifyChanged() {
+    if (themeFrame.contentWindow) themeFrame.contentWindow.postMessage({ v: 1, event: "changed", archive: currentArchive }, "*");
   }
 
   function setReaderHref(slug) {
@@ -168,14 +175,16 @@
         let titleIn, bodyIn, visIn, dateIn;
         let fileIn = null;
         const build = () => {
-        titleIn = addField("Title", Object.assign(document.createElement("input"), { required: true }));
+        const prefill = (args && args.prefill) || {};
+        titleIn = addField("Title", Object.assign(document.createElement("input"), { required: true, value: typeof prefill.title === "string" ? prefill.title : "" }));
         bodyIn = addField("Notes", document.createElement("textarea"));
         visIn = addField("Visibility", document.createElement("select"));
         for (const v of ["private", "family", "public"]) {
           visIn.appendChild(Object.assign(document.createElement("option"), { value: v, textContent: v }));
         }
         dateIn = addField("Date (YYYY-MM-DD)", Object.assign(document.createElement("input"), {
-          value: new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10), // local date, not UTC
+          value: /^\d{4}-\d{2}-\d{2}$/.test(prefill.date || "") ? prefill.date
+            : new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10), // local date, not UTC
         }));
         if (kind === "record") {
           const recBtn = document.createElement("button");
@@ -244,10 +253,11 @@
             title: titleIn.value,
             body: bodyIn.value || null,
             times: { date_about: { date_sort: dateIn.value } },
+            entity_ids: Array.isArray(args.prefill && args.prefill.people) ? args.prefill.people.filter((x) => typeof x === "string") : [],
             media,
           });
           modal.close();
-          if (themeFrame.contentWindow) themeFrame.contentWindow.postMessage({ v: 1, event: "changed" }, "*");
+          notifyChanged();
           resolve({ done: true, entryId: created.id });
         });
         return;
@@ -266,7 +276,7 @@
               body: bodyIn.value,
             });
             modal.close();
-            if (themeFrame.contentWindow) themeFrame.contentWindow.postMessage({ v: 1, event: "changed" }, "*");
+            notifyChanged();
             resolve({ done: true, entryId: args.entryId });
           });
         }).catch(() => resolve({ done: false }));
@@ -285,7 +295,7 @@
               visibility: visIn.value,
             });
             modal.close();
-            if (themeFrame.contentWindow) themeFrame.contentWindow.postMessage({ v: 1, event: "changed" }, "*");
+            notifyChanged();
             resolve({ done: true, entryId: shared.id });
           });
         }).catch(() => resolve({ done: false }));
@@ -299,7 +309,7 @@
         }, async () => {
           await api("DELETE", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/entries/" + encodeURIComponent(args.entryId));
           modal.close();
-          if (themeFrame.contentWindow) themeFrame.contentWindow.postMessage({ v: 1, event: "changed" }, "*");
+          notifyChanged();
           resolve({ done: true, entryId: args.entryId });
         });
         return;
@@ -319,7 +329,7 @@
               transcript_corrections: { [args.mediaId]: corrIn.value },
             });
             modal.close();
-            if (themeFrame.contentWindow) themeFrame.contentWindow.postMessage({ v: 1, event: "changed" }, "*");
+            notifyChanged();
             resolve({ done: true, entryId: args.entryId });
           });
         }).catch(() => resolve({ done: false }));
@@ -340,98 +350,172 @@
     }
   });
 
+  // ---- Theme API v1 (docs/THEME_API.md, SCHEMA §11.2 and §11.5) ----
+  const THEME_OPS = ["capabilities", "session", "timeline", "entry", "day", "calendar", "people", "media", "seal",
+    "prefs.get", "prefs.set", "action", "open_reader", "open_link"];
+  const THEME_EVENTS = ["changed"];
+  // Links a theme may open: only ones the shell itself handed out.
+  const linksGiven = new Set();
+
+  function rememberLinks(obj) {
+    if (!obj || typeof obj !== "object") return;
+    for (const w of obj.world || []) if (w && typeof w.source_url === "string") linksGiven.add(w.source_url);
+    for (const src of obj.sources || []) if (src && typeof src.url === "string") linksGiven.add(src.url);
+  }
+
+  class ThemeError extends Error {
+    constructor(code, message) { super(message); this.code = code; }
+  }
+
+  function themeErrorFrom(err) {
+    if (err instanceof ThemeError) return { code: err.code, message: err.message };
+    const status = err && err.status;
+    const message = (err && err.message) || "error";
+    if (status === 404) return { code: "not_found", message: "not found" };
+    if (status === 403) return { code: "forbidden", message };
+    if (status === 400) return { code: "invalid_args", message };
+    if (status === 413) return { code: "too_large", message };
+    return { code: "unavailable", message };
+  }
+
+  function archiveArg(args) {
+    const slug = args.archive === undefined ? currentArchive : args.archive;
+    if (typeof slug !== "string" || !archives.some((a) => a.slug === slug)) throw new ThemeError("not_found", "not found");
+    return "/api/v1/archives/" + encodeURIComponent(slug);
+  }
+
+  function needString(args, key) {
+    if (typeof args[key] !== "string" || args[key] === "") throw new ThemeError("invalid_args", key + " is required");
+    return args[key];
+  }
+
+  const DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+  async function runThemeOp(op, args) {
+    switch (op) {
+      case "capabilities": {
+        const caps = await api("GET", archiveArg({}) + "/view/capabilities");
+        return Object.assign({}, caps, { api: 1, ops: THEME_OPS.slice(), events: THEME_EVENTS.slice() });
+      }
+      case "session":
+        return {
+          username: currentUser.username,
+          display_name: currentUser.display_name || currentUser.username,
+          archives: archives.map((a) => ({ slug: a.slug, title: a.title, kind: a.kind, role: a.role })),
+          current_archive: currentArchive,
+          theme: { id: currentTheme.id, source: currentTheme.source, tokens: currentTheme.tokens || {} },
+        };
+      case "timeline": {
+        const qs = new URLSearchParams();
+        for (const k of ["scope", "from", "to", "q", "order", "cursor"]) {
+          if (args[k] === undefined) continue;
+          if (typeof args[k] !== "string") throw new ThemeError("invalid_args", k + " must be a string");
+          qs.set(k, args[k]);
+        }
+        for (const k of ["people", "types"]) {
+          if (args[k] === undefined) continue;
+          if (!Array.isArray(args[k]) || args[k].some((x) => typeof x !== "string" || x.includes(","))) {
+            throw new ThemeError("invalid_args", k + " must be an array of strings");
+          }
+          if (args[k].length > 0) qs.set(k, args[k].join(","));
+        }
+        if (args.limit !== undefined) {
+          if (!Number.isInteger(args.limit)) throw new ThemeError("invalid_args", "limit must be a whole number");
+          qs.set("limit", String(args.limit));
+        }
+        return api("GET", archiveArg(args) + "/view/entries?" + qs.toString());
+      }
+      case "entry":
+      case "seal": {
+        const id = needString(args, op === "seal" ? "entryId" : "id");
+        const entry = await api("GET", archiveArg(args) + "/view/entries/" + encodeURIComponent(id));
+        if (op === "seal") return entry.seal;
+        rememberLinks(entry);
+        return entry;
+      }
+      case "day": {
+        const date = needString(args, "date");
+        if (!DAY.test(date)) throw new ThemeError("invalid_args", "date must be YYYY-MM-DD");
+        const day = await api("GET", archiveArg(args) + "/view/days/" + date);
+        rememberLinks(day);
+        return day;
+      }
+      case "calendar": {
+        if (!Number.isInteger(args.year)) throw new ThemeError("invalid_args", "year must be a whole number");
+        return api("GET", archiveArg(args) + "/view/calendar/" + args.year);
+      }
+      case "people":
+        return api("GET", archiveArg(args) + "/view/people");
+      case "media": {
+        const id = needString(args, "mediaId");
+        const kinds = { proxy: "proxy", thumb: "thumb", original: "original", words: "words.json", vtt: "captions.vtt" };
+        if (!kinds[args.kind]) throw new ThemeError("invalid_args", "kind must be proxy, thumb, original, words or vtt");
+        let url = "/api/v1/media/" + encodeURIComponent(id) + "/" + kinds[args.kind];
+        if (args.kind === "thumb") {
+          if (args.size !== undefined && args.size !== 400 && args.size !== 1080) throw new ThemeError("invalid_args", "size must be 400 or 1080");
+          url += "?w=" + (args.size || 400);
+        }
+        const resp = await fetch(url, { credentials: "same-origin" });
+        if (!resp.ok) throw Object.assign(new Error("media"), { status: resp.status });
+        if (args.kind === "words") return resp.json();
+        return resp.blob();
+      }
+      case "prefs.get": {
+        const allPrefs = await api("GET", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences");
+        const themesMap = (allPrefs && allPrefs.themes) || {};
+        return { value: themesMap[currentTheme.id] || {} };
+      }
+      case "prefs.set": {
+        if (!("value" in args)) throw new ThemeError("invalid_args", "value is required");
+        if (JSON.stringify(args.value).length > 65536) throw new ThemeError("too_large", "theme preferences exceed 64 KiB");
+        const allPrefs = await api("GET", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences");
+        if (!allPrefs.themes || typeof allPrefs.themes !== "object") allPrefs.themes = {};
+        allPrefs.themes[currentTheme.id] = args.value;
+        await api("PUT", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences", allPrefs);
+        return { ok: true };
+      }
+      case "action": {
+        const kinds = ["record", "new", "edit", "share", "delete", "correct_transcript"];
+        if (!kinds.includes(args.kind)) throw new ThemeError("invalid_args", "unknown action kind");
+        if (["edit", "share", "delete", "correct_transcript"].includes(args.kind)) needString(args, "entryId");
+        if (args.kind === "correct_transcript") needString(args, "mediaId");
+        return runActionModal(args);
+      }
+      case "open_reader": {
+        let href = "/read/" + encodeURIComponent(currentArchive) + "/";
+        if (args.entryId) href += encodeURIComponent(args.entryId);
+        window.location.assign(href);
+        return { ok: true };
+      }
+      case "open_link": {
+        const url = needString(args, "url");
+        if (!linksGiven.has(url) || !/^https?:\/\//i.test(url)) throw new ThemeError("forbidden", "only links TimeStamp gave the theme can be opened");
+        window.open(url, "_blank", "noopener,noreferrer");
+        return { ok: true };
+      }
+    }
+    throw new ThemeError("unknown_op", "unknown op: " + op);
+  }
+
   window.addEventListener("message", async (ev) => {
     if (ev.source !== themeFrame.contentWindow) return;
     const msg = ev.data;
-    if (!msg || msg.v !== 1 || !msg.op) return;
+    if (!msg || msg.v !== 1 || typeof msg.op !== "string") return;
     const reply = (ok, val) => {
       themeFrame.contentWindow.postMessage({ v: 1, id: msg.id, ok, [ok ? "result" : "error"]: val }, "*");
     };
     try {
-      const args = msg.args || {};
-      switch (msg.op) {
-        case "session": {
-          const entRes = await api("GET", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/entities");
-          reply(true, {
-            display_name: currentUser.display_name || currentUser.username,
-            archives,
-            current_archive: currentArchive,
-            entities: entRes.entities || [],
-            theme: currentTheme,
-          });
-          break;
-        }
-        case "timeline": {
-          const arch = args.archive || currentArchive;
-          const qs = new URLSearchParams();
-          if (args.scope) qs.set("scope", args.scope);
-          if (args.from) qs.set("from", args.from);
-          if (args.to) qs.set("to", args.to);
-          if (args.cursor) qs.set("cursor", args.cursor);
-          if (args.limit) qs.set("limit", String(args.limit));
-          const data = await api("GET", "/api/v1/archives/" + encodeURIComponent(arch) + "/entries?" + qs.toString());
-          reply(true, data);
-          break;
-        }
-        case "entry": {
-          const data = await api("GET", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/entries/" + encodeURIComponent(args.id));
-          reply(true, data);
-          break;
-        }
-        case "day": {
-          const worldData = await api("GET", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/world/" + encodeURIComponent(args.date));
-          const entriesData = await api("GET", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/entries?from=" + encodeURIComponent(args.date) + "&to=" + encodeURIComponent(args.date));
-          reply(true, { items: worldData.items || [], entries: entriesData.entries || [] });
-          break;
-        }
-        case "media": {
-          const kindMap = { proxy: "proxy", thumb: "thumb", original: "original", words: "words.json", vtt: "captions.vtt" };
-          const pathEnd = kindMap[args.kind] || "original";
-          const resp = await fetch("/api/v1/media/" + encodeURIComponent(args.mediaId) + "/" + pathEnd, { credentials: "same-origin" });
-          if (!resp.ok) throw new Error("media not found");
-          const blob = await resp.blob();
-          reply(true, blob);
-          break;
-        }
-        case "seal": {
-          const detail = await api("GET", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/entries/" + encodeURIComponent(args.entryId));
-          const ots = (detail.state && detail.state.ots) || { status: "none" };
-          reply(true, { status: ots.status || "none", btc_block: ots.btc_block || null, verified_utc: ots.verified_utc || null });
-          break;
-        }
-        case "prefs.get": {
-          const allPrefs = await api("GET", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences");
-          const themesMap = (allPrefs && allPrefs.themes) || {};
-          reply(true, { value: themesMap[currentTheme.id] || {} });
-          break;
-        }
-        case "prefs.set": {
-          const valStr = JSON.stringify(args.value === undefined ? {} : args.value);
-          if (valStr.length > 65536) throw new Error("theme preferences exceed 64 KiB");
-          const allPrefs = await api("GET", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences");
-          if (!allPrefs.themes || typeof allPrefs.themes !== "object") allPrefs.themes = {};
-          allPrefs.themes[currentTheme.id] = args.value === undefined ? {} : args.value;
-          await api("PUT", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences", allPrefs);
-          reply(true, { ok: true });
-          break;
-        }
-        case "action": {
-          const out = await runActionModal(args);
-          reply(true, out);
-          break;
-        }
-        case "open_reader": {
-          let href = "/read/" + encodeURIComponent(currentArchive) + "/";
-          if (args.entryId) href += encodeURIComponent(args.entryId);
-          window.location.assign(href);
-          reply(true, { ok: true });
-          break;
-        }
-        default:
-          reply(false, "unknown op: " + msg.op);
-      }
+      const args = msg.args && typeof msg.args === "object" ? msg.args : {};
+      const result = await runThemeOp(msg.op, args);
+      window.__tsThemeCalls = (window.__tsThemeCalls || 0) + 1; // read by `timestamp theme check`
+      reply(true, result);
     } catch (err) {
-      reply(false, err.message || "error");
+      const e = themeErrorFrom(err);
+      // Errors that mean the theme itself is wrong; `timestamp theme check` reports these.
+      if (e.code === "invalid_args" || e.code === "unknown_op" || e.code === "too_large") {
+        console.warn("[theme-api] misuse: " + msg.op + " -> " + e.code + ": " + e.message);
+      }
+      reply(false, e);
     }
   });
 

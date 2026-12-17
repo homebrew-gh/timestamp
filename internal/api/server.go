@@ -434,6 +434,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /shell/{path...}", s.handleShellAsset)
 	s.mux.HandleFunc("GET /themes/{path...}", s.handleThemes)
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/theme", s.withReadScope(s.handleGetArchiveTheme))
+	// View routes (SCHEMA §11.5): the stable read model behind the theme API.
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/view/capabilities", s.withReadScope(s.handleViewCapabilities))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/view/entries", s.withReadScope(s.handleViewEntries))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/view/entries/{id}", s.withReadScope(s.handleViewEntry))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/view/days/{date}", s.withReadScope(s.handleViewDay))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/view/calendar/{year}", s.withReadScope(s.handleViewCalendar))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/view/people", s.withReadScope(s.handleViewPeople))
 	s.mux.HandleFunc("GET /api/v1/me/themes", s.withThemeScope(s.handleListMeThemes))
 	s.mux.HandleFunc("PUT /api/v1/me/themes/{id}", s.withThemeUploadScope(s.handlePutMeTheme))
 	s.mux.HandleFunc("DELETE /api/v1/me/themes/{id}", s.withThemeScope(s.handleDeleteMeTheme))

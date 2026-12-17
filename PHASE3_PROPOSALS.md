@@ -172,3 +172,11 @@ Milestones change to match:
 - **Symptom:** `GET /api/v1/archives/{slug}/entries` ended with a fixed `LIMIT 200` and offered no way to reach older entries. The shell's `timeline` op passed a `cursor` and the MCP tool `list_entries` sent `limit` and `cursor`; the route ignored both, so a theme or an agent could never see entry 201.
 - **Fix:** keyset paging in the list's own order: `limit` (1–200, default 200), `cursor`, and `next_cursor` (`null` on the last page). Bad values answer `400 {"error":"invalid limit"}` or `{"error":"invalid cursor"}`. The shell passes `limit` through, and the plain theme shows "Load more". The fallback reader already paged the same way (`?before=`), so it is unchanged.
 - **Spec:** SCHEMA §8, "Entries, Timelines & Search". Tests: `TestEntriesListPagesPastTwoHundred`, `TestEntriesListCursorMatchesUnpagedOrderForEveryFilter` (every filter, two callers, ties on one date, limits 1/4/7, private entries never shown), `TestEntriesListRejectsBadLimitAndCursor`, `TestMCPListEntriesPages`.
+
+## Theme API v1 made stable (Sam approved, 2026-12-16/17)
+- **Why:** agents should be able to build a working front end from the contract alone. The first shell passed raw route output through, dropped filters, and had no way to test a theme.
+- **Contract:** `docs/THEME_API.md` and `docs/theme-api-v1.schema.json` are normative; SCHEMA §11.2 points to them.
+- **Server:** read-only view routes, SCHEMA §11.5 (`/view/capabilities`, `/view/entries`, `/view/entries/{id}`, `/view/days/{date}`, `/view/calendar/{year}`, `/view/people`), with filters, `can` flags, `filed_by_agent` and transcript origin. The shell forwards theme ops to them unchanged.
+- **Tests:** `p3_view_test.go` checks every route against the JSON Schema, the filters and the `can` flags; the view routes are in the auth route table and both privacy sweeps (hidden equals missing).
+- **Theme kit:** `timestamp theme serve` and `timestamp theme check` (`internal/themekit`), a real server on demo data. `kit_test.go` runs the check on the plain theme and on a broken copy when Chrome is installed, and skips otherwise.
+- **Not done:** a `tokens` event (no light/dark switch yet) and `changed` for changes made elsewhere (needs the Phase 4 sync feed).

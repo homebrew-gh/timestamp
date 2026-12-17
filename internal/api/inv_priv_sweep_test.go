@@ -208,6 +208,10 @@ func invPrivSweepRoutes() []invPrivRoute {
 			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
 				return e.rawIn(c.slug, "GET", "/entries/"+p, c.tok, nil)
 			}},
+		{name: "GET view/entries/{id}", keys: []string{"GET " + invPrivA + "/view/entries/{id}"}, kinds: entry, finding: invPrivFixed("RULE-8"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "GET", "/view/entries/"+p, c.tok, nil)
+			}},
 		{name: "GET entries/{id}/proof", keys: []string{"GET " + invPrivA + "/entries/{id}/proof"}, kinds: entry, finding: invPrivFixed("RULE-8"),
 			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
 				return e.rawIn(c.slug, "GET", "/entries/"+p+"/proof", c.tok, nil)
@@ -371,6 +375,11 @@ var invPrivReadRouteKeys = []string{
 	"GET " + invPrivA + "/timeline/wall",
 	"GET " + invPrivA + "/timeline/dial",
 	"GET " + invPrivA + "/world/{date}",
+	"GET " + invPrivA + "/view/entries",
+	"GET " + invPrivA + "/view/entries/{id}",
+	"GET " + invPrivA + "/view/days/{date}",
+	"GET " + invPrivA + "/view/calendar/{year}",
+	"GET " + invPrivA + "/view/people",
 }
 
 // invPrivSpecRoutesPending: routes SCHEMA §8 specifies that the sweep already
@@ -382,6 +391,7 @@ var invPrivSpecRoutesPending = map[string]string{}
 // needs a reason; account/credential routes are guarded by the auth suites.
 var invPrivExcludedRoutes = map[string]string{
 	"GET /api/v1/health":                               "no data",
+	"GET /api/v1/archives/{slug}/view/capabilities":    "archive-level flags and limits, no records (SCHEMA §11.5)",
 	"POST /api/v1/auth/nostr/challenge":                "sign-in (auth suite)",
 	"POST /api/v1/auth/nostr/verify":                   "sign-in (auth suite)",
 	"POST /api/v1/auth/login":                          "sign-in (auth suite)",

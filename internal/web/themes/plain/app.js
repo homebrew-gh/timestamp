@@ -1,9 +1,11 @@
+// The built-in "plain" theme: a bare-minimum interface that exercises every
+// Theme API v1 op (docs/THEME_API.md). It is also the reference an agent can
+// copy when it builds a theme of its own.
 (function () {
+  // ---- Talking to the shell (docs/THEME_API.md §4) ----
   let nextId = 1;
   const pending = new Map();
-  let currentArchive = "";
-  let selectedEntryId = "";
-  let compact = false;
+  const listeners = {};
 
   function call(op, args) {
     return new Promise((resolve, reject) => {
@@ -13,237 +15,317 @@
     });
   }
 
+  function on(event, fn) { (listeners[event] = listeners[event] || []).push(fn); }
+
   window.addEventListener("message", (ev) => {
     const msg = ev.data;
-    if (!msg || msg.v !== 1) return;
-    if (msg.event === "changed") {
-      loadTimeline();
-      if (selectedEntryId) loadEntry(selectedEntryId);
+    if (ev.source !== parent || !msg || msg.v !== 1) return;
+    if (msg.event) {
+      (listeners[msg.event] || []).forEach((fn) => fn(msg));
       return;
     }
-    if (msg.id && pending.has(String(msg.id))) {
-      const p = pending.get(String(msg.id));
-      pending.delete(String(msg.id));
-      if (msg.ok) p.resolve(msg.result);
-      else p.reject(new Error(msg.error || "theme api error"));
+    const p = pending.get(String(msg.id));
+    if (!p) return;
+    pending.delete(String(msg.id));
+    if (msg.ok) p.resolve(msg.result);
+    else {
+      const e = (msg.error && typeof msg.error === "object") ? msg.error : { code: "unavailable", message: String(msg.error) };
+      p.reject(Object.assign(new Error(e.message), { code: e.code }));
     }
   });
 
-  function clear(el) {
-    while (el.firstChild) el.removeChild(el.firstChild);
-  }
-
+  // ---- Small DOM helpers ----
+  const $ = (id) => document.getElementById(id);
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
   function el(tag, cls, text) {
     const node = document.createElement(tag);
     if (cls) node.className = cls;
     if (text !== undefined && text !== null) node.textContent = String(text);
     return node;
   }
+  function button(text, onClick, cls) {
+    const b = el("button", cls || "", text);
+    b.type = "button";
+    b.addEventListener("click", onClick);
+    return b;
+  }
+  function dateText(d) {
+    if (!d) return "Undated";
+    return d.label || d.sort || "Undated";
+  }
+  const objectURLs = [];
+  function blobURL(blob) {
+    const u = URL.createObjectURL(blob);
+    objectURLs.push(u);
+    return u;
+  }
+  function releaseURLs() { while (objectURLs.length) URL.revokeObjectURL(objectURLs.pop()); }
 
+  // ---- State ----
+  let caps = null;
+  let people = [];
+  let compact = false;
+  let selectedEntryId = "";
+  let timelineToken = 0;
+
+  function personName(id) {
+    const p = people.find((x) => x.id === id);
+    return p ? (p.short_name || p.name) : "someone";
+  }
+
+  // ---- Settings (prefs) ----
   async function loadPrefs() {
     try {
       const prefs = await call("prefs.get");
       compact = !!(prefs && prefs.value && prefs.value.compact);
-      document.getElementById("btn-compact").textContent = "Compact: " + (compact ? "On" : "Off");
     } catch (_) {}
+    $("btn-compact").textContent = "Compact: " + (compact ? "On" : "Off");
   }
 
   async function toggleCompact() {
     compact = !compact;
-    document.getElementById("btn-compact").textContent = "Compact: " + (compact ? "On" : "Off");
-    try {
-      await call("prefs.set", { value: { compact } });
-      await loadTimeline();
-    } catch (_) {}
+    $("btn-compact").textContent = "Compact: " + (compact ? "On" : "Off");
+    try { await call("prefs.set", { value: { compact } }); } catch (_) {}
+    await loadTimeline();
   }
 
-  // Each call starts the list again from the newest entry; "Load more"
-  // follows next_cursor (SCHEMA §8 paging) and appends the next page.
-  let timelineToken = 0;
+  // ---- Timeline with search and filters ----
+  function timelineArgs() {
+    const args = { scope: $("scope-select").value, order: $("order-select").value, limit: 50 };
+    const q = $("search").value.trim();
+    if (q) args.q = q;
+    if ($("person-select").value) args.people = [$("person-select").value];
+    if ($("type-select").value) args.types = [$("type-select").value];
+    return args;
+  }
+
   async function loadTimeline() {
-    const list = document.getElementById("timeline-list");
     const token = ++timelineToken;
-    clear(list);
-    await loadTimelinePage(list, token, "");
+    clear($("timeline-list"));
+    await loadTimelinePage(token, "");
   }
 
-  async function loadTimelinePage(list, token, cursor) {
-    const scope = document.getElementById("scope-select").value || "all";
-    const args = { archive: currentArchive, scope, limit: 50 };
+  function entryCard(item) {
+    const card = el("div", "card entry-item" + (item.id === selectedEntryId ? " selected" : ""));
+    card.appendChild(el("strong", "", item.title || dateText(item.date)));
+    const bits = [dateText(item.date), item.visibility, "seal: " + item.seal];
+    if (item.media.length) bits.push(item.media.map((m) => m.kind).join(", "));
+    if (item.filed_by_agent) bits.push("filed by your agent");
+    card.appendChild(el("div", "muted", bits.join(" · ")));
+    if (!compact && item.excerpt) card.appendChild(el("p", "", item.excerpt));
+    if (!compact && item.people.length) card.appendChild(el("div", "muted", "With " + item.people.map(personName).join(", ")));
+    card.addEventListener("click", () => loadEntry(item.id));
+    return card;
+  }
+
+  async function loadTimelinePage(token, cursor) {
+    const list = $("timeline-list");
+    const args = timelineArgs();
     if (cursor) args.cursor = cursor;
     try {
       const data = await call("timeline", args);
       if (token !== timelineToken) return; // a newer reload started meanwhile
-      const entries = (data && data.entries) || [];
-      if (entries.length === 0 && !cursor) {
-        list.appendChild(el("div", "card muted", "No visible entries yet."));
+      if (data.entries.length === 0 && !cursor) {
+        list.appendChild(el("div", "card muted", "No entries match."));
         return;
       }
-      for (const item of entries) {
-        const card = el("div", "card entry-item" + (item.id === selectedEntryId ? " selected" : ""));
-        card.appendChild(el("strong", "", item.title || item.date_sort || item.id));
-        card.appendChild(el("div", "muted", (item.date_sort || "") + " · " + item.visibility + " · seal: " + (item.ots_status || "none")));
-        if (!compact && (item.body || item.caption)) {
-          card.appendChild(el("p", "", (item.body || item.caption).slice(0, 160)));
-        }
-        card.addEventListener("click", () => loadEntry(item.id));
-        list.appendChild(card);
-      }
-      if (data && data.next_cursor) {
-        const more = el("button", "", "Load more");
-        more.type = "button";
-        more.addEventListener("click", () => {
+      for (const item of data.entries) list.appendChild(entryCard(item));
+      if (data.next_cursor) {
+        const more = button("Load more", () => {
           more.remove();
-          loadTimelinePage(list, token, data.next_cursor);
+          loadTimelinePage(token, data.next_cursor);
         });
         list.appendChild(more);
       }
     } catch (err) {
-      if (token !== timelineToken) return;
-      list.appendChild(el("div", "card", "Error loading timeline: " + err.message));
+      if (token === timelineToken) list.appendChild(el("div", "card", "Error loading timeline: " + err.message));
     }
   }
 
-  async function loadDay(dateStr) {
-    const box = document.getElementById("world-day");
+  // ---- Calendar (a year of counts) ----
+  async function loadCalendar() {
+    const box = $("calendar");
     clear(box);
-    if (!dateStr) {
-      box.textContent = "No date.";
-      return;
-    }
+    const year = parseInt($("year-input").value, 10);
+    if (!year) return;
     try {
-      const res = await call("day", { date: dateStr });
-      const items = (res && res.items) || [];
-      if (items.length === 0) {
-        box.appendChild(el("div", "muted", "No saved world context for " + dateStr + "."));
+      const cal = await call("calendar", { year });
+      if (cal.days.length === 0) {
+        box.appendChild(el("div", "muted", "No entries in " + year + "."));
         return;
       }
-      for (const wi of items) {
-        const row = el("div", "");
-        row.appendChild(el("strong", "", wi.headline || wi.topic || "World item"));
+      for (const d of cal.days) {
+        box.appendChild(button(d.date + " (" + d.count + ")", () => loadDay(d.date), "day-chip"));
+      }
+    } catch (err) {
+      box.textContent = "Calendar error: " + err.message;
+    }
+  }
+
+  // ---- One day: the world and the entries on it ----
+  async function loadDay(date) {
+    const box = $("world-day");
+    clear(box);
+    if (!date) return;
+    try {
+      const day = await call("day", { date });
+      box.appendChild(el("h3", "", date));
+      if (caps && caps.can.new) {
+        box.appendChild(button("Add a memory for this day", async () => {
+          const out = await call("action", { kind: "new", prefill: { date } });
+          if (out.done) await loadDay(date);
+        }));
+      }
+      if (day.world.length === 0) box.appendChild(el("div", "muted", "No saved world context for this day."));
+      for (const wi of day.world) {
+        const row = el("div", "world-item");
+        row.appendChild(el("strong", "", wi.headline));
+        row.appendChild(el("span", "muted", " · " + wi.topic + " · " + wi.source));
         if (wi.summary) row.appendChild(el("div", "muted", wi.summary));
+        if (wi.source_url) row.appendChild(button("Open source", () => call("open_link", { url: wi.source_url }).catch(() => {})));
         box.appendChild(row);
       }
+      if (day.entries.length) {
+        box.appendChild(el("h4", "", "Entries that day"));
+        for (const item of day.entries) box.appendChild(entryCard(item));
+      }
     } catch (err) {
-      box.textContent = "World lookup error: " + err.message;
+      box.textContent = "Day error: " + err.message;
     }
   }
 
+  // ---- One entry ----
   async function loadEntry(id) {
     selectedEntryId = id;
-    const detail = document.getElementById("entry-detail");
+    releaseURLs();
+    const detail = $("entry-detail");
     clear(detail);
+    let ent;
     try {
-      const res = await call("entry", { id });
-      const ent = (res && res.entry) || res;
-      const state = (res && res.state) || {};
-      detail.appendChild(el("h3", "", ent.title || ent.id));
-      const dateSort = ent.times && ent.times.date_about && ent.times.date_about.date_sort;
-      detail.appendChild(el("div", "muted", (dateSort || "") + " · " + ent.visibility + " · v" + (ent.revision ? ent.revision.version : 1)));
-      if (ent.revision && ent.revision.drafted_by) {
-        detail.appendChild(el("div", "muted", "Filed by: " + ent.revision.drafted_by));
-      }
-
-      try {
-        const seal = await call("seal", { entryId: id });
-        detail.appendChild(el("div", "muted", "Seal: " + (seal.status || "none") + (seal.btc_block ? " (BTC block " + seal.btc_block + ")" : "")));
-      } catch (_) {}
-
-      if (ent.body) detail.appendChild(el("p", "", ent.body));
-      if (ent.caption) detail.appendChild(el("p", "muted", ent.caption));
-
-      const actRow = el("div", "actions");
-      for (const spec of [
-        ["edit", "Edit"],
-        ["share", "Share"],
-        ["delete", "Delete"],
-      ]) {
-        const btn = el("button", spec[0] === "delete" ? "danger" : "", spec[1]);
-        btn.type = "button";
-        btn.addEventListener("click", async () => {
-          const out = await call("action", { kind: spec[0], entryId: id });
-          if (out && out.done) {
-            if (spec[0] === "delete") selectedEntryId = "";
-            await loadTimeline();
-            if (selectedEntryId) await loadEntry(selectedEntryId);
-          }
-        });
-        actRow.appendChild(btn);
-      }
-      const readerBtn = el("button", "", "Open in Reader");
-      readerBtn.type = "button";
-      readerBtn.addEventListener("click", () => call("open_reader", { entryId: id }));
-      actRow.appendChild(readerBtn);
-      detail.appendChild(actRow);
-
-      const mediaList = ent.media || [];
-      const stateMedia = state.media || {};
-      for (const m of mediaList) {
-        const mCard = el("div", "card");
-        mCard.appendChild(el("div", "muted", (m.mime || m.role || "media") + " · " + m.id));
-        const ms = stateMedia[m.id] || {};
-        const mime = (m.mime || "").toLowerCase();
-        if (mime.startsWith("image/")) {
-          const kind = ms.thumb_400_relpath ? "thumb" : "original";
-          call("media", { mediaId: m.id, kind }).then((blob) => {
-            if (blob) {
-              const img = document.createElement("img");
-              img.className = "thumb";
-              img.src = URL.createObjectURL(blob);
-              mCard.appendChild(img);
-            }
-          }).catch(() => {});
-        } else if (mime.startsWith("audio/") || mime.startsWith("video/")) {
-          const kind = ms.proxy_relpath ? "proxy" : "original";
-          call("media", { mediaId: m.id, kind }).then((blob) => {
-            if (blob) {
-              const player = document.createElement(mime.startsWith("video/") ? "video" : "audio");
-              player.controls = true;
-              player.src = URL.createObjectURL(blob);
-              mCard.appendChild(player);
-            }
-          }).catch(() => {});
-        }
-
-        const corr = ent.transcript_corrections && ent.transcript_corrections[m.id];
-        const trText = corr || (ms.transcript && ms.transcript.text);
-        if (trText) {
-          mCard.appendChild(el("pre", "transcript", trText));
-        }
-        const corrBtn = el("button", "", "Correct Transcript");
-        corrBtn.type = "button";
-        corrBtn.addEventListener("click", async () => {
-          const out = await call("action", { kind: "correct_transcript", entryId: id, mediaId: m.id });
-          if (out && out.done) await loadEntry(id);
-        });
-        mCard.appendChild(corrBtn);
-        detail.appendChild(mCard);
-      }
-
-      if (dateSort) await loadDay(dateSort);
+      ent = await call("entry", { id });
     } catch (err) {
-      detail.appendChild(el("div", "", "Error: " + err.message));
+      detail.appendChild(el("div", "", err.code === "not_found" ? "This entry isn't available." : "Error: " + err.message));
+      return;
     }
+    detail.appendChild(el("h3", "", ent.title || dateText(ent.date)));
+    detail.appendChild(el("div", "muted", [dateText(ent.date), ent.visibility, "by " + ent.owner.display_name, "v" + ent.revisions.length].join(" · ")));
+    if (ent.filed_by_agent) detail.appendChild(el("div", "muted", "Filed by your agent"));
+    const seal = await call("seal", { entryId: id }).catch(() => ent.seal);
+    detail.appendChild(el("div", "muted", "Seal: " + seal.status + (seal.btc_block ? " (Bitcoin block " + seal.btc_block + ")" : "")));
+    if (ent.people.length) detail.appendChild(el("div", "muted", "With " + ent.people.map(personName).join(", ")));
+    if (ent.text) detail.appendChild(el("p", "", ent.text));
+    if (ent.caption) detail.appendChild(el("p", "muted", ent.caption));
+    for (const src of ent.sources) {
+      if (src.url) detail.appendChild(button("Source: " + (src.citation || src.url), () => call("open_link", { url: src.url }).catch(() => {})));
+    }
+
+    const actRow = el("div", "actions");
+    const acts = [["edit", "Edit"], ["share", "Share"], ["delete", "Delete"]];
+    for (const [kind, label] of acts) {
+      if (!ent.can[kind]) continue;
+      actRow.appendChild(button(label, async () => {
+        const out = await call("action", { kind, entryId: id });
+        if (out.done) {
+          if (kind === "delete") selectedEntryId = "";
+          await loadTimeline();
+          if (selectedEntryId) await loadEntry(out.entryId || selectedEntryId);
+          else clear(detail);
+        }
+      }, kind === "delete" ? "danger" : ""));
+    }
+    actRow.appendChild(button("Open in Reader", () => call("open_reader", { entryId: id })));
+    detail.appendChild(actRow);
+
+    for (const m of ent.media) {
+      const mCard = el("div", "card");
+      mCard.appendChild(el("div", "muted", m.kind + (m.duration_sec ? " · " + Math.round(m.duration_sec) + " s" : "")));
+      if (m.kind === "photo") {
+        call("media", { mediaId: m.id, kind: m.has_thumb ? "thumb" : "original", size: 400 }).then((blob) => {
+          const img = el("img", "thumb");
+          img.alt = ent.title || "photo";
+          img.src = blobURL(blob);
+          mCard.appendChild(img);
+        }).catch(() => {});
+      } else if (m.kind === "audio" || m.kind === "video") {
+        call("media", { mediaId: m.id, kind: "proxy" })
+          .catch(() => call("media", { mediaId: m.id, kind: "original" }))
+          .then((blob) => {
+            const player = el(m.kind);
+            player.controls = true;
+            player.src = blobURL(blob);
+            mCard.insertBefore(player, mCard.children[1] || null);
+            if (m.transcript.status === "ready") highlightWords(player, m, mCard);
+          }).catch(() => {});
+      }
+      if (m.transcript.text) {
+        mCard.appendChild(el("div", "muted", "Transcript (" + (m.transcript.origin || "unknown") + ")"));
+        mCard.appendChild(el("pre", "transcript", m.transcript.text));
+      }
+      if (ent.can.correct_transcript && (m.kind === "audio" || m.kind === "video")) {
+        mCard.appendChild(button("Correct Transcript", async () => {
+          const out = await call("action", { kind: "correct_transcript", entryId: id, mediaId: m.id });
+          if (out.done) await loadEntry(id);
+        }));
+      }
+      detail.appendChild(mCard);
+    }
+
+    await loadDay(ent.date.sort);
   }
 
+  // Word highlighting during playback, from the media's word timings.
+  async function highlightWords(player, m, card) {
+    let words;
+    try { words = await call("media", { mediaId: m.id, kind: "words" }); } catch (_) { return; }
+    if (!Array.isArray(words) || words.length === 0) return;
+    const line = el("p", "words");
+    const spans = words.map((w) => {
+      const s = el("span", "", w.word + " ");
+      s.addEventListener("click", () => { player.currentTime = w.start; player.play(); });
+      line.appendChild(s);
+      return s;
+    });
+    card.appendChild(line);
+    player.addEventListener("timeupdate", () => {
+      const t = player.currentTime;
+      words.forEach((w, i) => spans[i].classList.toggle("now", t >= w.start && t < w.end));
+    });
+  }
+
+  // ---- Start-up ----
   async function init() {
     try {
+      caps = await call("capabilities");
       const sess = await call("session");
-      currentArchive = sess.current_archive || "";
-      document.getElementById("archive-title").textContent = currentArchive || "TimeStamp";
-      document.getElementById("session-info").textContent = " · " + (sess.display_name || "");
+      $("archive-title").textContent = (sess.archives.find((a) => a.slug === sess.current_archive) || {}).title || "TimeStamp";
+      $("session-info").textContent = " · " + sess.display_name;
+      $("btn-record").hidden = !caps.can.record;
+      $("btn-new").hidden = !caps.can.new;
+      people = (await call("people")).people;
+      const sel = $("person-select");
+      for (const p of people) sel.appendChild(Object.assign(el("option", "", p.name), { value: p.id }));
+      $("year-input").value = String(new Date().getFullYear());
       await loadPrefs();
       await loadTimeline();
+      await loadCalendar();
     } catch (err) {
-      document.getElementById("timeline-list").textContent = "Failed to initialize session: " + err.message;
+      $("timeline-list").textContent = "Could not start: " + err.message;
     }
   }
 
-  document.getElementById("scope-select").addEventListener("change", loadTimeline);
-  document.getElementById("btn-compact").addEventListener("click", toggleCompact);
-  document.getElementById("btn-record").addEventListener("click", () => call("action", { kind: "record" }));
-  document.getElementById("btn-new").addEventListener("click", () => call("action", { kind: "new" }));
-  document.getElementById("btn-reader").addEventListener("click", () => call("open_reader", {}));
+  on("changed", async () => {
+    await loadTimeline();
+    await loadCalendar();
+    if (selectedEntryId) await loadEntry(selectedEntryId);
+  });
+
+  for (const id of ["scope-select", "order-select", "person-select", "type-select"]) $(id).addEventListener("change", loadTimeline);
+  $("search").addEventListener("keydown", (ev) => { if (ev.key === "Enter") loadTimeline(); });
+  $("year-input").addEventListener("change", loadCalendar);
+  $("btn-compact").addEventListener("click", toggleCompact);
+  $("btn-record").addEventListener("click", () => call("action", { kind: "record" }));
+  $("btn-new").addEventListener("click", () => call("action", { kind: "new" }));
+  $("btn-reader").addEventListener("click", () => call("open_reader", {}));
 
   init();
 })();

@@ -198,6 +198,17 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"GET /api/v1/archives/{slug}/entries/{id}", "get private entry", invAuthClassPrivRead, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/entries/" + fx.privEntry, nil
 	}, false},
+	{"GET /api/v1/archives/{slug}/view/capabilities", "view capabilities", invAuthClassRead, invAuthP(invAuthF + "/view/capabilities"), false},
+	{"GET /api/v1/archives/{slug}/view/entries", "view entries", invAuthClassRead, invAuthP(invAuthF + "/view/entries"), false},
+	{"GET /api/v1/archives/{slug}/view/entries/{id}", "view family entry", invAuthClassRead, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/view/entries/" + fx.famEntry, nil
+	}, false},
+	{"GET /api/v1/archives/{slug}/view/entries/{id}", "view private entry", invAuthClassPrivRead, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/view/entries/" + fx.privEntry, nil
+	}, false},
+	{"GET /api/v1/archives/{slug}/view/days/{date}", "view day", invAuthClassRead, invAuthP(invAuthF + "/view/days/2026-12-03"), false},
+	{"GET /api/v1/archives/{slug}/view/calendar/{year}", "view calendar", invAuthClassRead, invAuthP(invAuthF + "/view/calendar/2026"), false},
+	{"GET /api/v1/archives/{slug}/view/people", "view people", invAuthClassRead, invAuthP(invAuthF + "/view/people"), false},
 	{"GET /api/v1/archives/{slug}/entries/{id}/proof", "family entry proof", invAuthClassRead, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/entries/" + fx.famEntry + "/proof", nil
 	}, false},

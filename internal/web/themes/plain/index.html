@@ -13,17 +13,34 @@
       <span id="session-info" class="muted"></span>
     </div>
     <div class="actions">
-      <select id="scope-select" aria-label="Timeline scope">
-        <option value="all">All visible</option>
-        <option value="family">Family</option>
-        <option value="mine">Mine</option>
-      </select>
-      <button id="btn-compact" type="button">Compact: Off</button>
       <button id="btn-record" class="primary" type="button">Record</button>
       <button id="btn-new" class="primary" type="button">New Entry</button>
+      <button id="btn-compact" type="button">Compact: Off</button>
       <button id="btn-reader" type="button">Fallback Reader</button>
     </div>
   </header>
+  <div class="actions filters">
+    <input id="search" type="search" placeholder="Search text and transcripts" aria-label="Search">
+    <select id="scope-select" aria-label="Whose entries">
+      <option value="all">All visible</option>
+      <option value="family">Family</option>
+      <option value="mine">Mine</option>
+    </select>
+    <select id="person-select" aria-label="Person">
+      <option value="">Anyone</option>
+    </select>
+    <select id="type-select" aria-label="Type">
+      <option value="">Any type</option>
+      <option value="text">Text</option>
+      <option value="audio">Audio</option>
+      <option value="video">Video</option>
+      <option value="photo">Photo</option>
+    </select>
+    <select id="order-select" aria-label="Order">
+      <option value="newest">Newest first</option>
+      <option value="oldest">Oldest first</option>
+    </select>
+  </div>
   <main>
     <section>
       <h2>Timeline</h2>
@@ -31,9 +48,11 @@
     </section>
     <section>
       <h2>Entry</h2>
-      <div id="entry-detail" class="card">Select an entry to inspect it, play media, check its seal, and view world context.</div>
-      <h3>World That Day</h3>
-      <div id="world-day" class="card muted">Select an entry or load a date.</div>
+      <div id="entry-detail" class="card">Select an entry to see it, play its media, check its seal and see the world that day.</div>
+      <h2>Calendar <input id="year-input" type="number" min="1" max="9999" aria-label="Year"></h2>
+      <div id="calendar" class="actions"></div>
+      <h2>The world that day</h2>
+      <div id="world-day" class="card muted">Pick an entry or a day.</div>
     </section>
   </main>
   <script src="app.js"></script>
