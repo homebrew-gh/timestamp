@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -76,6 +77,20 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 	if scope == "" {
 		scope = "all"
 	}
+	limit, ok := parseEntriesLimit(q.Get("limit"))
+	if !ok {
+		s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid limit"})
+		return
+	}
+	var after *entriesCursor
+	if raw := q.Get("cursor"); raw != "" {
+		c, ok := decodeEntriesCursor(raw)
+		if !ok {
+			s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid cursor"})
+			return
+		}
+		after = &c
+	}
 	nowStr := s.now().Format(time.RFC3339)
 	visCond, visArgs := visibleEntryWhere("e", p, nowStr, scope)
 
@@ -121,7 +136,15 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 		sb.WriteString(` AND e.date_sort <= ?`)
 		args = append(args, to)
 	}
-	sb.WriteString(` ORDER BY e.date_sort DESC, e.id DESC LIMIT 200`)
+	if after != nil {
+		// Keyset paging in the list's own order (SCHEMA §8): strictly after
+		// the last entry of the previous page.
+		sb.WriteString(` AND (e.date_sort < ? OR (e.date_sort = ? AND e.id < ?))`)
+		args = append(args, after.DateSort, after.DateSort, after.ID)
+	}
+	// One extra row tells us whether another page follows.
+	sb.WriteString(` ORDER BY e.date_sort DESC, e.id DESC LIMIT ?`)
+	args = append(args, limit+1)
 
 	rows, err := s.db.QueryContext(r.Context(), sb.String(), args...)
 	if err != nil {
@@ -202,7 +225,61 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 		}
 		out = append(out, it)
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"entries": out})
+	if err := rows.Err(); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	var next any // JSON null when this is the last page
+	if len(out) > limit {
+		out = out[:limit]
+		last := out[len(out)-1]
+		next = encodeEntriesCursor(entriesCursor{DateSort: last.DateSort, ID: last.ID})
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"entries": out, "next_cursor": next})
+}
+
+// Entry list paging (SCHEMA §8, "Entries, Timelines & Search").
+const (
+	entriesDefaultLimit = 200
+	entriesMaxLimit     = 200
+)
+
+// parseEntriesLimit accepts "" (the default) or a whole number 1–200.
+func parseEntriesLimit(raw string) (int, bool) {
+	if raw == "" {
+		return entriesDefaultLimit, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > entriesMaxLimit {
+		return 0, false
+	}
+	return n, true
+}
+
+// entriesCursor is the position of the last entry on a page. On the wire it
+// is opaque: base64url (no padding) of "<date_sort>|<id>".
+type entriesCursor struct {
+	DateSort string
+	ID       string
+}
+
+func encodeEntriesCursor(c entriesCursor) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(c.DateSort + "|" + c.ID))
+}
+
+func decodeEntriesCursor(raw string) (entriesCursor, bool) {
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return entriesCursor{}, false
+	}
+	date, id, found := strings.Cut(string(b), "|")
+	if !found || id == "" || len(id) > 64 || strings.ContainsAny(id, "|") {
+		return entriesCursor{}, false
+	}
+	if _, err := time.Parse("2006-01-02", date); err != nil {
+		return entriesCursor{}, false
+	}
+	return entriesCursor{DateSort: date, ID: id}, true
 }
 
 func (s *Server) handleCreateEntry(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {

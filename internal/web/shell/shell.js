@@ -368,6 +368,7 @@
           if (args.from) qs.set("from", args.from);
           if (args.to) qs.set("to", args.to);
           if (args.cursor) qs.set("cursor", args.cursor);
+          if (args.limit) qs.set("limit", String(args.limit));
           const data = await api("GET", "/api/v1/archives/" + encodeURIComponent(arch) + "/entries?" + qs.toString());
           reply(true, data);
           break;

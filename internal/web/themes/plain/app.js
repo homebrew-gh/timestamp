@@ -57,14 +57,25 @@
     } catch (_) {}
   }
 
+  // Each call starts the list again from the newest entry; "Load more"
+  // follows next_cursor (SCHEMA §8 paging) and appends the next page.
+  let timelineToken = 0;
   async function loadTimeline() {
     const list = document.getElementById("timeline-list");
+    const token = ++timelineToken;
+    clear(list);
+    await loadTimelinePage(list, token, "");
+  }
+
+  async function loadTimelinePage(list, token, cursor) {
     const scope = document.getElementById("scope-select").value || "all";
+    const args = { archive: currentArchive, scope, limit: 50 };
+    if (cursor) args.cursor = cursor;
     try {
-      const data = await call("timeline", { archive: currentArchive, scope });
+      const data = await call("timeline", args);
+      if (token !== timelineToken) return; // a newer reload started meanwhile
       const entries = (data && data.entries) || [];
-      clear(list);
-      if (entries.length === 0) {
+      if (entries.length === 0 && !cursor) {
         list.appendChild(el("div", "card muted", "No visible entries yet."));
         return;
       }
@@ -78,8 +89,17 @@
         card.addEventListener("click", () => loadEntry(item.id));
         list.appendChild(card);
       }
+      if (data && data.next_cursor) {
+        const more = el("button", "", "Load more");
+        more.type = "button";
+        more.addEventListener("click", () => {
+          more.remove();
+          loadTimelinePage(list, token, data.next_cursor);
+        });
+        list.appendChild(more);
+      }
     } catch (err) {
-      clear(list);
+      if (token !== timelineToken) return;
       list.appendChild(el("div", "card", "Error loading timeline: " + err.message));
     }
   }
