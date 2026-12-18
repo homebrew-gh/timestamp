@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en" data-mode="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Chamber</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <canvas id="dust" aria-hidden="true"></canvas>
+  <div class="shafts" aria-hidden="true"></div>
+
+  <div class="shell">
+    <header class="console glass">
+      <div class="brand">
+        <svg class="mark" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+          <circle cx="14" cy="14" r="11.5" fill="none" stroke="currentColor" stroke-width="1.6"/>
+          <circle cx="14" cy="14" r="6.5" fill="none" stroke="currentColor" stroke-width="1.2" opacity=".6"/>
+          <circle cx="14" cy="2.5" r="2.4" fill="currentColor"/>
+        </svg>
+        <div class="brand-text">
+          <span id="archive-title" class="brand-name">TimeStamp</span>
+          <span id="who" class="mono brand-sub">MEMORY CHAMBER</span>
+        </div>
+      </div>
+      <div class="search" role="search">
+        <span class="mono search-prefix" aria-hidden="true">QUERY //</span>
+        <input id="q" type="search" placeholder="Search memories, names, places… [/]" aria-label="Search memories" autocomplete="off">
+      </div>
+      <div class="controls">
+        <button type="button" id="btn-spin" class="mono pill" title="Let the wall turn by itself [S]">SPIN ON</button>
+        <button type="button" id="btn-sfx" class="mono pill" title="Soft chimes as panels pass">SOUND OFF</button>
+        <button type="button" id="btn-record" class="mono cta" hidden>● RECORD</button>
+        <button type="button" id="btn-new" class="mono cta ghost-cta" hidden>+ NEW</button>
+      </div>
+    </header>
+
+    <section class="filters glass" aria-label="Filters and years">
+      <div class="chips" id="types" role="group" aria-label="Filter by type">
+        <button type="button" class="mono chip on" data-type="">ALL</button>
+        <button type="button" class="mono chip" data-type="audio">VOICE</button>
+        <button type="button" class="mono chip" data-type="video">VIDEO</button>
+        <button type="button" class="mono chip" data-type="photo">PHOTO</button>
+        <button type="button" class="mono chip" data-type="text">WRITTEN</button>
+      </div>
+      <span class="divider" aria-hidden="true" hidden></span>
+      <div class="chips" id="people" hidden role="group" aria-label="Filter by person"></div>
+      <div class="years" id="years" role="group" aria-label="Jump to a year"></div>
+    </section>
+
+    <main id="stage" class="stage" tabindex="0" aria-label="The memory wall. Drag or use the arrow keys to turn it, Enter to open the panel in front.">
+      <div class="floor" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+      <div id="ring" class="ring"></div>
+      <div id="empty" class="empty glass" hidden></div>
+    </main>
+
+    <aside id="dial-dock" class="dial-dock glass" aria-label="Where this memory sits in its year">
+      <div class="dock-head">
+        <span class="mono dock-title">ORBIT · <span id="dial-year">—</span></span>
+      </div>
+      <div class="dial-wrap">
+        <svg id="dial" viewBox="0 0 220 220" role="img" aria-label="Memories in this year around a dial"></svg>
+        <div class="dial-center">
+          <strong id="dial-day">—</strong>
+          <span id="dial-sub" class="mono"></span>
+        </div>
+      </div>
+    </aside>
+
+    <aside class="hud glass" aria-live="polite">
+      <div class="hud-nav">
+        <button type="button" id="prev" class="mono step" aria-label="Previous memory">◀</button>
+        <span id="count" class="mono count">—</span>
+        <button type="button" id="next" class="mono step" aria-label="Next memory">▶</button>
+      </div>
+      <div class="hud-meta">
+        <span id="hud-date" class="mono hud-date"></span>
+        <strong id="hud-title" class="hud-title"></strong>
+      </div>
+      <button type="button" id="btn-open" class="mono cta">OPEN [↵]</button>
+    </aside>
+  </div>
+
+  <div id="inspector" class="backdrop" hidden>
+    <div class="deck glass" role="dialog" aria-modal="true" aria-labelledby="d-title">
+      <button type="button" id="d-close" class="mono pill close" aria-label="Close">✕ CLOSE</button>
+      <div id="d-body" class="d-body"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

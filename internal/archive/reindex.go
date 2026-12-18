@@ -1428,8 +1428,8 @@ func insertEntityRow(ctx context.Context, tx *sql.Tx, archiveID string, ent Enti
 			birth_date_sort, birth_date_start, birth_date_end, birth_date_precision, birth_date_label,
 			death_date_sort, death_date_start, death_date_end, death_date_precision, death_date_label,
 			linked_user_id, nostr_pubkey, notes, external_id, extensions_json,
-			created_by_user_id, drafted_by, created_utc
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			created_by_user_id, drafted_by, created_utc, color
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 			kind = excluded.kind,
 			visibility = excluded.visibility,
@@ -1452,12 +1452,13 @@ func insertEntityRow(ctx context.Context, tx *sql.Tx, archiveID string, ent Enti
 			external_id = excluded.external_id,
 			extensions_json = excluded.extensions_json,
 			created_by_user_id = excluded.created_by_user_id,
-			drafted_by = excluded.drafted_by`,
+			drafted_by = excluded.drafted_by,
+			color = excluded.color`,
 		ent.ID, archiveID, ent.Kind, vis, ownerUID, ent.Name, ent.ShortName,
 		bSort, bStart, bEnd, bPrec, bLabel,
 		dSort, dStart, dEnd, dPrec, dLabel,
 		linkedUID, ent.NostrPubkey, ent.Notes, ent.ExternalID, string(extBytes),
-		createdByUID, ent.DraftedBy, ent.CreatedUTC,
+		createdByUID, ent.DraftedBy, ent.CreatedUTC, ent.Color.Hex(),
 	); err != nil {
 		return fmt.Errorf("insert entity %s: %w", ent.ID, err)
 	}
@@ -1532,6 +1533,9 @@ func warnUnknownEntityValues(ent EntityManifest, vis string, warnings *[]string)
 	}
 	if ent.NostrPubkey != nil && *ent.NostrPubkey != "" && !isLowerHex64(*ent.NostrPubkey) {
 		*warnings = append(*warnings, fmt.Sprintf("invalid entity nostr_pubkey %q on %s", *ent.NostrPubkey, ent.ID))
+	}
+	if ent.Color != nil && string(ent.Color.raw) != "null" && ent.Color.Hex() == nil {
+		*warnings = append(*warnings, fmt.Sprintf("invalid entity color %s on %s (indexed as null)", ent.Color.raw, ent.ID))
 	}
 }
 

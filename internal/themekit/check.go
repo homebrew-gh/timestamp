@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/emulation"
@@ -128,10 +129,10 @@ type Result struct {
 
 // CheckOptions control a browser check.
 type CheckOptions struct {
-	Datasets []string // default: all
-	OutDir   string   // screenshots go here
-	Chrome   string   // path to Chrome or Chromium; empty means find it
-	Settle   time.Duration
+	Datasets []string      // default: all
+	OutDir   string        // screenshots go here
+	Chrome   string        // path to Chrome or Chromium; empty means find it
+	Settle   time.Duration // wait after loading, and before the reduced-motion screenshot; default 3s
 }
 
 // CheckTheme installs the theme in a fresh kit instance per dataset, loads it
@@ -213,7 +214,7 @@ func checkOne(actx context.Context, folder, dataset string, opt CheckOptions) (R
 			if err != nil {
 				return
 			}
-			text := firstLine(m.Text)
+			text := clip(firstLine(m.Text))
 			// Shell noise, not the theme's: no favicon, and the signed-out
 			// profile check before sign-in (also caught by armed).
 			if strings.HasSuffix(m.URL, "/favicon.ico") || (strings.HasSuffix(m.URL, "/api/v1/me/profile") && strings.Contains(text, "401")) {
@@ -290,6 +291,20 @@ func checkOne(actx context.Context, folder, dataset string, opt CheckOptions) (R
 		err = shot("phone-dark")
 	}
 	if err == nil {
+		// One more pass at desktop size with reduced motion asked for, so a
+		// theme that moves by itself can be seen at rest (finding 25).
+		// Themes should honour prefers-reduced-motion anyway.
+		err = chromedp.Do(bctx, chromedp.EmulateViewport(1280, 800), chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+			_, err := cdp.Call(ctx, t, emulation.SetEmulatedMedia, emulation.SetEmulatedMediaParams{
+				Features: []*emulation.MediaFeature{{Name: "prefers-reduced-motion", Value: "reduce"}},
+			})
+			return err
+		}), chromedp.Sleep(opt.Settle))
+	}
+	if err == nil {
+		err = shot("desktop-reduced-motion")
+	}
+	if err == nil {
 		res.ThemeCalls, err = chromedp.Run(bctx, chromedp.Evaluate[int](`window.__tsThemeCalls || 0`))
 	}
 	cancelT()
@@ -322,4 +337,20 @@ func where(url string, line int64) string {
 		}
 	}
 	return fmt.Sprintf(" (%s:%d)", url, line+1)
+}
+
+// maxProblemLen caps one reported problem, so a blocked data: URL doesn't
+// print its whole payload (docs/THEME_API_PROPOSALS.md finding 17).
+const maxProblemLen = 200
+
+// clip cuts s to maxProblemLen characters, on a rune boundary.
+func clip(s string) string {
+	if len(s) <= maxProblemLen {
+		return s
+	}
+	cut := maxProblemLen
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + fmt.Sprintf("... (%d more characters)", len(s)-cut)
 }

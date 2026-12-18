@@ -528,3 +528,69 @@ func DeduplicatePromotedCatalogOnDisk(locker *EntryLocker, archiveDir string) ([
 	}
 	return warnings, nil
 }
+
+// SetEntityFieldOnDisk sets one top-level field of one entity in its
+// entities.json (archive-wide, or private/<owner>/ when visibility is
+// "private"), leaving every other byte of meaning in the file as it was
+// (rule 4). value nil writes JSON null. It returns an undo that puts the
+// field back exactly as it was, absent included, for the caller to run if
+// its index update fails. Callers already holding LockArchive pass a nil locker.
+func SetEntityFieldOnDisk(locker *EntryLocker, archiveDir, visibility, ownerUsername, entityID, field string, value any) (undo func() error, err error) {
+	if locker != nil {
+		defer locker.LockArchive(archiveDir)()
+	}
+	path := entitiesFilePath(archiveDir, visibility, ownerUsername)
+	set := func(apply func(m map[string]any)) error {
+		_, curRaw, err := readEntitiesFileWithRaw(path)
+		if err != nil {
+			return err
+		}
+		arr, _ := curRaw["entities"].([]any)
+		for _, it := range arr {
+			if m, ok := it.(map[string]any); ok && m["id"] == entityID {
+				apply(m)
+				out, err := MarshalCanonical(curRaw)
+				if err != nil {
+					return err
+				}
+				return WriteFileAtomic(path, out, 0o644)
+			}
+		}
+		return fmt.Errorf("%w: entity %s", ErrNotFound, entityID)
+	}
+	var old any
+	var had bool
+	if err := set(func(m map[string]any) {
+		old, had = m[field]
+		m[field] = value
+	}); err != nil {
+		return nil, err
+	}
+	return func() error {
+		return set(func(m map[string]any) {
+			if had {
+				m[field] = old
+			} else {
+				delete(m, field)
+			}
+		})
+	}, nil
+}
+
+// EntityFieldOnDisk reads one top-level field of one entity from its
+// entities.json, as written (present reports whether the key exists at all).
+// Callers hold LockArchive.
+func EntityFieldOnDisk(archiveDir, visibility, ownerUsername, entityID, field string) (value any, present bool, err error) {
+	_, raw, err := readEntitiesFileWithRaw(entitiesFilePath(archiveDir, visibility, ownerUsername))
+	if err != nil {
+		return nil, false, err
+	}
+	arr, _ := raw["entities"].([]any)
+	for _, it := range arr {
+		if m, ok := it.(map[string]any); ok && m["id"] == entityID {
+			v, ok := m[field]
+			return v, ok, nil
+		}
+	}
+	return nil, false, fmt.Errorf("%w: entity %s", ErrNotFound, entityID)
+}

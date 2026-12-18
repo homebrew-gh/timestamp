@@ -25,7 +25,7 @@ func runTheme(args []string) int {
 	switch sub {
 	case "serve":
 		fs := flag.NewFlagSet("theme serve", flag.ExitOnError)
-		listen := fs.String("listen", "127.0.0.1:18480", "address to listen on")
+		listen := fs.String("listen", themekit.DefaultListen, "address to listen on (the default moves to the next free port when busy)")
 		dataset := fs.String("data", "family", "demo data: "+strings.Join(themekit.Datasets, ", "))
 		_ = fs.Parse(reorderFlagsFirst(rest, map[string]bool{"listen": true, "data": true}))
 		if fs.NArg() != 1 {
@@ -42,9 +42,10 @@ func runTheme(args []string) int {
 		out := fs.String("out", "theme-check", "folder for screenshots")
 		chrome := fs.String("chrome", "", "path to Chrome or Chromium (found automatically if empty)")
 		only := fs.String("data", "", "comma-separated demo datasets to use (default all: "+strings.Join(themekit.Datasets, ", ")+")")
-		_ = fs.Parse(reorderFlagsFirst(rest, map[string]bool{"out": true, "chrome": true, "data": true}))
+		settle := fs.Duration("settle", 3*time.Second, "how long to let the theme settle before the screenshots")
+		_ = fs.Parse(reorderFlagsFirst(rest, map[string]bool{"out": true, "chrome": true, "data": true, "settle": true}))
 		if fs.NArg() != 1 {
-			fmt.Fprintln(os.Stderr, "usage: timestamp theme check [--out folder] [--chrome path] [--data a,b] <theme folder | palette.json>")
+			fmt.Fprintln(os.Stderr, "usage: timestamp theme check [--out folder] [--chrome path] [--data a,b] [--settle 3s] <theme folder | palette.json>")
 			return 2
 		}
 		folder := fs.Arg(0)
@@ -67,7 +68,7 @@ func runTheme(args []string) int {
 		}
 		cctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 		defer cancel()
-		results, err := themekit.CheckTheme(cctx, folder, themekit.CheckOptions{Datasets: datasets, OutDir: *out, Chrome: *chrome})
+		results, err := themekit.CheckTheme(cctx, folder, themekit.CheckOptions{Datasets: datasets, OutDir: *out, Chrome: *chrome, Settle: *settle})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "check failed to run:", err)
 			fmt.Fprintln(os.Stderr, "(theme check needs Chrome or Chromium installed; pass --chrome if it isn't found)")

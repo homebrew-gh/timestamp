@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>TimeStamp — Wall</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="column">
+    <header class="wall-head">
+      <h1 id="archive-title">TimeStamp</h1>
+      <nav class="tabs" role="tablist" aria-label="Whose posts">
+        <button type="button" role="tab" data-scope="all" aria-selected="true">Everything</button>
+        <button type="button" role="tab" data-scope="family" aria-selected="false">Shared</button>
+        <button type="button" role="tab" data-scope="mine" aria-selected="false">Mine</button>
+      </nav>
+      <input id="search" type="search" placeholder="Search posts and transcripts" aria-label="Search">
+    </header>
+
+    <section id="composer" class="post composer" hidden>
+      <div class="avatar" id="me-avatar" aria-hidden="true"></div>
+      <button id="btn-new" type="button" class="composer-prompt">Share a memory…</button>
+      <button id="btn-record" type="button" class="icon-btn" title="Record a voice memory" aria-label="Record a voice memory">🎙</button>
+    </section>
+
+    <main id="feed" aria-live="polite"></main>
+    <div id="feed-end" class="feed-end muted"></div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

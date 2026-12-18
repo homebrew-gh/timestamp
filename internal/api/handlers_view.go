@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -31,8 +32,9 @@ type viewFuzzyDate struct {
 }
 
 type viewOwner struct {
-	Username    string `json:"username"`
-	DisplayName string `json:"display_name"`
+	Username    string  `json:"username"`
+	DisplayName string  `json:"display_name"`
+	PersonID    *string `json:"person_id"`
 }
 
 type viewTranscript struct {
@@ -69,6 +71,7 @@ type viewEntrySummary struct {
 	RecordedUTC   string        `json:"recorded_utc"`
 	Visibility    string        `json:"visibility"`
 	Owner         viewOwner     `json:"owner"`
+	Author        *string       `json:"author"`
 	Mine          bool          `json:"mine"`
 	People        []string      `json:"people"`
 	Tags          []string      `json:"tags"`
@@ -89,6 +92,7 @@ type viewEntrySummary struct {
 	sealBlock    *int64
 	sealVerified *string
 	manifestRel  string
+	authorID     sql.NullString
 }
 
 type viewSeal struct {
@@ -118,6 +122,7 @@ type viewPerson struct {
 	Birth     *viewFuzzyDate `json:"birth"`
 	Death     *viewFuzzyDate `json:"death"`
 	Shared    bool           `json:"shared"`
+	Color     *string        `json:"color"`
 }
 
 // viewEntryFilter is the parsed query of GET .../view/entries.
@@ -127,6 +132,7 @@ type viewEntryFilter struct {
 	To      string
 	Q       string
 	People  []string
+	Owners  []string
 	Types   []string
 	Oldest  bool
 	Limit   int
@@ -179,6 +185,10 @@ func parseViewEntryFilter(r *http.Request) (viewEntryFilter, string) {
 	if len(f.People) > 50 {
 		return f, "invalid filter"
 	}
+	f.Owners = splitList(q.Get("owners"))
+	if len(f.Owners) > 50 {
+		return f, "invalid filter"
+	}
 	f.Types = splitList(q.Get("types"))
 	for _, t := range f.Types {
 		if !viewEntryTypes[t] {
@@ -203,19 +213,42 @@ func parseViewEntryFilter(r *http.Request) (viewEntryFilter, string) {
 // queryViewEntries returns the visible entries matching f (at most f.Limit)
 // and the cursor for the next page ("" when there is none).
 func (s *Server) queryViewEntries(ctx context.Context, acc archiveAccess, p *auth.Principal, f viewEntryFilter) ([]viewEntrySummary, string, error) {
-	nowStr := s.now().Format(time.RFC3339)
-	visCond, visArgs := visibleEntryWhere("e", p, nowStr, f.Scope)
-
 	var sb strings.Builder
-	args := []any{}
 	sb.WriteString(`SELECT e.id, e.owner_user_id, COALESCE(u.username, ''), COALESCE(u.display_name, u.username, ''),
 	                       e.entry_type, e.visibility, e.encryption_mode, e.read_only,
 	                       e.date_sort, e.date_start, e.date_end, e.date_precision, e.date_display_label,
 	                       e.recorded_utc, e.title, e.body, e.caption, e.location_label, e.location_lat, e.location_lon,
 	                       e.tags_json, e.sources_json, e.shared_event_id, e.ots_status, e.ots_btc_block, e.ots_verified_utc,
 	                       e.manifest_relpath,
-	                       (SELECT r.drafted_by FROM entry_revisions r WHERE r.entry_id = e.id ORDER BY r.version ASC LIMIT 1)
-	                  FROM entries e
+	                       (SELECT r.drafted_by FROM entry_revisions r WHERE r.entry_id = e.id ORDER BY r.version ASC LIMIT 1),
+	                       e.author_entity_id`)
+	from, args := s.viewEntryFrom(acc, p, f)
+	sb.WriteString(from)
+	cmp, dir := "<", "DESC"
+	if f.Oldest {
+		cmp, dir = ">", "ASC"
+	}
+	if f.After != nil {
+		sb.WriteString(fmt.Sprintf(` AND (e.date_sort %s ? OR (e.date_sort = ? AND e.id %s ?))`, cmp, cmp))
+		args = append(args, f.After.DateSort, f.After.DateSort, f.After.ID)
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = entriesMaxLimit
+	}
+	sb.WriteString(fmt.Sprintf(` ORDER BY e.date_sort %s, e.id %s LIMIT ?`, dir, dir))
+	args = append(args, limit+1)
+	return s.scanViewEntries(ctx, acc, p, sb.String(), args, limit)
+}
+
+// viewEntryFrom is the FROM and WHERE shared by the entries list and the
+// summary: the caller's visible entries matching f, without paging.
+func (s *Server) viewEntryFrom(acc archiveAccess, p *auth.Principal, f viewEntryFilter) (string, []any) {
+	nowStr := s.now().Format(time.RFC3339)
+	visCond, visArgs := visibleEntryWhere("e", p, nowStr, f.Scope)
+	var sb strings.Builder
+	args := []any{}
+	sb.WriteString(` FROM entries e
 	                  LEFT JOIN users u ON u.id = e.owner_user_id`)
 	if f.Q != "" {
 		sb.WriteString(` JOIN entries_fts fts ON fts.entry_id = e.id AND fts.archive_id = e.archive_id`)
@@ -256,22 +289,17 @@ func (s *Server) queryViewEntries(ctx context.Context, acc archiveAccess, p *aut
 		sb.WriteString(` AND e.date_sort <= ?`)
 		args = append(args, f.To)
 	}
-	cmp, dir := "<", "DESC"
-	if f.Oldest {
-		cmp, dir = ">", "ASC"
+	if len(f.Owners) > 0 {
+		sb.WriteString(` AND u.username IN (` + placeholders(len(f.Owners)) + `)`)
+		for _, o := range f.Owners {
+			args = append(args, o)
+		}
 	}
-	if f.After != nil {
-		sb.WriteString(fmt.Sprintf(` AND (e.date_sort %s ? OR (e.date_sort = ? AND e.id %s ?))`, cmp, cmp))
-		args = append(args, f.After.DateSort, f.After.DateSort, f.After.ID)
-	}
-	limit := f.Limit
-	if limit <= 0 {
-		limit = entriesMaxLimit
-	}
-	sb.WriteString(fmt.Sprintf(` ORDER BY e.date_sort %s, e.id %s LIMIT ?`, dir, dir))
-	args = append(args, limit+1)
+	return sb.String(), args
+}
 
-	rows, err := s.db.QueryContext(ctx, sb.String(), args...)
+func (s *Server) scanViewEntries(ctx context.Context, acc archiveAccess, p *auth.Principal, query string, args []any, limit int) ([]viewEntrySummary, string, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -289,7 +317,7 @@ func (s *Server) queryViewEntries(ctx context.Context, acc archiveAccess, p *aut
 			&dSort, &dStart, &dEnd, &dPrec, &label,
 			&it.RecordedUTC, &title, &body, &caption, &place, &lat, &lon,
 			&tagsJ, &it.sourcesJSON, &sharedEv, &ots, &block, &verified,
-			&it.manifestRel, &firstDraftedBy); err != nil {
+			&it.manifestRel, &firstDraftedBy, &it.authorID); err != nil {
 			_ = rows.Close()
 			return nil, "", err
 		}
@@ -346,6 +374,9 @@ func (s *Server) queryViewEntries(ctx context.Context, acc archiveAccess, p *aut
 		next = encodeEntriesCursor(entriesCursor{DateSort: *last.Date.Sort, ID: last.ID})
 	}
 	if err := s.fillViewMediaAndPeople(ctx, acc, p, out); err != nil {
+		return nil, "", err
+	}
+	if err := s.fillViewOwnerAndAuthor(ctx, acc, p, out); err != nil {
 		return nil, "", err
 	}
 	return out, next, nil
@@ -778,7 +809,7 @@ func (s *Server) handleViewPeople(w http.ResponseWriter, r *http.Request, p *aut
 	// Same rows as GET .../entities.
 	q := `SELECT id, kind, visibility, name, short_name,
 	             birth_date_sort, birth_date_start, birth_date_end, birth_date_precision, birth_date_label,
-	             death_date_sort, death_date_start, death_date_end, death_date_precision, death_date_label
+	             death_date_sort, death_date_start, death_date_end, death_date_precision, death_date_label, color
 	        FROM entities WHERE archive_id = ? AND (visibility = 'archive'`
 	args := []any{acc.ArchiveID}
 	if p.AllowsVisibility("private") {
@@ -796,14 +827,15 @@ func (s *Server) handleViewPeople(w http.ResponseWriter, r *http.Request, p *aut
 	for rows.Next() {
 		var pr viewPerson
 		var vis string
-		var short sql.NullString
+		var short, color sql.NullString
 		var b, d [5]sql.NullString
 		if err := rows.Scan(&pr.ID, &pr.Kind, &vis, &pr.Name, &short,
-			&b[0], &b[1], &b[2], &b[3], &b[4], &d[0], &d[1], &d[2], &d[3], &d[4]); err != nil {
+			&b[0], &b[1], &b[2], &b[3], &b[4], &d[0], &d[1], &d[2], &d[3], &d[4], &color); err != nil {
 			s.writeError(w, err)
 			return
 		}
 		pr.ShortName = viewStr(short)
+		pr.Color = viewStr(color)
 		pr.Shared = vis == "archive"
 		pr.Birth = viewDateOrNil(b)
 		pr.Death = viewDateOrNil(d)
@@ -857,4 +889,185 @@ func (s *Server) handleViewCapabilities(w http.ResponseWriter, r *http.Request, 
 			"correct_transcript": canWrite && memberWriter,
 		},
 	})
+}
+
+// visibleEntitySQL is the condition for entities the caller can see, as
+// GET .../entities lists them, on the entities table aliased ent.
+func visibleEntitySQL(p *auth.Principal) (string, []any) {
+	if p.AllowsVisibility("private") {
+		return `(ent.visibility = 'archive' OR (ent.visibility = 'private' AND ent.owner_user_id = ?))`, []any{p.UserID}
+	}
+	return `ent.visibility = 'archive'`, nil
+}
+
+// fillViewOwnerAndAuthor sets owner.person_id and author (SCHEMA §11.6).
+func (s *Server) fillViewOwnerAndAuthor(ctx context.Context, acc archiveAccess, p *auth.Principal, items []viewEntrySummary) error {
+	visCond, visArgs := visibleEntitySQL(p)
+	owners := map[string]*string{}
+	authors := map[string]bool{}
+	for _, it := range items {
+		if it.ownerUID != "" {
+			owners[it.ownerUID] = nil
+		}
+		if !it.encrypted && it.authorID.Valid {
+			authors[it.authorID.String] = false
+		}
+	}
+	for uid := range owners {
+		var id string
+		err := s.db.QueryRowContext(ctx,
+			`SELECT ent.id FROM entities ent
+			  WHERE ent.archive_id = ? AND ent.kind = 'person' AND ent.linked_user_id = ? AND `+visCond+`
+			  ORDER BY ent.visibility = 'archive' DESC, ent.created_utc ASC, ent.id ASC LIMIT 1`,
+			append([]any{acc.ArchiveID, uid}, visArgs...)...).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		owners[uid] = &id
+	}
+	for id := range authors {
+		var n int
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM entities ent WHERE ent.archive_id = ? AND ent.id = ? AND `+visCond,
+			append([]any{acc.ArchiveID, id}, visArgs...)...).Scan(&n); err != nil {
+			return err
+		}
+		authors[id] = n > 0
+	}
+	for i := range items {
+		items[i].Owner.PersonID = owners[items[i].ownerUID]
+		if !items[i].encrypted && items[i].authorID.Valid && authors[items[i].authorID.String] {
+			a := items[i].authorID.String
+			items[i].Author = &a
+		}
+	}
+	return nil
+}
+
+var viewTypeOrder = map[string]int{"text": 0, "audio": 1, "video": 2, "photo": 3}
+
+// handleViewSummary answers GET .../view/summary (SCHEMA §11.6).
+func (s *Server) handleViewSummary(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
+	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	q := r.URL.Query()
+	q.Del("order")
+	q.Del("limit")
+	q.Del("cursor")
+	r.URL.RawQuery = q.Encode()
+	f, bad := parseViewEntryFilter(r)
+	if bad != "" {
+		s.viewError(w, bad)
+		return
+	}
+	from, args := s.viewEntryFrom(acc, p, f)
+	ctx := r.Context()
+
+	type yearCount struct {
+		Year  int `json:"year"`
+		Count int `json:"count"`
+	}
+	type typeCount struct {
+		Type  string `json:"type"`
+		Count int    `json:"count"`
+	}
+	type personCount struct {
+		ID    string `json:"id"`
+		Count int    `json:"count"`
+	}
+	total := 0
+	years := []yearCount{}
+	types := []typeCount{}
+	people := []personCount{}
+
+	rows, err := s.db.QueryContext(ctx, `SELECT e.date_sort, e.entry_type`+from, args...)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	yc := map[int]int{}
+	tc := map[string]int{}
+	for rows.Next() {
+		var ds, typ string
+		if err := rows.Scan(&ds, &typ); err != nil {
+			_ = rows.Close()
+			s.writeError(w, err)
+			return
+		}
+		total++
+		if y, ok := viewYearOf(ds); ok {
+			yc[y]++
+		}
+		tc[typ]++
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		s.writeError(w, err)
+		return
+	}
+	_ = rows.Close()
+	for y, n := range yc {
+		years = append(years, yearCount{y, n})
+	}
+	sort.Slice(years, func(i, j int) bool { return years[i].Year < years[j].Year })
+	for t, n := range tc {
+		types = append(types, typeCount{t, n})
+	}
+	sort.Slice(types, func(i, j int) bool {
+		oi, okI := viewTypeOrder[types[i].Type]
+		oj, okJ := viewTypeOrder[types[j].Type]
+		switch {
+		case okI && okJ:
+			return oi < oj
+		case okI != okJ:
+			return okI
+		}
+		return types[i].Type < types[j].Type
+	})
+
+	visCond, visArgs := visibleEntitySQL(p)
+	// The shared FROM ends in WHERE conditions, so the people join goes in a subquery.
+	peopleQ := `SELECT ent.id, COUNT(DISTINCT m.entry_id) AS n
+	              FROM (SELECT e.id AS entry_id` + from + ` AND e.encryption_mode = 'none') m
+	              JOIN entry_entities ee ON ee.entry_id = m.entry_id
+	              JOIN entities ent ON ent.id = ee.entity_id AND ent.archive_id = ?
+	             WHERE ` + visCond + `
+	             GROUP BY ent.id
+	             ORDER BY n DESC, ent.name ASC, ent.id ASC`
+	pargs := append(append(append([]any{}, args...), acc.ArchiveID), visArgs...)
+	prow, err := s.db.QueryContext(ctx, peopleQ, pargs...)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	defer prow.Close()
+	for prow.Next() {
+		var pc personCount
+		if err := prow.Scan(&pc.ID, &pc.Count); err != nil {
+			s.writeError(w, err)
+			return
+		}
+		people = append(people, pc)
+	}
+	if err := prow.Err(); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"total": total, "years": years, "types": types, "people": people})
+}
+
+// viewYearOf is the year of a YYYY-MM-DD date_sort (a leading '-' allowed).
+func viewYearOf(ds string) (int, bool) {
+	i := strings.Index(ds[min(1, len(ds)):], "-")
+	if i < 0 {
+		return 0, false
+	}
+	y, err := strconv.Atoi(ds[:i+min(1, len(ds))])
+	return y, err == nil
 }

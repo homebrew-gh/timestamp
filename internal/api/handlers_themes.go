@@ -67,6 +67,60 @@ type themePackageManifest struct {
 	API     int            `json:"api"`
 	Entry   string         `json:"entry"`
 	Tokens  map[string]any `json:"tokens"`
+	Wall    any            `json:"wall"` // optional: the theme's own wall page (SCHEMA §11.2, "The wall")
+}
+
+const builtinWallURL = "/themes/builtin/wall/index.html"
+
+// themeWallRel checks a manifest's wall value: nil means none; otherwise it
+// must be a relative path to an .html file inside the package. It returns
+// the cleaned path, or ok false when the value is not acceptable.
+func themeWallRel(v any) (rel string, ok bool) {
+	if v == nil {
+		return "", true
+	}
+	sv, isStr := v.(string)
+	if !isStr {
+		return "", false
+	}
+	sv = strings.TrimSpace(sv)
+	if sv == "" || strings.HasPrefix(sv, "/") || strings.Contains(sv, "..") || strings.ContainsAny(sv, "\\\x00") {
+		return "", false
+	}
+	joined, err := archive.SafeJoinInside("/__pkg__", filepath.FromSlash(sv))
+	if err != nil {
+		return "", false
+	}
+	rel = strings.TrimPrefix(filepath.ToSlash(joined), "/__pkg__/")
+	if rel == "" || strings.ToLower(filepath.Ext(rel)) != ".html" {
+		return "", false
+	}
+	return rel, true
+}
+
+// themeWallOnDisk reads the installed theme folder's theme.json and returns
+// its wall file, if it names one that exists there.
+func themeWallOnDisk(themeDir string) string {
+	raw, err := os.ReadFile(filepath.Join(themeDir, "theme.json"))
+	if err != nil {
+		return ""
+	}
+	var man themePackageManifest
+	if json.Unmarshal(raw, &man) != nil {
+		return ""
+	}
+	rel, ok := themeWallRel(man.Wall)
+	if !ok || rel == "" {
+		return ""
+	}
+	abs, err := archive.SafeJoinInside(themeDir, filepath.FromSlash(rel))
+	if err != nil {
+		return ""
+	}
+	if fi, err := os.Stat(abs); err != nil || fi.IsDir() {
+		return ""
+	}
+	return rel
 }
 
 func (s *Server) handleShellRoot(w http.ResponseWriter, r *http.Request) {
@@ -114,6 +168,10 @@ func (s *Server) serveShellFile(w http.ResponseWriter, _ *http.Request, rel stri
 
 func setThemeSandboxHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Security-Policy", themeSandboxCSP)
+	// The theme frame's origin is opaque ("null"), and module scripts and
+	// fonts are fetched in CORS mode, so they need this to load (SCHEMA
+	// §11.2, "The sandbox"). No credentials are ever allowed.
+	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, no-cache")
 }
@@ -394,6 +452,10 @@ func validateThemeZipPackage(themeID string, zipBytes []byte) (*validatedThemeZi
 		return nil, errInvalidTheme
 	}
 	man.Entry = entryRel
+	wallRel, ok := themeWallRel(man.Wall)
+	if !ok || (wallRel != "" && files[wallRel] == nil) {
+		return nil, errInvalidTheme
+	}
 	return &validatedThemeZip{manifest: man, files: files}, nil
 }
 
@@ -617,6 +679,15 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 		acc.ArchiveID,
 	).Scan(&archPrefsRaw)
 
+	view := "theme"
+	if strings.TrimSpace(userPrefsRaw) != "" {
+		var m map[string]any
+		if json.Unmarshal([]byte(userPrefsRaw), &m) == nil {
+			if v, _ := m["view"].(string); v == "wall" {
+				view = "wall"
+			}
+		}
+	}
 	modePref := "system"
 	if strings.TrimSpace(userPrefsRaw) != "" {
 		var m map[string]any
@@ -648,6 +719,17 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 		res["tokens"] = base
 		res["modes"] = modes
 		res["mode_pref"] = modePref
+		res["view"] = view
+		if _, ok := res["wall"]; !ok {
+			res["wall"] = map[string]any{"url": builtinWallURL, "source": "builtin"}
+		}
+		return res
+	}
+	// ownWall is the wall entry for a theme that names its own wall file.
+	ownWall := func(res map[string]any, base, rel string) map[string]any {
+		if rel != "" {
+			res["wall"] = map[string]any{"url": base + rel, "source": "theme"}
+		}
 		return res
 	}
 
@@ -664,11 +746,15 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 		}
 		var tk map[string]any
 		_ = json.Unmarshal([]byte(tokensRaw), &tk)
-		return withTokens(map[string]any{
+		wall := ""
+		if dir, err := archive.SafeJoinInside(filepath.Join(s.cfg.ThemesDir(), "user", p.UserID), id); err == nil {
+			wall = themeWallOnDisk(dir)
+		}
+		return withTokens(ownWall(map[string]any{
 			"id":     id,
 			"source": "personal",
 			"url":    "/themes/k/" + key + "/" + entry,
-		}, tk), true
+		}, "/themes/k/"+key+"/", wall), tk), true
 	}
 
 	resolveFamily := func(id string) (map[string]any, bool) {
@@ -687,11 +773,11 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 		if json.Unmarshal(raw, &man) != nil || man.ID != id || man.API != 1 || man.Entry == "" {
 			return nil, false
 		}
-		return withTokens(map[string]any{
+		return withTokens(ownWall(map[string]any{
 			"id":     id,
 			"source": "family",
 			"url":    "/themes/archive/" + acc.ArchiveID + "/" + id + "/" + man.Entry,
-		}, man.Tokens), true
+		}, "/themes/archive/"+acc.ArchiveID+"/"+id+"/", themeWallOnDisk(archThemeDir)), man.Tokens), true
 	}
 
 	resolveBuiltin := func(id string) (map[string]any, bool) {

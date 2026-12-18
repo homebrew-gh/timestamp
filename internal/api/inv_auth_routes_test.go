@@ -209,6 +209,7 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"GET /api/v1/archives/{slug}/view/days/{date}", "view day", invAuthClassRead, invAuthP(invAuthF + "/view/days/2026-12-03"), false},
 	{"GET /api/v1/archives/{slug}/view/calendar/{year}", "view calendar", invAuthClassRead, invAuthP(invAuthF + "/view/calendar/2026"), false},
 	{"GET /api/v1/archives/{slug}/view/people", "view people", invAuthClassRead, invAuthP(invAuthF + "/view/people"), false},
+	{"GET /api/v1/archives/{slug}/view/summary", "view summary", invAuthClassRead, invAuthP(invAuthF + "/view/summary"), false},
 	{"GET /api/v1/archives/{slug}/entries/{id}/proof", "family entry proof", invAuthClassRead, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/entries/" + fx.famEntry + "/proof", nil
 	}, false},
@@ -244,6 +245,15 @@ var invAuthRouteTable = []invAuthRouteRow{
 	}, false},
 	{"POST /api/v1/archives/{slug}/entities/{id}/make-archive-wide", "promote private entity", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/entities/" + fx.privEntity + "/make-archive-wide", nil
+	}, false},
+	{"PATCH /api/v1/archives/{slug}/entities/{id}", "colour private entity", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entities/" + fx.privEntity, map[string]any{"color": "#0e7490"}
+	}, false},
+	{"POST /api/v1/archives/{slug}/entities/{id}/claim", "claim private person", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entities/" + fx.privEntity + "/claim", nil
+	}, false},
+	{"DELETE /api/v1/archives/{slug}/entities/{id}/claim", "unclaim private person", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entities/" + fx.privEntity + "/claim", nil
 	}, false},
 	{"POST /api/v1/archives/{slug}/entity-links/{id}/make-archive-wide", "promote private entity link", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/entity-links/" + fx.privLink + "/make-archive-wide", nil

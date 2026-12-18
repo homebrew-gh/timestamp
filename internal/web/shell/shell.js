@@ -89,11 +89,24 @@
     const changed = !shown || shown.mode !== next.mode || JSON.stringify(shown.tokens) !== JSON.stringify(next.tokens);
     shown = next;
     applyTokens(next.tokens);
-    if (modeSelect) modeSelect.value = currentTheme.mode_pref || "system";
+    showModeMenu(next.mode);
     if (tell && changed && themeFrame.contentWindow) {
       themeFrame.contentWindow.postMessage({ v: 1, event: "tokens", mode: next.mode, tokens: next.tokens }, "*");
     }
   }
+  // The mode menu shows what is on screen: the person's setting when the
+  // theme offers it (or "system"), else the mode shown. Modes the theme
+  // doesn't offer can't be picked (docs/THEME_API_PROPOSALS.md finding 19).
+  function showModeMenu(shownMode) {
+    if (!modeSelect || !currentTheme) return;
+    const modes = currentTheme.modes || {};
+    const pref = currentTheme.mode_pref || "system";
+    for (const opt of modeSelect.options) {
+      opt.disabled = opt.value !== "system" && !modes[opt.value];
+    }
+    modeSelect.value = pref === "system" || modes[pref] ? pref : shownMode;
+  }
+
   if (darkQuery && darkQuery.addEventListener) darkQuery.addEventListener("change", () => applyShown(true));
 
   // Theme API v1 (docs/THEME_API.md): tell the theme its archive changed.
@@ -112,8 +125,37 @@
     shown = null;
     applyShown(false);
     themeFrame.classList.remove("hidden");
-    themeFrame.src = currentTheme.url;
+    showView();
   }
+
+  // The wall (SCHEMA §11.2, "The wall"): the frame shows the theme or its
+  // wall, which wears the same tokens. The Wall button switches and saves it.
+  const wallBtn = document.getElementById("btn-wall");
+  function wallShowing() {
+    return !!(currentTheme && currentTheme.view === "wall" && currentTheme.wall && currentTheme.wall.url);
+  }
+  function showView() {
+    const url = wallShowing() ? currentTheme.wall.url : currentTheme.url;
+    wallBtn.setAttribute("aria-pressed", String(wallShowing()));
+    if (themeFrame.getAttribute("src") !== url) themeFrame.src = url;
+  }
+  // Theme preferences key: the built-in wall keeps its own; a theme's wall
+  // shares the theme's.
+  function prefsKey() {
+    return wallShowing() && currentTheme.wall.source === "builtin" ? "wall" : currentTheme.id;
+  }
+  wallBtn.addEventListener("click", async () => {
+    if (!currentArchive || !currentTheme) return;
+    const next = wallShowing() ? "theme" : "wall";
+    const path = "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences";
+    currentTheme.view = next;
+    showView();
+    try {
+      const prefs = (await api("GET", path)) || {};
+      prefs.view = next;
+      await api("PUT", path, prefs);
+    } catch (_) {} // still switched for this visit
+  });
 
   async function refreshSession() {
     try {
@@ -197,6 +239,21 @@
     modal.showModal();
   }
 
+  // A FuzzyDate from a theme, checked (docs/THEME_API.md §6, FuzzyDate).
+  const FUZZY_PRECISIONS = ["exact", "month", "season", "year", "range", "approx"];
+  function checkFuzzyDate(d) {
+    const ok = d && typeof d === "object" && !Array.isArray(d) &&
+      DAY.test(d.sort) && DAY.test(d.start) && DAY.test(d.end) &&
+      d.start <= d.sort && d.sort <= d.end && FUZZY_PRECISIONS.includes(d.precision) &&
+      (d.label === undefined || d.label === null || (typeof d.label === "string" && d.label.length <= 200));
+    if (!ok) throw new ThemeError("invalid_args", "prefill.date must be YYYY-MM-DD or a FuzzyDate with sort, start <= sort <= end, and a precision");
+  }
+  function fuzzyAbout(d) {
+    const about = { date_sort: d.sort, date_start: d.start, date_end: d.end, precision: d.precision };
+    if (d.label) about.display_label = d.label;
+    return about;
+  }
+
   function runActionModal(args) {
     const kind = args && args.kind;
     return new Promise((resolve) => {
@@ -204,7 +261,7 @@
       if (kind === "new" || kind === "record") {
         // Fields are built inside openModal's build step: openModal clears the
         // form first, so anything added before it would be wiped.
-        let titleIn, bodyIn, visIn, dateIn;
+        let titleIn, bodyIn, visIn, dateIn, fuzzyDate, fuzzyShown;
         let fileIn = null;
         const build = () => {
         const prefill = (args && args.prefill) || {};
@@ -214,8 +271,15 @@
         for (const v of ["private", "family", "public"]) {
           visIn.appendChild(Object.assign(document.createElement("option"), { value: v, textContent: v }));
         }
-        dateIn = addField("Date (YYYY-MM-DD)", Object.assign(document.createElement("input"), {
-          value: /^\d{4}-\d{2}-\d{2}$/.test(prefill.date || "") ? prefill.date
+        // prefill.date is a YYYY-MM-DD day or a FuzzyDate (finding 23). A
+        // fuzzy one shows as its label (or its span) and is saved as it
+        // came, unless the person types a day over it.
+        fuzzyShown = "";
+        fuzzyDate = prefill.date && typeof prefill.date === "object" ? prefill.date : null;
+        if (fuzzyDate) fuzzyShown = fuzzyDate.label || (fuzzyDate.start === fuzzyDate.end ? fuzzyDate.start : fuzzyDate.start + " to " + fuzzyDate.end);
+        dateIn = addField(fuzzyDate ? "Date (as given, or type YYYY-MM-DD)" : "Date (YYYY-MM-DD)", Object.assign(document.createElement("input"), {
+          value: fuzzyDate ? fuzzyShown
+            : DAY.test(prefill.date || "") ? prefill.date
             : new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10), // local date, not UTC
         }));
         if (kind === "record") {
@@ -284,7 +348,7 @@
             visibility: visIn.value,
             title: titleIn.value,
             body: bodyIn.value || null,
-            times: { date_about: { date_sort: dateIn.value } },
+            times: { date_about: fuzzyDate && dateIn.value === fuzzyShown ? fuzzyAbout(fuzzyDate) : { date_sort: dateIn.value } },
             entity_ids: Array.isArray(args.prefill && args.prefill.people) ? args.prefill.people.filter((x) => typeof x === "string") : [],
             media,
           });
@@ -383,7 +447,7 @@
   });
 
   // ---- Theme API v1 (docs/THEME_API.md, SCHEMA §11.2 and §11.5) ----
-  const THEME_OPS = ["capabilities", "session", "timeline", "entry", "day", "calendar", "people", "media", "seal",
+  const THEME_OPS = ["capabilities", "session", "timeline", "summary", "entry", "day", "calendar", "people", "media", "seal",
     "prefs.get", "prefs.set", "action", "open_reader", "open_link"];
   const THEME_EVENTS = ["changed", "tokens"];
   // Links a theme may open: only ones the shell itself handed out.
@@ -423,6 +487,36 @@
 
   const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
+  // The filters timeline and summary share; paging adds order, limit and
+  // cursor. summary takes no other arguments (the schema's args are closed).
+  function filterQuery(args, paging) {
+    const strings = ["scope", "from", "to", "q"].concat(paging ? ["order", "cursor"] : []);
+    const lists = ["people", "owners", "types"];
+    if (!paging) {
+      const known = new Set(["archive", ...strings, ...lists]);
+      const extra = Object.keys(args).find((k) => !known.has(k));
+      if (extra) throw new ThemeError("invalid_args", "summary doesn't take " + extra);
+    }
+    const qs = new URLSearchParams();
+    for (const k of strings) {
+      if (args[k] === undefined) continue;
+      if (typeof args[k] !== "string") throw new ThemeError("invalid_args", k + " must be a string");
+      qs.set(k, args[k]);
+    }
+    for (const k of lists) {
+      if (args[k] === undefined) continue;
+      if (!Array.isArray(args[k]) || args[k].length > 50 || args[k].some((x) => typeof x !== "string" || x === "" || x.includes(","))) {
+        throw new ThemeError("invalid_args", k + " must be an array of up to 50 strings");
+      }
+      if (args[k].length > 0) qs.set(k, args[k].join(","));
+    }
+    if (paging && args.limit !== undefined) {
+      if (!Number.isInteger(args.limit)) throw new ThemeError("invalid_args", "limit must be a whole number");
+      qs.set("limit", String(args.limit));
+    }
+    return qs.toString();
+  }
+
   async function runThemeOp(op, args) {
     switch (op) {
       case "capabilities": {
@@ -442,28 +536,13 @@
             tokens: shown ? shown.tokens : (currentTheme.tokens || {}),
             modes: Object.keys(currentTheme.modes || {}).sort(),
             palette: currentTheme.palette ? { id: currentTheme.palette.id, name: currentTheme.palette.name } : null,
+            view: wallShowing() ? "wall" : "theme",
           },
         };
-      case "timeline": {
-        const qs = new URLSearchParams();
-        for (const k of ["scope", "from", "to", "q", "order", "cursor"]) {
-          if (args[k] === undefined) continue;
-          if (typeof args[k] !== "string") throw new ThemeError("invalid_args", k + " must be a string");
-          qs.set(k, args[k]);
-        }
-        for (const k of ["people", "types"]) {
-          if (args[k] === undefined) continue;
-          if (!Array.isArray(args[k]) || args[k].some((x) => typeof x !== "string" || x.includes(","))) {
-            throw new ThemeError("invalid_args", k + " must be an array of strings");
-          }
-          if (args[k].length > 0) qs.set(k, args[k].join(","));
-        }
-        if (args.limit !== undefined) {
-          if (!Number.isInteger(args.limit)) throw new ThemeError("invalid_args", "limit must be a whole number");
-          qs.set("limit", String(args.limit));
-        }
-        return api("GET", archiveArg(args) + "/view/entries?" + qs.toString());
-      }
+      case "timeline":
+        return api("GET", archiveArg(args) + "/view/entries?" + filterQuery(args, true));
+      case "summary": // SCHEMA §11.6: timeline's filters, without paging or order
+        return api("GET", archiveArg(args) + "/view/summary?" + filterQuery(args, false));
       case "entry":
       case "seal": {
         const id = needString(args, op === "seal" ? "entryId" : "id");
@@ -502,14 +581,14 @@
       case "prefs.get": {
         const allPrefs = await api("GET", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences");
         const themesMap = (allPrefs && allPrefs.themes) || {};
-        return { value: themesMap[currentTheme.id] || {} };
+        return { value: themesMap[prefsKey()] || {} };
       }
       case "prefs.set": {
         if (!("value" in args)) throw new ThemeError("invalid_args", "value is required");
         if (JSON.stringify(args.value).length > 65536) throw new ThemeError("too_large", "theme preferences exceed 64 KiB");
         const allPrefs = await api("GET", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences");
         if (!allPrefs.themes || typeof allPrefs.themes !== "object") allPrefs.themes = {};
-        allPrefs.themes[currentTheme.id] = args.value;
+        allPrefs.themes[prefsKey()] = args.value;
         await api("PUT", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences", allPrefs);
         return { ok: true };
       }
@@ -518,6 +597,8 @@
         if (!kinds.includes(args.kind)) throw new ThemeError("invalid_args", "unknown action kind");
         if (["edit", "share", "delete", "correct_transcript"].includes(args.kind)) needString(args, "entryId");
         if (args.kind === "correct_transcript") needString(args, "mediaId");
+        const pre = args.prefill;
+        if (pre && typeof pre === "object" && pre.date && typeof pre.date === "object") checkFuzzyDate(pre.date);
         return runActionModal(args);
       }
       case "open_reader": {
@@ -761,10 +842,35 @@
         currentTheme.mode_pref = value;
         applyShown(true);
       } catch (_) {
-        modeSelect.value = currentTheme.mode_pref || "system";
+        showModeMenu(shown ? shown.mode : "light");
       }
     });
   }
+
+  // Phone top bar (docs/THEME_API_PROPOSALS.md finding 15): below 600 px
+  // the controls sit behind the menu button and open over the theme.
+  const menuBtn = document.getElementById("btn-menu");
+  const topbarMenu = document.getElementById("topbar-menu");
+  function setMenuOpen(open) {
+    topbarMenu.classList.toggle("open", open);
+    menuBtn.setAttribute("aria-expanded", String(open));
+  }
+  menuBtn.addEventListener("click", () => setMenuOpen(!topbarMenu.classList.contains("open")));
+  // Choosing something closes it; so do Escape and a tap outside it.
+  topbarMenu.addEventListener("click", (ev) => {
+    if (ev.target.closest("button, a")) setMenuOpen(false);
+  });
+  topbarMenu.addEventListener("change", () => setMenuOpen(false));
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && topbarMenu.classList.contains("open")) {
+      setMenuOpen(false);
+      menuBtn.focus();
+    }
+  });
+  document.addEventListener("click", (ev) => {
+    if (topbarMenu.classList.contains("open") && !ev.target.closest(".topbar")) setMenuOpen(false);
+  });
+  window.addEventListener("blur", () => setMenuOpen(false)); // a tap in the theme frame
 
   refreshSession();
 })();

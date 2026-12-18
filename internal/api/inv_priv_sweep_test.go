@@ -322,6 +322,18 @@ func invPrivSweepRoutes() []invPrivRoute {
 			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
 				return e.rawIn(c.slug, "POST", "/entities/"+p+"/make-archive-wide", c.tok, nil)
 			}},
+		{name: "PATCH entities/{id} color", keys: []string{"PATCH " + invPrivA + "/entities/{id}"}, kinds: entity, finding: refFind,
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "PATCH", "/entities/"+p, c.tok, map[string]any{"color": "#0e7490"})
+			}},
+		{name: "POST entities/{id}/claim", keys: []string{"POST " + invPrivA + "/entities/{id}/claim"}, kinds: entity, finding: refFind,
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "POST", "/entities/"+p+"/claim", c.tok, nil)
+			}},
+		{name: "DELETE entities/{id}/claim", keys: []string{"DELETE " + invPrivA + "/entities/{id}/claim"}, kinds: entity, finding: refFind,
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "DELETE", "/entities/"+p+"/claim", c.tok, nil)
+			}},
 
 		// ---- entity links (rule 11: promotion moves only the record promoted) ----
 		{name: "POST entity-links/{id}/make-archive-wide", keys: []string{"POST " + invPrivA + "/entity-links/{id}/make-archive-wide"}, kinds: link, finding: invPrivFixed("R4-P3"),
@@ -380,6 +392,7 @@ var invPrivReadRouteKeys = []string{
 	"GET " + invPrivA + "/view/days/{date}",
 	"GET " + invPrivA + "/view/calendar/{year}",
 	"GET " + invPrivA + "/view/people",
+	"GET " + invPrivA + "/view/summary",
 }
 
 // invPrivSpecRoutesPending: routes SCHEMA §8 specifies that the sweep already

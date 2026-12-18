@@ -9,12 +9,10 @@
 ## Protected Files & Testing Discipline
 - Never weaken, skip, or delete `INVARIANTS.md`, `PHASE*_REVIEW.md`, `internal/drills/*`, or `inv_*_test.go` to make tests pass. Only change a rule and its invariant test together when explicitly authorized.
 - **Test first:** write a failing test before implementing a fix or feature, then verify it passes. Test the whole class of bug and sibling code paths (not only one reproducer), include coverage guards so tests cannot pass vacuously, and keep regression tests in the repo.
-- Run these checks before committing and report exact pass/fail results honestly:
-  - `gofmt -l internal/ cmd/` (must produce no output)
-  - `go vet ./...` and `go vet -tags drills ./...`
-  - `go test -count=1 ./...`
-  - `go test -race -count=1 -timeout 20m ./...` (the race detector slows the api package to about 10.5 minutes, over Go's 10-minute default)
-  - `go test -tags drills ./internal/drills ./internal/api -timeout 60m` (whenever touching storage, auth, migrations, or invariants)
+- Checks are tiered, so small changes iterate quickly (Sam, 18 Dec 2026). Report exact pass/fail results honestly at every tier:
+  - **While working**, after each change: `gofmt -l internal/ cmd/` (no output), `go vet ./...`, and `go test -count=1` for the packages you touched (for example `go test -count=1 ./internal/themekit`), with `-run` to narrow it while iterating.
+  - **Once before each commit:** `go vet -tags drills ./...`, the full suite `go test -count=1 ./...`, and the race run `go test -race -count=1 -timeout 20m ./...` (the race detector slows the api package to about 10.5 minutes, over Go's 10-minute default).
+  - **Drills** only when a change touches storage, auth, backups, migrations or invariants: `go test -tags drills ./internal/drills ./internal/api -timeout 60m`, once before that commit.
 
 ## Core Storage, Concurrency & Migration Invariants
 - **Disk (`archives/`) is canonical; SQLite is a disposable index.** Never regenerate disk files from SQLite. Live database state must always equal a fresh `reindex` (`live == rebuilt`).

@@ -1,0 +1,31 @@
+{
+  "id": "chamber",
+  "name": "Chamber",
+  "version": "0.1.0",
+  "api": 1,
+  "entry": "index.html",
+  "description": "A bright archive room where your memories hang as glass panels on a slowly turning circular wall. Spin it, stop it, step up to a panel to read, listen and see the world that day. Dark mode turns the lights down.",
+  "tokens": {
+    "mode": "light",
+    "color.bg": "#eef5f7",
+    "color.surface": "#ffffff",
+    "color.text": "#12232a",
+    "color.muted": "#4c616a",
+    "color.accent": "#0e7490",
+    "color.on_accent": "#ffffff",
+    "color.danger": "#b42318",
+    "font.body": "'Inter', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif",
+    "font.heading": "'Space Grotesk', 'Inter', 'Segoe UI', system-ui, sans-serif",
+    "radius": 12,
+    "space": 10,
+    "dark": {
+      "color.bg": "#050d12",
+      "color.surface": "#0b1a22",
+      "color.text": "#e2f5f9",
+      "color.muted": "#93b3be",
+      "color.accent": "#22d3ee",
+      "color.on_accent": "#03141a",
+      "color.danger": "#ff8a80"
+    }
+  }
+}

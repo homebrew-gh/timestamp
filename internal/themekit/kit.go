@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/homebrew-gh/timestamp/internal/api"
@@ -31,7 +32,14 @@ import (
 	"github.com/homebrew-gh/timestamp/internal/db"
 )
 
-// Datasets the kit can seed. "family" is the built-in demo family.
+// DefaultListen is where `timestamp theme serve` listens unless told
+// otherwise. When it is busy, serve moves on to the next free port.
+const DefaultListen = "127.0.0.1:18480"
+
+var errPortInUse = errors.New("address in use")
+
+// Datasets the kit can seed. "family" is the built-in demo family. Every
+// dataset's archive has the slug "family" and a title that names the dataset.
 var Datasets = []string{"empty", "one", "family", "large", "odd"}
 
 // DemoUser and DemoPassword sign in to every kit instance. The instance only
@@ -91,6 +99,9 @@ func Start(ctx context.Context, listen, dataset string) (*Instance, error) {
 
 	ln, err := net.Listen("tcp", listen)
 	if err != nil {
+		if errors.Is(err, syscall.EADDRINUSE) {
+			err = fmt.Errorf("%s is already in use (another theme kit may be running there): stop it, or pass --listen 127.0.0.1:<another port>: %w", listen, errPortInUse)
+		}
 		return fail(err)
 	}
 	in.URL = "http://" + ln.Addr().String()
@@ -106,7 +117,7 @@ func Start(ctx context.Context, listen, dataset string) (*Instance, error) {
 		return fail(err)
 	}
 	in.token = sess.Token
-	if in.archID, err = in.api.CreateArchive(ctx, "family", "The Demo Family", "family", true, sess.User.ID, sess.User.Username); err != nil {
+	if in.archID, err = in.api.CreateArchive(ctx, "family", "Demo: "+dataset+" dataset", "family", true, sess.User.ID, sess.User.Username); err != nil {
 		return fail(err)
 	}
 	if err := in.seed(ctx); err != nil {

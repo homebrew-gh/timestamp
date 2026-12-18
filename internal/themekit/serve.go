@@ -3,10 +3,13 @@ package themekit
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"path/filepath"
+	"strconv"
 	"time"
 )
 
@@ -14,6 +17,12 @@ import (
 // plain) installed until ctx ends. It re-installs it whenever a file
 // changes, so the person (or their agent) only has to reload the browser.
 func Serve(ctx context.Context, folder, listen, dataset string, out io.Writer) error {
+	return serveOn(ctx, folder, listen, listen == DefaultListen, dataset, out)
+}
+
+// serveOn is Serve; with auto set, a busy port moves on to the next free one
+// (up to 20 further), saying so.
+func serveOn(ctx context.Context, folder, listen string, auto bool, dataset string, out io.Writer) error {
 	if problems, warnings := Validate(folder); len(problems) > 0 {
 		for _, p := range problems {
 			fmt.Fprintln(out, "problem:", p)
@@ -25,6 +34,16 @@ func Serve(ctx context.Context, folder, listen, dataset string, out io.Writer) e
 		}
 	}
 	in, err := Start(ctx, listen, dataset)
+	if err != nil && auto && errors.Is(err, errPortInUse) {
+		host, portStr, _ := net.SplitHostPort(listen)
+		port, _ := strconv.Atoi(portStr)
+		for i := 1; i <= 20 && err != nil && errors.Is(err, errPortInUse); i++ {
+			next := net.JoinHostPort(host, strconv.Itoa(port+i))
+			if in, err = Start(ctx, next, dataset); err == nil {
+				fmt.Fprintf(out, "%s is in use; using %s instead.\n", listen, next)
+			}
+		}
+	}
 	if err != nil {
 		return err
 	}

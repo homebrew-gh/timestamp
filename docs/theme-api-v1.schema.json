@@ -158,7 +158,8 @@
         "short_name",
         "birth",
         "death",
-        "shared"
+        "shared",
+        "color"
       ],
       "properties": {
         "id": {
@@ -205,6 +206,14 @@
         "shared": {
           "type": "boolean",
           "description": "true for archive-wide records, false for the person's own private ones."
+        },
+        "color": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^#[0-9a-f]{6}$",
+          "description": "The colour chosen for this person, lowercase #rrggbb, or null (SCHEMA §11.6)."
         }
       }
     },
@@ -494,6 +503,7 @@
         "recorded_utc",
         "visibility",
         "owner",
+        "author",
         "mine",
         "people",
         "tags",
@@ -534,7 +544,8 @@
           "type": "object",
           "required": [
             "username",
-            "display_name"
+            "display_name",
+            "person_id"
           ],
           "properties": {
             "username": {
@@ -542,8 +553,22 @@
             },
             "display_name": {
               "type": "string"
+            },
+            "person_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "The person record linked to the owner's account, when the caller can see it (SCHEMA §11.6)."
             }
           }
+        },
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The person whose memory this is (the entry's author), when the caller can see that person. Null for encrypted entries."
         },
         "mine": {
           "type": "boolean"
@@ -1185,6 +1210,13 @@
                   }
                 ],
                 "description": "The colour-only palette the person laid over this theme, if any. Its colours are already in tokens."
+              },
+              "view": {
+                "enum": [
+                  "theme",
+                  "wall"
+                ],
+                "description": "Which page the frame is showing: the theme itself, or the wall (the built-in feed, or the theme's own wall page)."
               }
             }
           }
@@ -1216,6 +1248,15 @@
           "q": {
             "type": "string",
             "maxLength": 200
+          },
+          "owners": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "maxItems": 50,
+            "description": "Usernames; an entry matches when its owner is any of them (SCHEMA §11.6)."
           },
           "people": {
             "type": "array",
@@ -1371,6 +1412,129 @@
               "properties": {
                 "date": {
                   "$ref": "#/$defs/Day"
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "summary": {
+      "description": "Counts for the entries timeline would list with the same filters (SCHEMA §11.6).",
+      "args": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "archive": {
+            "$ref": "#/$defs/ArchiveArg"
+          },
+          "scope": {
+            "enum": [
+              "all",
+              "mine",
+              "family"
+            ],
+            "default": "all"
+          },
+          "from": {
+            "$ref": "#/$defs/Day"
+          },
+          "to": {
+            "$ref": "#/$defs/Day"
+          },
+          "q": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "maxItems": 50
+          },
+          "owners": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "maxItems": 50
+          },
+          "types": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/EntryType"
+            }
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "total",
+          "years",
+          "people",
+          "types"
+        ],
+        "properties": {
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "years": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "year",
+                "count"
+              ],
+              "properties": {
+                "year": {
+                  "type": "integer"
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "count"
+              ],
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/Id"
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          },
+          "types": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "type",
+                "count"
+              ],
+              "properties": {
+                "type": {
+                  "type": "string"
                 },
                 "count": {
                   "type": "integer",
@@ -1542,7 +1706,15 @@
             "description": "Only for record and new. The person can change everything before saving.",
             "properties": {
               "date": {
-                "$ref": "#/$defs/Day"
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/Day"
+                  },
+                  {
+                    "$ref": "#/$defs/FuzzyDate"
+                  }
+                ],
+                "description": "A day, or a FuzzyDate (start <= sort <= end, all present) that is saved as given unless the person types a day over it."
               },
               "people": {
                 "type": "array",

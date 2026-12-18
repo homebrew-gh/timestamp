@@ -252,6 +252,60 @@ type EntityManifest struct {
 	CreatedByUsername *string        `json:"created_by_username"`
 	DraftedBy         *string        `json:"drafted_by"`
 	CreatedUTC        string         `json:"created_utc"`
+	// Color is the person's colour (SCHEMA §11.6). Omitted when the file has none.
+	Color *EntityColor `json:"color,omitempty"`
+}
+
+// EntityColor keeps an entity's "color" exactly as it was found on disk, so a
+// value TimeStamp doesn't understand never makes entities.json unreadable and
+// is written back byte-for-byte (rule 4). Hex says what the index stores.
+type EntityColor struct{ raw json.RawMessage }
+
+// NewEntityColor returns the colour for a validated lowercase "#rrggbb".
+func NewEntityColor(hex string) *EntityColor {
+	b, _ := json.Marshal(hex)
+	return &EntityColor{raw: b}
+}
+
+func (c EntityColor) MarshalJSON() ([]byte, error) {
+	if len(c.raw) == 0 {
+		return []byte("null"), nil
+	}
+	return c.raw, nil
+}
+
+func (c *EntityColor) UnmarshalJSON(b []byte) error {
+	c.raw = append(json.RawMessage(nil), b...)
+	return nil
+}
+
+// Hex is the lowercased colour when the stored value is a "#rrggbb" string, else nil.
+func (c *EntityColor) Hex() *string {
+	if c == nil || len(c.raw) == 0 {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(c.raw, &s); err != nil {
+		return nil
+	}
+	h, ok := NormalizeEntityColor(s)
+	if !ok {
+		return nil
+	}
+	return &h
+}
+
+// NormalizeEntityColor accepts "#rrggbb" in either case and returns it lowercase.
+func NormalizeEntityColor(s string) (string, bool) {
+	if len(s) != 7 || s[0] != '#' {
+		return "", false
+	}
+	for _, r := range s[1:] {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+			return "", false
+		}
+	}
+	return strings.ToLower(s), true
 }
 
 type EntityLinkManifest struct {

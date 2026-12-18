@@ -504,6 +504,7 @@ CREATE TABLE entities (
   created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,   -- on disk: created_by_username
   drafted_by TEXT,                               -- NULL, 'agent:<label>' or 'importer:<name>' (§2)
   created_utc TEXT NOT NULL,
+  color TEXT,                                    -- migration 0008: '#rrggbb' lowercase, or NULL (§11.6)
   CHECK (visibility = 'archive' OR owner_user_id IS NOT NULL)
 );
 
@@ -1556,7 +1557,10 @@ Sam's model (2026-12-15) is "personalization on top of a common backend". Everyo
 ```
 Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self'; connect-src 'none'; form-action 'none'; frame-ancestors 'self'; base-uri 'none'
 X-Content-Type-Options: nosniff
+Access-Control-Allow-Origin: *
 ```
+
+`Access-Control-Allow-Origin: *` (added 17 Dec 2026) is there because the frame's origin is `null`, and browsers fetch module scripts and `@font-face` files in CORS mode; without it neither loads. It never comes with `Access-Control-Allow-Credentials`, so it lets no page read anything with the person's cookies, and theme files are already served by unguessable path, not by session. Nothing outside `/themes/` carries it.
 
 So a theme has an opaque origin. It sends no cookies, cannot call `/api/v1` or any other host, cannot submit forms or navigate the top page, and cannot leak what it is shown. The shell answers only `postMessage`s whose `source` is the theme frame. Media reaches the theme as `Blob`s, which it turns into its own object URLs.
 
@@ -1597,7 +1601,7 @@ So a theme has an opaque origin. It sends no cookies, cannot call `/api/v1` or a
   - **Listing and removal:** `GET /api/v1/me/themes` lists only the caller's own themes, with their URLs. `DELETE /api/v1/me/themes/{id}` removes one.
   - **Who can load one:** only the person who can list it. A guessed key is as good as a missing one: `404`, the same as any unknown path.
 - **Family:** `themes/archive/{archive_id}/{theme_id}/`, which any member can pick. A personal theme becomes a family theme only when an archive admin approves it. The routes for submitting and approving are specified with milestone M7b. Until then, family themes are only the built-ins.
-- **Every** `/themes/...` response, including a `404`, carries the sandbox CSP and `nosniff`. Paths are checked with `SafeJoinInside`. `%2e%2e`, `..` and backslashes never escape the theme folder.
+- **Every** `/themes/...` response, including a `404`, carries the sandbox CSP, `nosniff` and `Access-Control-Allow-Origin: *`. Paths are checked with `SafeJoinInside`. `%2e%2e`, `..` and backslashes never escape the theme folder.
 
 **Choosing a theme.**
 
@@ -1611,6 +1615,17 @@ So a theme has an opaque origin. It sends no cookies, cannot call `/api/v1` or a
   - It also carries `modes`, an object with a full checked token set for each mode the theme offers (`light`, `dark` or both), and `mode_pref`, the person's `mode` setting (`light`, `dark` or `system`). `tokens` stays the base set. Both `tokens` and `modes` already have any palette applied, and `palette` is `{id, name, source}` for the palette applied, or `null`.
   - The shell shows the set for `mode_pref` when the theme offers it, uses the device's `prefers-color-scheme` for `system`, and otherwise the theme's only mode. Whenever the set shown changes (the person switches, or the device does under `system`), it restyles its own screens and sends the theme `{v: 1, event: "tokens", mode, tokens}`. Theme API `session.theme` carries the current `mode` and `tokens` and the list of `modes` offered (`docs/THEME_API.md`).
 - The fallback reader never depends on any theme.
+
+**The wall (a standard feed in every theme's style).** Sam (17 Dec 2026): every theme, however unusual, gets a plain social-style feed as well, one click away, built in so a person isn't handed too much at once, and editable later.
+
+- **Built-in theme `wall`**, embedded like `plain` and served at `/themes/builtin/wall/{path}` under the same sandbox. It is a feed, newest first, of the entries the person can see, with paging, people, photos and audio. It uses only Theme API v1 ops, so it is also the reference for anyone writing their own.
+- **A theme may bring its own wall:** `theme.json` may hold `"wall": "<path>"`, an `.html` file in the package. A `wall` that isn't a string naming such a file is `400 {"error":"invalid theme"}` at upload, and nothing changes.
+- **`GET /api/v1/archives/{slug}/theme`** also carries:
+  - `wall`: `{url, source}`. When the effective theme names a wall, `url` is that file's URL beside the theme's own (same serve key or folder) and `source` is `"theme"`. Otherwise `url` is `/themes/builtin/wall/index.html` and `source` is `"builtin"`.
+  - `view`: `"wall"` when `user_preferences.prefs_json.view` is `"wall"`, else `"theme"`. It is written through the existing `PUT .../preferences`, like `mode`.
+  - `tokens`, `modes` and `palette` are unchanged: the wall wears the effective theme's checked tokens and the person's palette, so it always matches.
+- **The shell** shows a Wall button in the top bar (`aria-pressed` while the wall shows). Pressing it switches the frame between the theme's `url` and `wall.url` and saves `view`. Theme API `session.theme.view` says which is showing. In the wall, `prefs.get`/`prefs.set` use the key `wall` for the built-in wall and the theme's own id for a theme's wall.
+- **Editing it:** a person or their agent copies the built-in wall (it is `internal/web/themes/wall/` in the source), changes it, and either uploads it as a theme of its own or adds it to a theme as its `wall`.
 
 **Fallback reader routes.**
 
@@ -1700,4 +1715,33 @@ The ordinary routes return the server's own records (`entry.json`, `entry.state.
 - **Transcript origin** in `Entry.media[].transcript.origin`: `corrected` when the current `entry.json` has a `transcript_corrections` item for that media, else `supplied` when the model starts `client:` (§11.1), else `server` when a transcript exists, else `null`.
 - **`can`.** `Entry.can` and `capabilities.can` say what the action screens will allow (§2, Who can edit), so a theme can hide what would be refused. They are a convenience: the write routes still decide. `edit`, `share` and `delete` need the caller to own the entry and the `write` scope, and `edit` and `share` also need an unencrypted, writable entry; `share` needs a `private` or `after_death` entry. `correct_transcript` needs `write`, an unencrypted writable entry with audio or video, and the owner or an archive `owner`/`contributor`. Archive-wide, `record` and `new` need `write` and the `owner` or `contributor` role.
 - **Features.** `transcription` is true when `TRANSCRIBE_URL` is set; `world_context` is the archive's `world_context_enabled`; `sealing` is true.
+
+### 11.6 Theme API additions: people, owners and counts
+
+Gaps found building the `chamber` theme (`docs/THEME_API_PROPOSALS.md`, findings 21, 22 and 24). Everything here only adds fields and routes; nothing existing changes shape.
+
+**A person's colour (finding 21).**
+- An entity in `entities.json` (archive-wide or `private/<username>/entities.json`) may carry `"color"`: a `#rrggbb` hex string. TimeStamp writes it lowercase. Absent and `null` both mean "no colour".
+- The index keeps it in `entities.color` (migration `0008`, a plain `ALTER TABLE … ADD COLUMN` inside goose's transaction). Reindex stores the lowercased value when it matches `#rrggbb` in either case; anything else (another string, a number, an object) indexes as `NULL` with a reindex warning, and the file is left exactly as it is (rule 4: the value is kept byte-for-byte on every later rewrite of that file).
+- `POST .../entities` accepts `"color"`. `PATCH /api/v1/archives/{slug}/entities/{id}` with `{"color": "#rrggbb" | null}` changes it; any other key, or a malformed colour, answers `400 {"error":"…"}` before anything is written. Who: the `write` scope, and for an archive-wide entity the archive role `owner` or `contributor`, for a private one its owner. Another person's private entity, or a missing one, answers `404 {"error":"not found"}` (rule 8); a `reader` gets `403`. The change rewrites only that entity's file, under `LockArchive`, keeping unknown fields (rule 4), then updates the index row; if the index update fails, that one entity's file change is undone. `200 {"id", "color"}`.
+- `Person` (`GET .../view/people`) gains `color`: the indexed value or `null`.
+
+**Who an entry belongs to and whose memory it is (finding 22).**
+- `EntrySummary.owner` gains `person_id`: the person entity (`kind = 'person'`) whose `linked_user_id` is the entry's owner and which the caller can see (archive-wide, or the caller's own private one when the credential allows `private`). With several, archive-wide comes first, then the earliest `created_utc`, then the smallest `id`. Otherwise `null`.
+- `EntrySummary` gains `author`: the entry's `author_entity_id` when the caller can see that entity, else `null`. It is `null` for encrypted entries, whose envelope stays as §11.5 lists it.
+- **"This is me."** `POST /api/v1/archives/{slug}/entities/{id}/claim` (no body) links the caller's account to a person, so the caller becomes that person's `owner.person_id`. It writes `"linked_username": "<caller's username>"` on that entity in its `entities.json` and sets the index's `linked_user_id`. Rules (approved by Sam, 18 Dec 2026):
+  - Only yourself: the route always links the caller; there is no way to link someone else.
+  - The entity must be one the caller can see (archive-wide, or the caller's own private one); otherwise `404 {"error":"not found"}`, identical to a missing one (rule 8). It must be `kind: "person"`, else `400`.
+  - Any archive role may claim, readers included: the link is about the caller, not the archive's content. The credential needs the `write` scope.
+  - One person per archive: if the caller is already linked to a different person they can see in this archive, `409 {"error":"conflict: …"}`. A link on someone else's private record is not visible to the caller and neither blocks nor is revealed.
+  - If the entity is already linked to a different username, `409`; claiming a person already linked to the caller is `200` with no write.
+  - `200 {"id", "linked_username"}`.
+- `DELETE /api/v1/archives/{slug}/entities/{id}/claim` removes the link (writes `"linked_username": null`). Who: the linked user themself, or the archive `owner` for an archive-wide entity. Anyone else who can see the entity gets `403`; one who can't gets the missing `404`. Undoing a person with no link is `200` with no write. `200 {"id", "linked_username": null}`.
+- Both take `LockArchive` and check the rules under it, rewrite only that entity's file keeping unknown fields (rule 4), then update the index; if the index update fails, the file change is undone. A later option (not built): a claim that waits for the archive owner's approval.
+- `GET .../view/entries` and `GET .../view/summary` take `owners`: a comma-separated list of up to 50 usernames; an entry matches when its owner is **any** of them. More than 50 answers `400 {"error":"invalid filter"}`. An unknown username matches nothing.
+
+**Counts (finding 24).**
+- `GET /api/v1/archives/{slug}/view/summary?scope&from&to&q&people&owners&types` answers `{ total, years: [{year, count}], people: [{id, count}], types: [{type, count}] }` for the entries `GET .../view/entries` would list with the same filters (same visibility, same `400`s; `order`, `limit` and `cursor` are ignored).
+- `total` counts every matching entry. `years` groups them by the year of `date_sort` (an integer), oldest first. `types` lists each `type` with at least one entry, in the order `text`, `audio`, `video`, `photo`, then any other alphabetically. `people` counts, for each person the caller can see (as `EntrySummary.people`), the matching unencrypted entries that mention them; most entries first, then name, then `id`; people with no matching entry are left out.
+- Theme op `summary` (shell forwarding, §11.2) and the `owners` argument of `timeline` are added to the theme API by the shell.
 

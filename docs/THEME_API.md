@@ -42,9 +42,8 @@ The shell loads the theme's entry file in `<iframe sandbox="allow-scripts">`, wi
 
 | You can | You can't (and what to do instead) |
 |---|---|
-| Run your own classic scripts and styles from the theme folder | Load scripts, styles or fonts from a CDN. Put scripts and styles in the theme folder. |
-| Use fonts installed on the person's device, through CSS font stacks | Load font files, from the theme folder or as `data:` URLs (see the note below the table). |
-|  | Use `<script type="module">` or `import`. The frame's origin is `null`, so module scripts are blocked. Use classic `<script src>` files; the helper in section 4 is written that way. |
+| Run your own scripts (classic or `<script type="module">` with `import`), styles and fonts from the theme folder | Load scripts, styles or fonts from a CDN. Put them in the theme folder. |
+| Use font files in the theme folder with `@font-face`, or fonts installed on the person's device | Use `data:` URLs for fonts; the content policy (`font-src 'self'`) blocks them. Put the font file in the folder. |
 | Use inline `style` attributes and `<style>` blocks | Use inline `<script>`. Put scripts in `.js` files. |
 | Show images from the folder, `blob:` and `data:` URLs | Use `fetch`, `XMLHttpRequest`, `WebSocket` or `EventSource`. Use the calls in section 5. |
 | Play media from `blob:` URLs | Use `localStorage`, `sessionStorage`, `indexedDB` or cookies; they throw. Use `prefs.get` / `prefs.set`. |
@@ -53,9 +52,9 @@ The shell loads the theme's entry file in `<iframe sandbox="allow-scripts">`, wi
 |  | Use `<form>`, even with a script that cancels submission: without `allow-forms` the `submit` event never fires. Listen for Enter on the input instead. |
 |  | Call `focus()` before the person has clicked or tapped inside the theme; it is a permissions-policy violation and `theme check` fails it. Keyboard shortcuts work once the person has clicked into the theme. |
 
-**Why fonts and modules fail.** The frame has no origin of its own (`sandbox` without `allow-same-origin`), so the browser fetches fonts and module scripts in CORS mode, and theme files are served without CORS headers; `data:` fonts are blocked by the content policy (`font-src 'self'`). This may be relaxed later; until `capabilities` says otherwise, use device font stacks such as `"Fira Sans Condensed", "Roboto Condensed", system-ui, sans-serif`.
+**Modules and fonts.** The frame has no origin of its own (`sandbox` without `allow-same-origin`), so the browser fetches fonts and module scripts in CORS mode. Theme files are served with `Access-Control-Allow-Origin: *` for this reason, so both load from the theme folder. Servers before 17 Dec 2026 didn't send that header; on those, use classic scripts and device font stacks.
 
-The theme fills the whole window under the shell's thin top bar. It should work from 360 px wide (a phone) upward.
+The theme fills the whole window under the shell's thin top bar. On screens under 600 px wide the bar is one row, with its controls behind a Menu button that opens over the theme. It should work from 360 px wide (a phone) upward.
 
 ## 4. Talking to the shell
 
@@ -76,7 +75,7 @@ parent.postMessage({ v: 1, id: "7", op: "timeline", args: { limit: 50 } }, "*");
 - `args` may be left out when an op takes none.
 - The shell also sends **events**, which have `event` and no `id`: `{ v: 1, event: "changed", archive: "family" }`.
 
-A complete helper, which you can copy into any theme. It is a classic script (no `export`), because module scripts don't load in the theme frame (section 3); put it at the top of your `app.js`, or in its own file loaded with `<script src>` before it.
+A complete helper, which you can copy into any theme. It is a classic script (no `export`), so it works on every server; put it at the top of your `app.js`, or in its own file loaded with `<script src>` before it. If you use modules, add `export` to what you need.
 
 ```js
 const pending = new Map(); let next = 1;
@@ -121,8 +120,9 @@ Exact argument and result shapes are in [`theme-api-v1.schema.json`](theme-api-v
 | Op | Args | Returns |
 |---|---|---|
 | `capabilities` | none | What this server offers: API version, ops, events, limits, features, and what this person may do here. |
-| `session` | none | The person (`username`, `display_name`), their archives, the current archive, and `theme`: its id, the `mode` shown now (`light` or `dark`), the `tokens` shown now, the `modes` it offers, and the `palette` the person laid over it (or `null`). |
-| `timeline` | `archive?, scope?, from?, to?, q?, people?, types?, order?, limit?, cursor?` | `{ entries: EntrySummary[], next_cursor }` |
+| `session` | none | The person (`username`, `display_name`), their archives, the current archive, and `theme`: its id, the `mode` shown now (`light` or `dark`), the `tokens` shown now, the `modes` it offers, the `palette` the person laid over it (or `null`), and `view`: `theme`, or `wall` when the wall is showing (section 7). |
+| `timeline` | `archive?, scope?, from?, to?, q?, people?, owners?, types?, order?, limit?, cursor?` | `{ entries: EntrySummary[], next_cursor }` |
+| `summary` | `archive?, scope?, from?, to?, q?, people?, owners?, types?` | `{ total, years: [{year, count}], people: [{id, count}], types: [{type, count}] }` for the entries `timeline` would list with the same filters. Use it for "12 of 340", a year strip or person chips without paging through everything. |
 | `entry` | `archive?, id` | `Entry`: an `EntrySummary` plus the full text, media details, transcripts, seal, revisions, world pins and that day's world. |
 | `day` | `archive?, date` | `{ date, world: WorldItem[], entries: EntrySummary[] }` |
 | `calendar` | `archive?, year` | `{ year, days: [{ date, count }] }`, for heat maps and year walls. Days with no entries are left out. |
@@ -141,6 +141,7 @@ Exact argument and result shapes are in [`theme-api-v1.schema.json`](theme-api-v
 - `from`, `to`: `YYYY-MM-DD`, inclusive, compared with each entry's `date.sort`.
 - `q`: full-text search over titles, text, captions and transcripts.
 - `people`: an array of up to 50 `Person` ids; an entry matches if it mentions **any** of them.
+- `owners`: an array of up to 50 usernames; an entry matches if **any** of them owns it ("memories by Elena", where `people` is "memories about Elena"). An unknown username matches nothing.
 - `types`: an array of `text`, `audio`, `video`, `photo`.
 - `order`: `newest` (default) or `oldest`.
 - `limit`: 1–200, default 200.
@@ -157,7 +158,7 @@ Exact argument and result shapes are in [`theme-api-v1.schema.json`](theme-api-v
 | `delete` | `entryId` | The delete screen with its confirmation. |
 | `correct_transcript` | `entryId`, `mediaId` | The transcript editor. |
 
-`prefill` may carry `{ date: "YYYY-MM-DD", people: [id…], title }` for `record` and `new`, so a theme can open "add a memory for this day" or "for Grandma" (or "for the launch team"). The person can still change everything before saving.
+`prefill` may carry `{ date, people: [id…], title }` for `record` and `new`, so a theme can open "add a memory for this day" or "for Grandma" (or "for the launch team"). `date` is `"YYYY-MM-DD"` or a `FuzzyDate` (section 6) with `sort`, `start` and `end` all set and `start <= sort <= end`; a fuzzy one shows as its label and is saved as given, so "Summers in the 70s" stays a range. A malformed one is `invalid_args`. The person can still change everything before saving.
 
 Check `capabilities.can` (archive-wide) and `entry.can` (per entry) before showing a button. Asking anyway is harmless: the shell answers `forbidden`.
 
@@ -196,7 +197,8 @@ Memories often have vague dates ("summer 1969", "the early 50s"). Every date in 
   "date": { "sort": "1969-07-20", "start": "1969-07-20", "end": "1969-07-20", "precision": "exact", "label": null },
   "recorded_utc": "2026-03-03T19:42:10Z",
   "visibility": "family",
-  "owner": { "username": "sam", "display_name": "Sam" },
+  "owner": { "username": "sam", "display_name": "Sam", "person_id": "0195a8a1-…12" },
+  "author": "0195a8a1-…10",
   "mine": true,
   "people": ["0195a8a1-…10", "0195a8a1-…11"],
   "tags": ["apollo-11"],
@@ -218,6 +220,8 @@ Memories often have vague dates ("summer 1969", "the early 50s"). Every date in 
 - `media[].kind`: `audio`, `video`, `photo` or `file`. `transcript` is `none`, `pending`, `ready` or `failed`.
 - `seal`: `none`, `pending` (stamped, waiting for a Bitcoin block), `verified` or `failed`.
 - `filed_by_agent` is `true` only for the owner, for entries their agent filed. Everyone else sees `false`.
+- `owner.person_id` is the `Person` record linked to the owner's account, when there is one you can see, else `null`. Use it to put the owner's colour or name from `people` beside the entry. A member sets it by marking a person as "this is me" (`SCHEMA.md` §11.6).
+- `author` is the `Person` whose memory this is (Grandpa telling a story that Sam recorded), or `null`. The owner is who filed it; the author is whose voice or words it holds.
 
 ### `Entry`
 
@@ -265,11 +269,12 @@ A sealed entry is provably unchanged since that Bitcoin block. Show it however y
 ```json
 {
   "id": "0195a8a1-…10", "kind": "person", "name": "Arthur Cornwell", "short_name": "Grandpa Arthur",
-  "birth": { "…FuzzyDate…": "" }, "death": null, "shared": true
+  "birth": { "…FuzzyDate…": "" }, "death": null, "shared": true, "color": "#0e7490"
 }
 ```
 
 - `kind`: `person`, `place`, `organization` or `project`.
+- `color` is the colour chosen for this person (lowercase `#rrggbb`), or `null`. Use it for their dot, ring or avatar so every theme shows them alike; pick your own only when it's `null`. It is one colour for both modes, so check it against your background.
 - `shared` is `true` for archive-wide records and `false` for the person's own private ones.
 
 ### `WorldItem`
@@ -312,6 +317,7 @@ my-theme/
   "version": "1.0.0",
   "api": 1,
   "entry": "index.html",
+  "wall": "wall.html",
   "description": "A calm, large-print timeline.",
   "tokens": {
     "mode": "light",
@@ -330,9 +336,10 @@ my-theme/
 ```
 
 - `id`: 1–40 characters of `a-z`, `0-9` and `-`.
-- Allowed file types: `.html .js .css .json .png .jpg .jpeg .webp .svg .woff2 .woff .ttf .otf .mp3 .ogg .wav .opus`. Font files are accepted but can't load in the frame today (section 3). There is no `.txt`: put licence notices for bundled assets in a comment in your CSS or JS.
+- Allowed file types: `.html .js .css .json .png .jpg .jpeg .webp .svg .woff2 .woff .ttf .otf .mp3 .ogg .wav .opus`. Font files load with `@font-face` from the theme folder (section 3). There is no `.txt`: put licence notices for bundled assets in a comment in your CSS or JS.
 - At most 2,000 files and 50 MiB.
-- **Tokens** style the built-in screens (record, edit, share, delete), so they match the theme. Every token is optional. `font.body` and `font.heading` are CSS `font-family` values; give a full stack, because only fonts on the person's device are available. Any text and background pair below a 4.5:1 contrast ratio is replaced with the plain theme's colours, so warnings stay readable.
+- **`wall`** is optional. Every theme gets a wall: a plain feed of posts, newest first, that the person opens with the Wall button in the shell's top bar and that wears your tokens and their palette. Leave `wall` out and the built-in one is used; that suits most themes. To bring your own, name an `.html` file in your package; it runs in the same frame under the same rules, and shares your theme's `prefs`. A `wall` that isn't such a file fails the upload. The built-in wall is `internal/web/themes/wall/` in the source: copy it as a starting point, or as an example of a complete feed (paging as you scroll, photos, audio, search).
+- **Tokens** style the built-in screens (record, edit, share, delete), so they match the theme. Every token is optional. `font.body` and `font.heading` are CSS `font-family` values; give a full stack. The built-in screens can't load the theme's font files, so only fonts on the person's device apply there. Any text and background pair below a 4.5:1 contrast ratio is replaced with the plain theme's colours, so warnings stay readable.
 - **Light and dark.** The top-level colours are the theme's `mode`. To offer the other mode too, add an object named after it (`dark` above, or `light` in a dark theme) with just its colours; fonts, `radius` and `space` are shared. Any colour it leaves out comes from the plain theme's set for that mode. Each person picks Auto, Light or Dark in the shell's top bar; a theme with one mode always shows that one. Use the colours from `session.theme.tokens` and the `tokens` event, rather than hard-coding them, and your theme follows the switch for free. The `plain` theme shows how.
 
 **Palettes: colours without code.** If you only want different colours, make a palette instead of a theme. A palette is one JSON file, and it restyles whichever theme the person uses:
@@ -379,11 +386,11 @@ Things that commonly go wrong:
 
 The kit is a real TimeStamp server and the real shell, started on your own machine with made-up demo data in a temporary folder. It is part of the `timestamp` command; to build that from the TimeStamp source, run `go build -o timestamp ./cmd/timestamp` (Go 1.22 or later). Nothing is real and nothing is kept, so a theme behaves exactly as it will when installed, including errors.
 
-- **`timestamp theme serve [--listen 127.0.0.1:18480] [--data family] <folder>`** checks the package, installs the theme for a demo person and prints the address. Sign in as `demo` / `demo-theme-kit`. When a file in the folder changes, the theme is reinstalled; refresh the browser.
+- **`timestamp theme serve [--listen 127.0.0.1:18480] [--data family] <folder>`** checks the package, installs the theme for a demo person and prints the address. If the default port is busy (another kit, say), it takes the next free one and says so; a busy port you chose yourself is an error that says to pick another. Sign in as `demo` / `demo-theme-kit`. When a file in the folder changes, the theme is reinstalled; refresh the browser.
 - Both commands also take a palette file (`timestamp theme check ocean.json`) instead of a folder. They then check the palette and show it over the built-in `plain` theme. To see your own theme under a palette, run `theme serve` on your theme and pick a palette (Sepia or High contrast are built in) under Themes, in the Colours list.
-- **`timestamp theme check [--data a,b] [--out theme-check] [--chrome path] <folder>`** checks the package (section 7), then loads the theme in headless Chrome or Chromium against each demo archive, at desktop (1280×800) and phone (360×740) sizes, and then with the device switched to dark. It fails on script errors, blocked network requests (the CSP), theme API misuse (`invalid_args`, `unknown_op`, `too_large`) and a theme that never calls the shell. It saves the screenshots to `--out`, because a theme can pass and still look wrong: look at them. It needs Chrome or Chromium installed; it looks in the usual places, and `--chrome` points it at another. It doesn't type or click, so test search boxes, dialogs and keyboard handling by hand with `theme serve`.
+- **`timestamp theme check [--data a,b] [--out theme-check] [--chrome path] [--settle 3s] <folder>`** checks the package (section 7), then loads the theme in headless Chrome or Chromium against each demo archive, at desktop (1280×800) and phone (360×740) sizes, then with the device switched to dark, and last at desktop size with reduced motion asked for (`prefers-reduced-motion: reduce`), so a theme that moves by itself can be seen at rest. `--settle` is how long it waits before the screenshots. It fails on script errors, blocked network requests (the CSP), theme API misuse (`invalid_args`, `unknown_op`, `too_large`) and a theme that never calls the shell. Each problem is cut to 200 characters, so a long `data:` URL doesn't flood the report. It saves the screenshots to `--out`, because a theme can pass and still look wrong: look at them. It needs Chrome or Chromium installed; it looks in the usual places, and `--chrome` points it at another. It doesn't type or click, so test search boxes, dialogs and keyboard handling by hand with `theme serve`.
 
-The demo archives (`--data`):
+The demo archives (`--data`). Each has the slug `family` and a title naming its dataset (`Demo: large dataset`), so a screenshot shows which one it is:
 
 | Name | What's in it |
 |---|---|
@@ -403,7 +410,8 @@ The first shell (Phase 3, before 17 Dec 2026) passed the server's raw route outp
 |---|---|---|
 | `capabilities` | Missing | New op. |
 | `timeline` paging | Fixed 16 Dec 2026 (E10). | `limit` and `cursor`, `next_cursor`. |
-| `timeline` filters | `people` and `types` dropped, no `q`. | `q`, `people` (any of), `types`, `order`. |
+| `timeline` filters | `people` and `types` dropped, no `q`. | `q`, `people` (any of), `owners` (any of), `types`, `order`. |
+| Counts | Only by paging through `timeline`. | `summary` op (`SCHEMA.md` §11.6). |
 | Result shapes | Raw rows and files. | `EntrySummary` and `Entry`, from the view routes of `SCHEMA.md` §11.5. Summaries carry `media`, `people` and `excerpt`. |
 | `archive` argument | Only `timeline`. | Every data op. |
 | `calendar`, `people` | Not ops. | New ops. |
@@ -416,5 +424,7 @@ The first shell (Phase 3, before 17 Dec 2026) passed the server's raw route outp
 | Theme kit | Missing | `timestamp theme serve` and `timestamp theme check`. |
 | Palettes | Colours came only with a whole theme. | Colour-only palettes laid over any theme; two built-ins. |
 | Light and dark | One look per theme. | A theme may carry both; each person picks Auto, Light or Dark; `tokens` event. |
+| Wall | Missing | A built-in feed every theme can switch to, in its style; a theme may bring its own (`wall`); `session.theme.view`. |
+| People and owners | Themes hashed ids into colours; no link from an entry's owner to a person. | `Person.color`, `EntrySummary.owner.person_id` and `author` (`SCHEMA.md` §11.6). |
 
 Not done yet: `changed` for changes made outside this browser tab (needs the Phase 4 sync feed).

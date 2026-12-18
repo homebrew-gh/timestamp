@@ -86,6 +86,15 @@ func invStoreR4Ops() []invStoreR4Op {
 		{name: "entity-promote", must: []string{"entities"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
 			return r.do("POST", "/entities/"+b.secret+"/make-archive-wide", nil)
 		}},
+		{name: "entity-colour", must: []string{"entities"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
+			return r.do("PATCH", "/entities/"+b.grandpa, map[string]any{"color": "#0E7490"})
+		}},
+		{name: "entity-claim", must: []string{"entities"}, do: func(r *invStoreRig, b invStoreR4Base, alexTok string) (int, map[string]any) {
+			return r.doAs(alexTok, "POST", "/entities/"+b.grandpa+"/claim", nil)
+		}},
+		{name: "entity-unclaim", must: []string{"entities"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
+			return r.do("DELETE", "/entities/"+b.grandma+"/claim", nil)
+		}},
 		{name: "entity-link", must: []string{"entity_links"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
 			return r.do("POST", "/entity-links", map[string]any{"from_entity_id": b.grandpa, "to_entity_id": b.grandma, "relation": "spouse_of"})
 		}},
@@ -112,6 +121,10 @@ func invStoreR4BuildTemplate(t *testing.T) (*invStoreR4Template, invStoreR4Base)
 	t.Helper()
 	r := invStoreNewRig(t)
 	b, alexTok := invStoreR4SetupBase(t, r)
+	// Sam's "this is me" link (SCHEMA §11.6), so the unclaim op has one to remove.
+	if code, res := r.do("POST", "/entities/"+b.grandma+"/claim", nil); code != 200 {
+		t.Fatalf("template: claim grandma -> %d %v", code, res)
+	}
 	if n := r.assertLiveEqualsRebuilt("RULE-2"); n > 0 {
 		t.Fatalf("[RULE-2] the failure-injection template is not live == rebuilt before any injection (%d rows)", n)
 	}
@@ -222,6 +235,9 @@ func TestInvStoreFailureInjectionCoversEveryWritePath(t *testing.T) {
 		"DELETE /api/v1/archives/{slug}/entries/{id}/pins/{worldItemId}":    true,
 		"POST /api/v1/archives/{slug}/entities":                             true,
 		"POST /api/v1/archives/{slug}/entities/{id}/make-archive-wide":      true,
+		"PATCH /api/v1/archives/{slug}/entities/{id}":                       true,
+		"POST /api/v1/archives/{slug}/entities/{id}/claim":                  true,
+		"DELETE /api/v1/archives/{slug}/entities/{id}/claim":                true,
 		"POST /api/v1/archives/{slug}/entity-links":                         true,
 		"POST /api/v1/archives/{slug}/entity-links/{id}/make-archive-wide":  true,
 		"POST /api/v1/archives/{slug}/shared-events":                        true,

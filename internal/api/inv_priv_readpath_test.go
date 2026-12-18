@@ -178,6 +178,7 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 		{"list", "/view/entries?people=" + privEnt}, {"list", "/view/entries?order=oldest&limit=3"},
 		{"list", "/view/entries?types=photo,text&from=1980-01-01&to=1980-12-31"},
 		{"wall", "/view/calendar/1980"}, {"entities", "/view/people"},
+		{"entities", "/view/summary"}, {"entities", "/view/summary?people=" + privEnt}, {"entities", "/view/summary?q=quokka&from=1980-01-01&to=1980-12-31"},
 		{"vget", "/view/entries/" + samFam}, {"vget", "/view/entries/" + shareCopy}, {"vget", "/view/entries/" + cellFam},
 	}
 	cov := newInvPrivCoverage()
@@ -321,6 +322,7 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 		has("/view/entries", priv)
 		has("/view/entries?people="+privEnt, priv)
 		has("/view/people", privEnt)
+		has("/view/summary", privEnt)
 		has("/view/calendar/1980", "1980-01-01")
 		has("/view/days/1980-01-01", "invpriv-wi-1980-01-01")
 		has("/view/entries/"+narrowed, narrowedMedia)

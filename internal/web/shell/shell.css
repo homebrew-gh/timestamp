@@ -20,16 +20,47 @@ body {
   flex-direction: column;
 }
 .topbar {
+  position: relative;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: var(--ts-space);
   padding: calc(var(--ts-space) * 1.2) calc(var(--ts-space) * 2);
   background: var(--ts-surface);
   border-bottom: 1px solid var(--ts-border);
 }
+.topbar-menu {
+  flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ts-space);
+}
 .topbar-group { display: flex; align-items: center; gap: var(--ts-space); flex-wrap: wrap; }
+.menu-btn { display: none; margin-left: auto; }
+
+/* Phones: one row, with the controls behind a menu that opens over the
+   theme instead of pushing it down (docs/THEME_API_PROPOSALS.md finding 15). */
+@media (max-width: 599px) {
+  .menu-btn { display: inline-block; }
+  .topbar-menu {
+    display: none;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    z-index: 10;
+    flex-direction: column;
+    align-items: stretch;
+    padding: var(--ts-space) calc(var(--ts-space) * 2) calc(var(--ts-space) * 2);
+    background: var(--ts-surface);
+    border-bottom: 1px solid var(--ts-border);
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.25);
+  }
+  .topbar-menu.open { display: flex; }
+  .topbar-menu .topbar-group { flex-direction: column; align-items: stretch; }
+  .topbar-menu .btn-link { text-align: center; }
+}
 button, input, select, textarea {
   font: inherit;
   border-radius: var(--ts-radius);
@@ -98,3 +129,8 @@ dialog#action-modal::backdrop { background: rgba(0,0,0,0.45); }
 .pw-wrap { position: relative; display: block; }
 .pw-wrap input { width: 100%; padding-right: 2.5em; box-sizing: border-box; }
 .pw-toggle { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); border: none; background: transparent; padding: 2px 6px; cursor: pointer; line-height: 1; }
+button[aria-pressed="true"] {
+  background: var(--ts-accent);
+  color: var(--ts-on-accent);
+  border-color: var(--ts-accent);
+}

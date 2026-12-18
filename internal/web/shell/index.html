@@ -4,25 +4,30 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>TimeStamp</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/shell/shell.css">
 </head>
 <body>
   <header class="topbar">
-    <div class="topbar-group">
-      <strong>TimeStamp</strong>
-      <select id="archive-select" class="hidden" aria-label="Archive"></select>
-      <a id="fallback-reader-link" class="btn-link" href="/read/family/">Fallback Reader</a>
-    </div>
-    <div id="user-controls" class="topbar-group hidden">
-      <span id="user-name"></span>
-      <select id="mode-select" aria-label="Light or dark" title="Light or dark">
-        <option value="system">Auto</option>
-        <option value="light">Light</option>
-        <option value="dark">Dark</option>
-      </select>
-      <button id="btn-shell-settings" type="button">Themes</button>
-      <button id="btn-agent-keys" type="button">Agent keys</button>
-      <button id="btn-logout" type="button">Sign out</button>
+    <strong class="brand">TimeStamp</strong>
+    <button id="btn-menu" class="menu-btn" type="button" aria-expanded="false" aria-controls="topbar-menu">Menu</button>
+    <div id="topbar-menu" class="topbar-menu">
+      <div class="topbar-group">
+        <select id="archive-select" class="hidden" aria-label="Archive"></select>
+        <a id="fallback-reader-link" class="btn-link" href="/read/family/">Fallback Reader</a>
+      </div>
+      <div id="user-controls" class="topbar-group hidden">
+        <span id="user-name"></span>
+        <select id="mode-select" aria-label="Light or dark" title="Light or dark">
+          <option value="system">Auto</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+        <button id="btn-wall" type="button" aria-pressed="false" title="Switch between this theme and the wall, a simple feed in the same style">Wall</button>
+        <button id="btn-shell-settings" type="button">Themes</button>
+        <button id="btn-agent-keys" type="button">Agent keys</button>
+        <button id="btn-logout" type="button">Sign out</button>
+      </div>
     </div>
   </header>
 

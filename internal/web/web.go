@@ -32,8 +32,8 @@ type BuiltinThemeManifest struct {
 // BuiltinThemeFS returns the embedded filesystem for a built-in theme ID.
 func BuiltinThemeFS(id string) (fs.FS, bool) {
 	switch id {
-	case "plain":
-		sub, err := fs.Sub(embeddedThemes, "themes/plain")
+	case "plain", "wall":
+		sub, err := fs.Sub(embeddedThemes, "themes/"+id)
 		if err != nil {
 			return nil, false
 		}

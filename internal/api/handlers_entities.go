@@ -112,8 +112,14 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		Notes       *string            `json:"notes"`
 		ExternalID  *string            `json:"external_id"`
 		Extensions  map[string]any     `json:"extensions"`
+		Color       json.RawMessage    `json:"color"`
 	}
 	if err := decodeJSON(body, &req); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	color, err := parseEntityColorArg(req.Color)
+	if err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -200,6 +206,9 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		CreatedByUsername: &createdBy,
 		CreatedUTC:        nowStr,
 	}
+	if color != nil {
+		entManifest.Color = archive.NewEntityColor(*color)
+	}
 
 	unlock := s.locker.LockArchive(archDir)
 	defer func() {
@@ -250,12 +259,12 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 			id, archive_id, kind, visibility, owner_user_id, name, short_name,
 			birth_date_sort, birth_date_start, birth_date_end, birth_date_precision, birth_date_label,
 			death_date_sort, death_date_start, death_date_end, death_date_precision, death_date_label,
-			nostr_pubkey, notes, external_id, extensions_json, created_by_user_id, created_utc
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			nostr_pubkey, notes, external_id, extensions_json, created_by_user_id, created_utc, color
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, acc.ArchiveID, req.Kind, req.Visibility, ownerUID, req.Name, req.ShortName,
 		bSort, bStart, bEnd, bPrec, bLabel,
 		dSort, dStart, dEnd, dPrec, dLabel,
-		req.NostrPubkey, req.Notes, req.ExternalID, string(extBytes), p.UserID, nowStr,
+		req.NostrPubkey, req.Notes, req.ExternalID, string(extBytes), p.UserID, nowStr, color,
 	); err != nil {
 		catSnap.Rollback()
 		if req.ExternalID != nil && strings.Contains(err.Error(), "UNIQUE constraint failed") {
@@ -933,4 +942,190 @@ func nonNilJSONMap(m map[string]any) map[string]any {
 		return map[string]any{}
 	}
 	return m
+}
+
+// parseEntityColorArg reads an optional "color" request value (SCHEMA §11.6):
+// absent or null is nil; otherwise it must be "#rrggbb" and comes back lowercase.
+func parseEntityColorArg(raw json.RawMessage) (*string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var v string
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, fmt.Errorf("%w: color must be a #rrggbb string or null", auth.ErrValidation)
+	}
+	hex, ok := archive.NormalizeEntityColor(v)
+	if !ok {
+		return nil, fmt.Errorf("%w: color must be a #rrggbb string or null", auth.ErrValidation)
+	}
+	return &hex, nil
+}
+
+// handlePatchEntity changes an entity's colour, the one field it may change
+// today (SCHEMA §11.6). Validation happens before disk; the file write and the
+// index update are one request's change, undone together if the index fails.
+func (s *Server) handlePatchEntity(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
+	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	entityID := r.PathValue("id")
+	vis, ownerUID, err := s.loadVisibleEntity(r.Context(), acc.ArchiveID, entityID, p)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if !p.HasScope("write") || acc.Role == "reader" {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
+	if vis == "private" && ownerUID != p.UserID {
+		s.writeError(w, auth.ErrNotFound)
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := decodeJSON(body, &fields); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	rawColor, ok := fields["color"]
+	if !ok || len(fields) != 1 {
+		s.writeError(w, fmt.Errorf("%w: only color can be changed", auth.ErrValidation))
+		return
+	}
+	color, err := parseEntityColorArg(rawColor)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	ownerName := ""
+	if vis == "private" {
+		ownerName = p.Username
+	}
+	var newVal any
+	if color != nil {
+		newVal = *color
+	}
+
+	archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
+	unlock := s.locker.LockArchive(archDir)
+	defer unlock()
+	undo, err := archive.SetEntityFieldOnDisk(nil, archDir, vis, ownerName, entityID, "color", newVal)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if _, err := s.db.ExecContext(r.Context(), `UPDATE entities SET color = ? WHERE id = ? AND archive_id = ?`, color, entityID, acc.ArchiveID); err != nil {
+		s.writeError(w, errors.Join(err, undo()))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"id": entityID, "color": color})
+}
+
+// handleClaimEntity is "this is me" (SCHEMA §11.6): it links the caller, and
+// only the caller, to one visible person per archive.
+func (s *Server) handleClaimEntity(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
+	s.claimOrUnclaimEntity(w, r, p, true)
+}
+
+// handleUnclaimEntity removes a "this is me" link: the linked user, or the
+// archive owner for an archive-wide person (SCHEMA §11.6).
+func (s *Server) handleUnclaimEntity(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
+	s.claimOrUnclaimEntity(w, r, p, false)
+}
+
+func (s *Server) claimOrUnclaimEntity(w http.ResponseWriter, r *http.Request, p *auth.Principal, claim bool) {
+	ctx := r.Context()
+	acc, err := s.requireArchiveAccess(ctx, p, r.PathValue("slug"))
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	entityID := r.PathValue("id")
+	if _, _, err := s.loadVisibleEntity(ctx, acc.ArchiveID, entityID, p); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if !p.HasScope("write") {
+		s.writeError(w, auth.ErrForbidden)
+		return
+	}
+
+	archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
+	unlock := s.locker.LockArchive(archDir)
+	defer unlock()
+	// Re-read under the lock: the rules are checked against what this request will change.
+	vis, _, err := s.loadVisibleEntity(ctx, acc.ArchiveID, entityID, p)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	var kind string
+	if err := s.db.QueryRowContext(ctx, `SELECT kind FROM entities WHERE id = ? AND archive_id = ?`, entityID, acc.ArchiveID).Scan(&kind); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	ownerName := ""
+	if vis == "private" {
+		ownerName = p.Username
+	}
+	cur, _, err := archive.EntityFieldOnDisk(archDir, vis, ownerName, entityID, "linked_username")
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	curName, _ := cur.(string)
+
+	if claim {
+		if kind != "person" {
+			s.writeError(w, fmt.Errorf("%w: only a person can be claimed", auth.ErrValidation))
+			return
+		}
+		if cur != nil && curName == p.Username {
+			s.writeJSON(w, http.StatusOK, map[string]any{"id": entityID, "linked_username": p.Username})
+			return
+		}
+		if cur != nil {
+			s.writeError(w, fmt.Errorf("%w: this person is already linked to someone else", auth.ErrConflict))
+			return
+		}
+		visCond, visArgs := visibleEntitySQL(p)
+		var n int
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM entities ent WHERE ent.archive_id = ? AND ent.linked_user_id = ? AND ent.id <> ? AND `+visCond,
+			append([]any{acc.ArchiveID, p.UserID, entityID}, visArgs...)...).Scan(&n); err != nil {
+			s.writeError(w, err)
+			return
+		}
+		if n > 0 {
+			s.writeError(w, fmt.Errorf("%w: you are already linked to another person in this archive", auth.ErrConflict))
+			return
+		}
+	} else {
+		if cur == nil {
+			s.writeJSON(w, http.StatusOK, map[string]any{"id": entityID, "linked_username": nil})
+			return
+		}
+		if curName != p.Username && !(acc.Role == "owner" && vis == "archive") {
+			s.writeError(w, auth.ErrForbidden)
+			return
+		}
+	}
+
+	var newVal any
+	var newUID any
+	if claim {
+		newVal, newUID = p.Username, p.UserID
+	}
+	undo, err := archive.SetEntityFieldOnDisk(nil, archDir, vis, ownerName, entityID, "linked_username", newVal)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE entities SET linked_user_id = ? WHERE id = ? AND archive_id = ?`, newUID, entityID, acc.ArchiveID); err != nil {
+		s.writeError(w, errors.Join(err, undo()))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"id": entityID, "linked_username": newVal})
 }
