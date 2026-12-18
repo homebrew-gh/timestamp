@@ -746,7 +746,7 @@
             "draft"
           ]
         },
-        "description": "Your drafts and proposals.",
+        "description": "Your drafts and proposals. With a token, only the drafts that token made (SCHEMA §12.1).",
         "security": [
           {
             "session": []
@@ -775,7 +775,7 @@
             "name": "drafted_by",
             "in": "query",
             "required": false,
-            "description": "agent for the approval list.",
+            "description": "agent or importer for that kind of proposal, any for every proposal (the approval list, SCHEMA §12.1). A token lists only the drafts it made.",
             "schema": {
               "type": "string"
             }
@@ -812,7 +812,7 @@
             "write"
           ]
         },
-        "description": "Start a draft or propose a change.",
+        "description": "Start a draft or propose a change: a new entry or a revision of one, or a new entity or shared event. Edits to entities and shared events, and links, are refused with 400 until they are supported (SCHEMA §12.1).",
         "security": [
           {
             "session": []

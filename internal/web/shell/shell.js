@@ -124,6 +124,7 @@
   async function loadThemeForArchive(slug) {
     currentArchive = slug;
     setReaderHref(slug);
+    refreshApprovals();
     currentTheme = await api("GET", "/api/v1/archives/" + encodeURIComponent(slug) + "/theme");
     shown = null;
     applyShown(false);
@@ -987,6 +988,107 @@
       }, async () => { modal.close(); });
       actionCancel.onclick = () => modal.close();
     });
+    actionCancel.onclick = () => modal.close();
+  });
+
+  // ---- The approval list (SCHEMA §12.1) ----
+  // Proposals from agents and importers wait here, outside any theme, until
+  // the person approves or discards them.
+  const approvalsBtn = document.getElementById("btn-approvals");
+  function draftsPath(suffix) {
+    return "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/drafts" + (suffix || "");
+  }
+  async function loadProposals() {
+    if (!currentArchive) return [];
+    const res = await api("GET", draftsPath("?drafted_by=any"));
+    return (res && res.drafts) || [];
+  }
+  async function refreshApprovals() {
+    let n = 0;
+    try { n = (await loadProposals()).length; } catch (_) { n = 0; }
+    approvalsBtn.textContent = "Approvals (" + n + ")";
+    approvalsBtn.classList.toggle("hidden", n === 0);
+  }
+  window.addEventListener("focus", () => { if (currentArchive) refreshApprovals(); });
+
+  function proposer(by) {
+    const i = (by || "").indexOf(":");
+    if (i < 0) return "Someone";
+    const kind = by.slice(0, i), name = by.slice(i + 1);
+    return name + (kind === "importer" ? ", an importer" : ", an agent");
+  }
+  function plainText(s) {
+    // An inert document: nothing in an agent's text loads or runs.
+    const doc = new DOMParser().parseFromString(String(s || ""), "text/html");
+    return ((doc.body && doc.body.textContent) || "").replace(/\s+/g, " ").trim();
+  }
+  function aboutDay(c) {
+    const a = c && c.times && c.times.date_about;
+    return a ? (a.display_label || a.date_sort || "") : "";
+  }
+  function describeProposal(d) {
+    const c = d.content || {};
+    const join = (parts) => parts.filter(Boolean).join(" · ");
+    if (d.record_type === "entry" && !d.target_id) {
+      const words = plainText(c.body || c.caption);
+      return join(["New entry: " + (c.title || "(untitled)"), aboutDay(c), words.length > 160 ? words.slice(0, 160) + "…" : words]);
+    }
+    if (d.record_type === "entry") {
+      const fields = Object.keys(c).filter((k) => k !== "expected_revision");
+      return "Change to an entry: " + (fields.length ? fields.join(", ") : "nothing") + (c.title ? " · title “" + c.title + "”" : "");
+    }
+    if (d.record_type === "entity") {
+      const born = c.birth && (c.birth.display_label || c.birth.date_sort);
+      return join(["New " + (c.kind || "person") + ": " + (c.name || "(no name)"), born ? "born " + born : ""]);
+    }
+    if (d.record_type === "shared_event") {
+      return join(["New event: " + (c.title || "(untitled)"), c.date_sort || ""]);
+    }
+    return "A " + d.record_type + " proposal";
+  }
+
+  approvalsBtn.addEventListener("click", async () => {
+    const proposals = await loadProposals().catch(() => []);
+    openModal("Approvals", () => {
+      const list = el("ul", { className: "approval-list" });
+      const emptyNote = () => { if (!list.querySelector(".approval-card")) list.appendChild(el("li", {}, "Nothing waiting.")); };
+      for (const d of proposals) {
+        const li = el("li", { className: "approval-card" });
+        li.appendChild(el("div", { className: "approval-who" }, proposer(d.drafted_by) + " proposed:"));
+        li.appendChild(el("div", { className: "approval-what" }, describeProposal(d)));
+        li.appendChild(el("div", { className: "approval-why" }, "Reason: " + ((d.note || "").trim() || "No reason given")));
+        const err = el("div", { className: "error-msg" });
+        const row = el("div", { className: "approval-actions" });
+        const act = (label, run) => {
+          const b = el("button", { type: "button" }, label);
+          b.onclick = async () => {
+            err.textContent = "";
+            for (const x of row.querySelectorAll("button")) x.disabled = true;
+            try {
+              await run();
+              li.remove();
+              emptyNote();
+              notifyChanged();
+            } catch (e) {
+              err.textContent = e.message || String(e);
+            } finally {
+              for (const x of row.querySelectorAll("button")) x.disabled = false;
+              refreshApprovals();
+            }
+          };
+          return b;
+        };
+        const approve = act("Approve", () => api("POST", draftsPath("/" + encodeURIComponent(d.id) + "/done")));
+        approve.className = "primary";
+        row.appendChild(approve);
+        row.appendChild(act("Discard", () => api("DELETE", draftsPath("/" + encodeURIComponent(d.id)))));
+        li.appendChild(row);
+        li.appendChild(err);
+        list.appendChild(li);
+      }
+      emptyNote();
+      addField("Proposed by your agents and importers", list);
+    }, async () => { modal.close(); });
     actionCancel.onclick = () => modal.close();
   });
 

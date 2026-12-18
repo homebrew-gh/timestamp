@@ -125,6 +125,11 @@ dialog#action-modal::backdrop { background: rgba(0,0,0,0.45); }
 .check-group .check-row input { width: auto; margin: 0; }
 .key-list { margin: 0; padding-left: 1.2em; }
 .key-list button { margin-left: 6px; }
+.approval-list { margin: 0; padding: 0; list-style: none; }
+.approval-card { border: 1px solid var(--ts-muted, #888); border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; }
+.approval-who { font-weight: 600; }
+.approval-why { color: var(--ts-muted, inherit); font-style: italic; }
+.approval-actions { margin-top: 6px; display: flex; gap: 6px; }
 
 .pw-wrap { position: relative; display: block; }
 .pw-wrap input { width: 100%; padding-right: 2.5em; box-sizing: border-box; }

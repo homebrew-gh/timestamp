@@ -157,7 +157,7 @@ Not yet shown, carried into Phase 3:
 
 ### Phase 4: Agents (MCP), external media & bolt-ons
 
-- `timestamp mcp` over `stdio` with scoped per-archive, per-visibility tokens, offering the suite's common tools (`search`, `get`, `get_card`, `list_links`, `recent_changes`, `create_draft`) plus TimeStamp's own. Agents only draft; every change waits in the approval list.
+- `timestamp mcp` over `stdio` with scoped per-archive, per-visibility tokens, offering the suite's common tools (`search`, `get`, `get_card`, `list_links`, `recent_changes`, `create_draft`) plus TimeStamp's own. Agents only draft, and every change waits in the approval list, except that a person's own agent with a `capture` key files new entries directly where it was granted (Sam, 18 Dec 2026; SCHEMA §11.3, §12.1).
 - The approval list: drafts proposed by agents and importers wait for a person, labelled with who drafted them and why.
 - The `/changes` sync feed (`change_seq`, `entry_removals`, `sync_epoch`), for phone and TV clients and for other apps following TimeStamp. Adding `change_seq` to an existing database numbers every entry the same way `reindex` does.
 - Interop endpoints from the suite contract: `timestamp:<type>:<id>` refs, cards (`/cards`), the `record_links` index and link endpoints, backlink notices (`record_backlinks`, `POST /backlinks`), and peer cards (`/peer-cards`, using tokens each person grants in other apps).
@@ -174,7 +174,7 @@ Not yet shown, carried into Phase 3:
 - **Suite test** (the homebrew-suite plan's first thin slice): a rebuilt CypherLog links a home project to a TimeStamp shared event and a FiatLife budget card; an agent answers "how's the kitchen remodel going?" across the three apps and drafts a TimeStamp entry that a person approves.
 
 **Done when:**
-1. The agent builds a sensible timeline with zero core schema changes and without writing anything unapproved.
+1. The agent, holding a `draft`-only key, builds a sensible timeline with zero core schema changes and without writing anything unapproved.
 2. Immich/NAS attachments resolve into self-contained exports.
 3. The suite test runs solely through the public API, cards, links and `extensions`.
 4. A card requested for a record the caller can't see looks exactly like a record that doesn't exist, and a backlink notice reveals nothing either way.

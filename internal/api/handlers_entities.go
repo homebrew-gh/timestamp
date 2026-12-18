@@ -101,6 +101,17 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		s.writeError(w, auth.ErrForbidden)
 		return
 	}
+	status, out, err := s.createEntityCore(r.Context(), acc, p, body, nil)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, status, out)
+}
+
+// createEntityCore is handleCreateEntity after the route checks, shared with draft Approve
+// (SCHEMA §12.1), which passes the proposer as draftedBy.
+func (s *Server) createEntityCore(ctx context.Context, acc archiveAccess, p *auth.Principal, body []byte, draftedBy *string) (int, map[string]any, error) {
 	var req struct {
 		Kind        string             `json:"kind"`
 		Visibility  string             `json:"visibility"`
@@ -115,17 +126,14 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		Color       json.RawMessage    `json:"color"`
 	}
 	if err := decodeJSON(body, &req); err != nil {
-		s.writeError(w, err)
-		return
+		return 0, nil, err
 	}
 	color, err := parseEntityColorArg(req.Color)
 	if err != nil {
-		s.writeError(w, err)
-		return
+		return 0, nil, err
 	}
 	if strings.TrimSpace(req.Name) == "" {
-		s.writeError(w, fmt.Errorf("%w: entity name is required", auth.ErrValidation))
-		return
+		return 0, nil, fmt.Errorf("%w: entity name is required", auth.ErrValidation)
 	}
 	if req.Kind == "" {
 		req.Kind = "person"
@@ -134,16 +142,13 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		req.Visibility = "archive"
 	}
 	if req.Visibility != "archive" && req.Visibility != "private" {
-		s.writeError(w, fmt.Errorf("%w: visibility must be archive or private", auth.ErrValidation))
-		return
+		return 0, nil, fmt.Errorf("%w: visibility must be archive or private", auth.ErrValidation)
 	}
 	if req.Visibility == "private" && !p.AllowsVisibility("private") {
-		s.writeError(w, auth.ErrForbidden)
-		return
+		return 0, nil, auth.ErrForbidden
 	}
 	if err := archive.ValidateEntityInput(req.Kind, req.Visibility, req.Birth, req.Death, nil); err != nil {
-		s.writeError(w, err)
-		return
+		return 0, nil, err
 	}
 	if req.ExternalID != nil && strings.TrimSpace(*req.ExternalID) != "" {
 		ext := strings.TrimSpace(*req.ExternalID)
@@ -154,8 +159,7 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 	if req.NostrPubkey != nil && strings.TrimSpace(*req.NostrPubkey) != "" {
 		norm, err := auth.NormalizePubkey(*req.NostrPubkey)
 		if err != nil {
-			s.writeError(w, err)
-			return
+			return 0, nil, err
 		}
 		req.NostrPubkey = &norm
 	} else {
@@ -164,8 +168,7 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 
 	u, err := uuid.NewV7()
 	if err != nil {
-		s.writeError(w, err)
-		return
+		return 0, nil, err
 	}
 	id := u.String()
 	nowStr := s.now().Format(time.RFC3339)
@@ -204,6 +207,7 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 		Extensions:        extMap,
 		Links:             []archive.RecordLink{},
 		CreatedByUsername: &createdBy,
+		DraftedBy:         draftedBy,
 		CreatedUTC:        nowStr,
 	}
 	if color != nil {
@@ -224,21 +228,19 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 	}
 
 	if req.ExternalID != nil {
-		exID, exKind, exName, found, qErr := s.lookupExistingEntityByExternalID(r.Context(), acc.ArchiveID, req.Visibility, p.UserID, *req.ExternalID)
+		exID, exKind, exName, found, qErr := s.lookupExistingEntityByExternalID(ctx, acc.ArchiveID, req.Visibility, p.UserID, *req.ExternalID)
 		if qErr != nil {
 			release()
-			s.writeError(w, qErr)
-			return
+			return 0, nil, qErr
 		}
 		if found {
 			release()
-			s.writeJSON(w, http.StatusOK, map[string]any{
+			return http.StatusOK, map[string]any{
 				"id":         exID,
 				"kind":       exKind,
 				"visibility": req.Visibility,
 				"name":       exName,
-			})
-			return
+			}, nil
 		}
 	}
 
@@ -250,47 +252,44 @@ func (s *Server) handleCreateEntity(w http.ResponseWriter, r *http.Request, p *a
 	if err := archive.AddEntityOnDisk(nil, archDir, entManifest); err != nil {
 		catSnap.Rollback()
 		release()
-		s.writeError(w, err)
-		return
+		return 0, nil, err
 	}
 
-	if _, err := s.db.ExecContext(r.Context(),
+	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO entities (
 			id, archive_id, kind, visibility, owner_user_id, name, short_name,
 			birth_date_sort, birth_date_start, birth_date_end, birth_date_precision, birth_date_label,
 			death_date_sort, death_date_start, death_date_end, death_date_precision, death_date_label,
-			nostr_pubkey, notes, external_id, extensions_json, created_by_user_id, created_utc, color
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			nostr_pubkey, notes, external_id, extensions_json, created_by_user_id, created_utc, color, drafted_by
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, acc.ArchiveID, req.Kind, req.Visibility, ownerUID, req.Name, req.ShortName,
 		bSort, bStart, bEnd, bPrec, bLabel,
 		dSort, dStart, dEnd, dPrec, dLabel,
-		req.NostrPubkey, req.Notes, req.ExternalID, string(extBytes), p.UserID, nowStr, color,
+		req.NostrPubkey, req.Notes, req.ExternalID, string(extBytes), p.UserID, nowStr, color, draftedBy,
 	); err != nil {
 		catSnap.Rollback()
 		if req.ExternalID != nil && strings.Contains(err.Error(), "UNIQUE constraint failed") {
-			exID, exKind, exName, found, qErr := s.lookupExistingEntityByExternalID(r.Context(), acc.ArchiveID, req.Visibility, p.UserID, *req.ExternalID)
+			exID, exKind, exName, found, qErr := s.lookupExistingEntityByExternalID(ctx, acc.ArchiveID, req.Visibility, p.UserID, *req.ExternalID)
 			if qErr == nil && found {
 				release()
-				s.writeJSON(w, http.StatusOK, map[string]any{
+				return http.StatusOK, map[string]any{
 					"id":         exID,
 					"kind":       exKind,
 					"visibility": req.Visibility,
 					"name":       exName,
-				})
-				return
+				}, nil
 			}
 		}
 		release()
-		s.writeError(w, err)
-		return
+		return 0, nil, err
 	}
 	release()
-	s.writeJSON(w, http.StatusCreated, map[string]any{
+	return http.StatusCreated, map[string]any{
 		"id":         id,
 		"kind":       req.Kind,
 		"visibility": req.Visibility,
 		"name":       req.Name,
-	})
+	}, nil
 }
 
 func (s *Server) lookupExistingEntityByExternalID(ctx context.Context, archiveID, visibility, userID, ext string) (id, kind, name string, found bool, err error) {
@@ -742,6 +741,17 @@ func (s *Server) handleCreateSharedEvent(w http.ResponseWriter, r *http.Request,
 		s.writeError(w, auth.ErrForbidden)
 		return
 	}
+	status, out, err := s.createSharedEventCore(r.Context(), acc, p, body, nil)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, status, out)
+}
+
+// createSharedEventCore is handleCreateSharedEvent after the route checks, shared with draft Approve
+// (SCHEMA §12.1), which passes the proposer as draftedBy.
+func (s *Server) createSharedEventCore(ctx context.Context, acc archiveAccess, p *auth.Principal, body []byte, draftedBy *string) (int, map[string]any, error) {
 	var req struct {
 		Visibility    string  `json:"visibility"`
 		Title         string  `json:"title"`
@@ -752,23 +762,19 @@ func (s *Server) handleCreateSharedEvent(w http.ResponseWriter, r *http.Request,
 		Summary       *string `json:"summary"`
 	}
 	if err := decodeJSON(body, &req); err != nil {
-		s.writeError(w, err)
-		return
+		return 0, nil, err
 	}
 	if strings.TrimSpace(req.Title) == "" || req.DateSort == "" {
-		s.writeError(w, fmt.Errorf("%w: title and date_sort required", auth.ErrValidation))
-		return
+		return 0, nil, fmt.Errorf("%w: title and date_sort required", auth.ErrValidation)
 	}
 	if req.Visibility == "" {
 		req.Visibility = "archive"
 	}
 	if req.Visibility != "archive" && req.Visibility != "private" {
-		s.writeError(w, fmt.Errorf("%w: visibility must be archive or private", auth.ErrValidation))
-		return
+		return 0, nil, fmt.Errorf("%w: visibility must be archive or private", auth.ErrValidation)
 	}
 	if req.Visibility == "private" && !p.AllowsVisibility("private") {
-		s.writeError(w, auth.ErrForbidden)
-		return
+		return 0, nil, auth.ErrForbidden
 	}
 	if req.DateStart == "" {
 		req.DateStart = req.DateSort
@@ -781,24 +787,20 @@ func (s *Server) handleCreateSharedEvent(w http.ResponseWriter, r *http.Request,
 	}
 	for _, ds := range []string{req.DateSort, req.DateStart, req.DateEnd} {
 		if err := archive.ValidateDateYYYYMMDD(ds); err != nil {
-			s.writeError(w, err)
-			return
+			return 0, nil, err
 		}
 	}
 	if req.DateStart > req.DateEnd || req.DateSort < req.DateStart || req.DateSort > req.DateEnd {
-		s.writeError(w, fmt.Errorf("%w: shared_event requires date_start <= date_sort <= date_end", auth.ErrValidation))
-		return
+		return 0, nil, fmt.Errorf("%w: shared_event requires date_start <= date_sort <= date_end", auth.ErrValidation)
 	}
 	switch req.DatePrecision {
 	case "exact", "month", "season", "year", "range", "approx":
 	default:
-		s.writeError(w, fmt.Errorf("%w: invalid date_precision %q", auth.ErrValidation, req.DatePrecision))
-		return
+		return 0, nil, fmt.Errorf("%w: invalid date_precision %q", auth.ErrValidation, req.DatePrecision)
 	}
 	id, err := uuid.NewV7()
 	if err != nil {
-		s.writeError(w, err)
-		return
+		return 0, nil, err
 	}
 	var ownerUID, ownerUsername *string
 	if req.Visibility == "private" {
@@ -820,6 +822,7 @@ func (s *Server) handleCreateSharedEvent(w http.ResponseWriter, r *http.Request,
 		Summary:           req.Summary,
 		Links:             []archive.RecordLink{},
 		CreatedByUsername: &createdBy,
+		DraftedBy:         draftedBy,
 	}
 	unlock := s.locker.LockArchive(archDir)
 	defer func() {
@@ -842,25 +845,23 @@ func (s *Server) handleCreateSharedEvent(w http.ResponseWriter, r *http.Request,
 	if err := archive.AddSharedEventOnDisk(nil, archDir, evManifest); err != nil {
 		catSnap.Rollback()
 		release()
-		s.writeError(w, err)
-		return
+		return 0, nil, err
 	}
-	if _, err := s.db.ExecContext(r.Context(),
-		`INSERT INTO shared_events (id, archive_id, visibility, owner_user_id, title, date_sort, date_start, date_end, date_precision, summary, created_by_user_id)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id.String(), acc.ArchiveID, req.Visibility, ownerUID, req.Title, req.DateSort, req.DateStart, req.DateEnd, req.DatePrecision, req.Summary, p.UserID,
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO shared_events (id, archive_id, visibility, owner_user_id, title, date_sort, date_start, date_end, date_precision, summary, created_by_user_id, drafted_by)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id.String(), acc.ArchiveID, req.Visibility, ownerUID, req.Title, req.DateSort, req.DateStart, req.DateEnd, req.DatePrecision, req.Summary, p.UserID, draftedBy,
 	); err != nil {
 		catSnap.Rollback()
 		release()
-		s.writeError(w, err)
-		return
+		return 0, nil, err
 	}
 	release()
-	s.writeJSON(w, http.StatusCreated, map[string]any{
+	return http.StatusCreated, map[string]any{
 		"id":         id.String(),
 		"visibility": req.Visibility,
 		"title":      req.Title,
-	})
+	}, nil
 }
 
 func (s *Server) handleMakeEventArchiveWide(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {

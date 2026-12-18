@@ -59,6 +59,39 @@ func collectDraftUploadIDsJSON(explicit []string, content json.RawMessage) strin
 	return string(b)
 }
 
+// draftTokenScope limits a token to the drafts it made itself (SCHEMA §12.1):
+// a person's drafts are theirs, and one agent's proposals aren't another's.
+// It is empty for the person (a session), else the token id; callers add
+// a clause that matches every draft when it is empty and else only that token's.
+func draftTokenScope(p *auth.Principal) string {
+	if p == nil || p.TokenKind == "session" || p.TokenKind == "nip98" {
+		return ""
+	}
+	if p.TokenID == "" {
+		return "-" // a token with no id matches no draft
+	}
+	return p.TokenID
+}
+
+// draftRecordTypeOK is what Approve can write today (SCHEMA §12.1): entries,
+// and new entities and shared events. Edits to those two and links wait for
+// their own routes.
+func draftRecordTypeOK(recordType string, targetID *string) error {
+	switch recordType {
+	case "entry":
+		return nil
+	case "entity", "shared_event":
+		if targetID != nil {
+			return fmt.Errorf("%w: a draft that edits an existing %s is not yet supported", auth.ErrValidation, recordType)
+		}
+		return nil
+	case "link":
+		return fmt.Errorf("%w: link drafts are not yet supported", auth.ErrValidation)
+	default:
+		return fmt.Errorf("%w: unknown record_type %q", auth.ErrValidation, recordType)
+	}
+}
+
 func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
 	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
 	if err != nil {
@@ -69,8 +102,14 @@ func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request, p *aut
 	            FROM drafts d
 	            LEFT JOIN entries e ON e.id = d.target_id
 	           WHERE d.user_id = ? AND d.archive_id = ?`
-	args := []any{p.UserID, acc.ArchiveID}
-	if dbFilter := strings.TrimSpace(r.URL.Query().Get("drafted_by")); dbFilter != "" {
+	scope := draftTokenScope(p)
+	query += ` AND (? = '' OR d.drafted_by_token_id = ?)`
+	args := []any{p.UserID, acc.ArchiveID, scope, scope}
+	switch dbFilter := strings.TrimSpace(r.URL.Query().Get("drafted_by")); dbFilter {
+	case "":
+	case "any":
+		query += ` AND d.drafted_by IS NOT NULL`
+	default:
 		query += ` AND d.drafted_by LIKE ?`
 		args = append(args, dbFilter+":%")
 	}
@@ -159,6 +198,10 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request, p *au
 	if req.RecordType == "" {
 		req.RecordType = "entry"
 	}
+	if err := draftRecordTypeOK(req.RecordType, req.TargetID); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	if len(req.Content) == 0 {
 		req.Content = json.RawMessage("{}")
 	}
@@ -246,8 +289,8 @@ func (s *Server) handleUpdateDraft(w http.ResponseWriter, r *http.Request, p *au
 		`SELECT d.content_json, e.visibility
 		   FROM drafts d
 		   LEFT JOIN entries e ON e.id = d.target_id
-		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ?`,
-		draftID, p.UserID, acc.ArchiveID,
+		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ? AND (? = '' OR d.drafted_by_token_id = ?)`,
+		draftID, p.UserID, acc.ArchiveID, draftTokenScope(p), draftTokenScope(p),
 	).Scan(&oldContent, &targetVis)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, auth.ErrNotFound)
@@ -301,8 +344,8 @@ func (s *Server) handleDeleteDraft(w http.ResponseWriter, r *http.Request, p *au
 		`SELECT d.content_json, e.visibility
 		   FROM drafts d
 		   LEFT JOIN entries e ON e.id = d.target_id
-		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ?`,
-		draftID, p.UserID, acc.ArchiveID,
+		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ? AND (? = '' OR d.drafted_by_token_id = ?)`,
+		draftID, p.UserID, acc.ArchiveID, draftTokenScope(p), draftTokenScope(p),
 	).Scan(&oldContent, &targetVis)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, auth.ErrNotFound)
@@ -370,8 +413,8 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 		s.writeError(w, archive.ErrReadOnlyEntry)
 		return
 	}
-	if recType != "entry" || contentEnc == 1 {
-		s.writeError(w, fmt.Errorf("%w: phase 1 Done supports unencrypted entry drafts", auth.ErrValidation))
+	if contentEnc == 1 || (recType != "entry" && (targetID.Valid || (recType != "entity" && recType != "shared_event"))) {
+		s.writeError(w, fmt.Errorf("%w: Done supports unencrypted entry drafts and new entity and shared event drafts", auth.ErrValidation))
 		return
 	}
 
@@ -380,6 +423,26 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 		draftedPtr = &draftedBy.String
 	} else {
 		draftedPtr = serverDraftedBy(p)
+	}
+
+	if recType == "entity" || recType == "shared_event" {
+		// SCHEMA §12.1: Approve creates the proposed record exactly as its own
+		// route would, recording the proposer, then deletes the draft.
+		create := s.createEntityCore
+		if recType == "shared_event" {
+			create = s.createSharedEventCore
+		}
+		_, out, err := create(r.Context(), acc, p, []byte(contentJSON), draftedPtr)
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+		if _, err := s.db.ExecContext(r.Context(), `DELETE FROM drafts WHERE id = ? AND user_id = ?`, draftID, p.UserID); err != nil {
+			s.writeError(w, err)
+			return
+		}
+		s.writeJSON(w, http.StatusOK, out)
+		return
 	}
 
 	var resultEntry archive.EntryManifest
