@@ -295,8 +295,9 @@ func TestP2WorldRevisePromotesFromStagingAndCleanupRemoves14dStaging(t *testing.
 		t.Fatalf("RunSchedulerOnce: %v", err)
 	}
 	invP2Run(t, r, "capture staged day")
-	if hits.Load() != 1 {
-		t.Fatalf("expected 1 feed hit, got %d", hits.Load())
+	// One fetch per finished day in the look-back window (P4-2), yesterday included.
+	if hits.Load() != worldBackfillDays {
+		t.Fatalf("expected %d feed hits (one per day looked back), got %d", worldBackfillDays, hits.Load())
 	}
 	stagePath := filepath.Join(r.dataDir, "staging", "world", "2026-05-09", r.archID+".json")
 	if _, err := os.Stat(stagePath); err != nil {
@@ -311,8 +312,8 @@ func TestP2WorldRevisePromotesFromStagingAndCleanupRemoves14dStaging(t *testing.
 	})
 	r.mustOK("PATCH entry date_about", code, patchRes, 200)
 	invP2Run(t, r, "promote after revise")
-	if hits.Load() != 1 {
-		t.Fatalf("promote triggered second fetch: hits=%d want 1", hits.Load())
+	if hits.Load() != worldBackfillDays {
+		t.Fatalf("promote triggered another fetch: hits=%d want %d", hits.Load(), worldBackfillDays)
 	}
 	if items := invP2WorldItems(t, r, "2026-05-09"); !invP2HasHeadline(items, "StagedHeadline") {
 		t.Fatalf("expected StagedHeadline promoted on 2026-05-09, got %v", items)

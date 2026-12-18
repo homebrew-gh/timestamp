@@ -384,11 +384,23 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 	if req.Visibility == "" {
 		req.Visibility = "private"
 	}
+	// P4-1: an entry that names no zone takes the server's; one sent with no
+	// date is dated today in its own zone. A date that is sent is kept.
 	if req.Times.RecordedTimezone == "" {
-		req.Times.RecordedTimezone = "UTC"
+		req.Times.RecordedTimezone = s.location().String()
 	}
 	if req.Times.DateAbout.Timezone == "" {
 		req.Times.DateAbout.Timezone = req.Times.RecordedTimezone
+	}
+	if req.Times.DateAbout.DateSort == "" && req.Times.DateAbout.DateStart == "" && req.Times.DateAbout.DateEnd == "" {
+		loc, err := time.LoadLocation(req.Times.DateAbout.Timezone)
+		if err != nil {
+			return archive.EntryManifest{}, archive.EntryState{}, "", false, fmt.Errorf("%w: invalid date_about.timezone %q", auth.ErrValidation, req.Times.DateAbout.Timezone)
+		}
+		req.Times.DateAbout.DateSort = s.now().In(loc).Format("2006-01-02")
+		if req.Times.DateAbout.Precision == "" {
+			req.Times.DateAbout.Precision = "exact"
+		}
 	}
 	if req.Times.DateAbout.DateStart == "" {
 		req.Times.DateAbout.DateStart = req.Times.DateAbout.DateSort

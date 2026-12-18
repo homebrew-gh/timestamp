@@ -317,6 +317,16 @@
     return about;
   }
 
+  // The entry's day is the person's own, in their browser's time zone, and
+  // the entry says which zone that is (PHASE4_PROPOSALS.md P4-1). Without one
+  // the server uses its home zone.
+  function entryTimes(about) {
+    let zone = "";
+    try { zone = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (_) {}
+    if (!zone) return { date_about: about };
+    return { recorded_timezone: zone, date_about: Object.assign({}, about, { timezone: zone }) };
+  }
+
   function runActionModal(args) {
     const kind = args && args.kind;
     return new Promise((resolve) => {
@@ -476,7 +486,7 @@
             title: titleIn.value,
             body: written.body || null,
             body_format: written.body ? written.body_format : null,
-            times: { date_about: fuzzyDate && dateIn.value === fuzzyShown ? fuzzyAbout(fuzzyDate) : { date_sort: dateIn.value } },
+            times: entryTimes(fuzzyDate && dateIn.value === fuzzyShown ? fuzzyAbout(fuzzyDate) : { date_sort: dateIn.value }),
             entity_ids: Array.isArray(args.prefill && args.prefill.people) ? args.prefill.people.filter((x) => typeof x === "string") : [],
             media,
           });

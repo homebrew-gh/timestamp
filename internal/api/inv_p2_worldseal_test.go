@@ -157,8 +157,10 @@ func TestInvP2WorldSchedulerQueuesYesterdayOnce(t *testing.T) {
 	if n := count("world_capture:2026-05-02"); n != 1 {
 		t.Errorf("[E1][RULE-25] after the date rolled over: %d world_capture:2026-05-02 jobs, want 1", n)
 	}
-	if n := r.count(`SELECT COUNT(*) FROM jobs WHERE kind = 'world_capture'`); n != 2 {
-		t.Errorf("[E1] %d world_capture jobs after passes on two days, want 2", n)
+	// P4-2 (Sam, 18 Dec 2026): each pass also fills in missed days, looking back
+	// worldBackfillDays finished days, so two days of passes give that window plus one.
+	if n := r.count(`SELECT COUNT(*) FROM jobs WHERE kind = 'world_capture'`); n != worldBackfillDays+1 {
+		t.Errorf("[E1] %d world_capture jobs after passes on two days, want %d (the look-back window plus the new day)", n, worldBackfillDays+1)
 	}
 }
 

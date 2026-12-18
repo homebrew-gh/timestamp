@@ -378,7 +378,10 @@ type LegacyApprovalManifest struct {
 
 // WorldDayFile represents archives/<slug>/world/<YYYY>/<YYYY-MM-DD>.json.
 type WorldDayFile struct {
+	// UTCDate is the captured day. Despite its name it is a day in Timezone;
+	// a file without Timezone is a UTC day (PHASE4_PROPOSALS.md P4-1).
 	UTCDate    string              `json:"utc_date"`
+	Timezone   string              `json:"timezone,omitempty"`
 	UpdatedUTC string              `json:"updated_utc"`
 	Items      []WorldItemManifest `json:"items"`
 }

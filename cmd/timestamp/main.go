@@ -99,6 +99,7 @@ func requireExistingDataDir(absData string) error {
 func runServe(args []string) int {
 	reordered := reorderFlagsFirst(args, map[string]bool{
 		"data":                   true,
+		"timezone":               true,
 		"listen":                 true,
 		"public-url":             true,
 		"trusted-proxies":        true,
@@ -130,6 +131,7 @@ func runServe(args []string) int {
 	otsEnabled := fs.Bool("ots", os.Getenv("OTS_ENABLED") == "true", "enable OpenTimestamps sealing/upgrading")
 	otsCalendarsCSV := fs.String("ots-calendars", os.Getenv("OTS_CALENDARS"), "comma-separated OTS calendar URLs")
 	allowedHostsCSV := fs.String("outbound-allowed-hosts", os.Getenv("OUTBOUND_ALLOWED_HOSTS"), "comma-separated hosts/CIDRs allowed for admin outbound integrations")
+	timezone := fs.String("timezone", os.Getenv("TIMESTAMP_TIMEZONE"), "home time zone (IANA name, e.g. America/New_York) for entry dates and the day's weather and news; default the machine's own")
 	embedURL := fs.String("embed-url", os.Getenv("EMBED_URL"), "OpenAI-compatible embeddings URL for search by meaning; its host must be in --outbound-allowed-hosts")
 	defaultEmbedModel := strings.TrimSpace(os.Getenv("EMBED_MODEL"))
 	if defaultEmbedModel == "" {
@@ -158,6 +160,13 @@ func runServe(args []string) int {
 			return 1
 		}
 		minScorePtr = &f
+	}
+	homeZone := strings.TrimSpace(*timezone)
+	if homeZone == "" {
+		homeZone = config.SystemTimezone()
+	} else if err := config.CheckTimezone(homeZone); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --timezone: %v\n", err)
+		return 1
 	}
 	var marginPtr *float64
 	if raw := strings.TrimSpace(*embedMargin); raw != "" {
@@ -194,6 +203,7 @@ func runServe(args []string) int {
 	}
 	cfg := config.Config{
 		DataDir:                  absData,
+		Timezone:                 homeZone,
 		ListenAddr:               *listen,
 		PublicURL:                *publicURL,
 		TrustProxy:               *trustProxy,
@@ -272,7 +282,7 @@ func runServe(args []string) int {
 
 	errCh := make(chan error, 1)
 	go func() {
-		fmt.Printf("TimeStamp server listening on http://%s (data: %s)\n", cfg.ListenAddr, cfg.DataDir)
+		fmt.Printf("TimeStamp server listening on http://%s (data: %s, time zone: %s)\n", cfg.ListenAddr, cfg.DataDir, cfg.Timezone)
 		errCh <- srv.ListenAndServe()
 	}()
 

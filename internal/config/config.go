@@ -42,6 +42,7 @@ const DefaultTranscribeModel = "whisper-1"
 // Config holds server and archive runtime configuration.
 type Config struct {
 	DataDir                  string
+	Timezone                 string // PHASE4 P4-1: the server's home zone (IANA); empty = UTC
 	ListenAddr               string
 	PublicURL                string
 	TrustProxy               bool

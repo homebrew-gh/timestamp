@@ -24,14 +24,18 @@ type worldJobPayload struct {
 	UTCDate   string `json:"utc_date"`
 }
 
+// worldBackfillDays is how far back the scheduler fills in days it missed
+// while the server was off (PHASE4_PROPOSALS.md P4-2): Citadel Wire's feed
+// holds about two weeks, and staging keeps 14 days.
+const worldBackfillDays = 14
+
 // RunSchedulerOnce executes one scheduler pass at the server clock (SCHEMA.md §10.8, §10.9).
-// It queues world_capture for yesterday's UTC date unless a job for that date already exists in any status.
+// It queues world_capture for each of the last worldBackfillDays finished days in the
+// server's time zone (yesterday and the 13 before it) that has no job yet in any status.
 func (s *Server) RunSchedulerOnce(ctx context.Context) error {
 	now := s.now().UTC()
-	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
-	dedupeKey := "world_capture:" + yesterday
-	payload := fmt.Sprintf(`{"utc_date":%q}`, yesterday)
 	nowStr := now.Format(time.RFC3339)
+	y, m, d := now.In(s.location()).Date()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -39,16 +43,22 @@ func (s *Server) RunSchedulerOnce(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var cnt int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE dedupe_key = ?`, dedupeKey).Scan(&cnt); err != nil {
-		return err
-	}
-	if cnt == 0 {
+	for back := worldBackfillDays; back >= 1; back-- {
+		// Calendar arithmetic at noon UTC, so no daylight-saving change moves the day.
+		day := time.Date(y, m, d-back, 12, 0, 0, 0, time.UTC).Format("2006-01-02")
+		dedupeKey := "world_capture:" + day
+		var cnt int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE dedupe_key = ?`, dedupeKey).Scan(&cnt); err != nil {
+			return err
+		}
+		if cnt > 0 {
+			continue
+		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO jobs (id, kind, dedupe_key, payload_json, status, attempts, max_attempts, run_after_utc, created_utc)
 			 VALUES (?, 'world_capture', ?, ?, 'queued', 0, 5, ?, ?)
 			 ON CONFLICT DO NOTHING`,
-			uuid.NewString(), dedupeKey, payload, nowStr, nowStr,
+			uuid.NewString(), dedupeKey, fmt.Sprintf(`{"utc_date":%q}`, day), nowStr, nowStr,
 		); err != nil {
 			return err
 		}
@@ -61,10 +71,12 @@ func (s *Server) handleJobWorldCapture(ctx context.Context, j jobs.Job) error {
 	if j.PayloadJSON != "" {
 		_ = json.Unmarshal([]byte(j.PayloadJSON), &p)
 	}
+	loc := s.location()
 	if p.UTCDate == "" {
-		p.UTCDate = s.now().UTC().Format("2006-01-02")
+		p.UTCDate = s.now().In(loc).Format("2006-01-02")
 	}
 	utcDate := p.UTCDate
+	ctx = world.WithLocation(ctx, loc)
 	tDate, err := time.Parse("2006-01-02", utcDate)
 	if err != nil {
 		return jobs.Permanent(fmt.Errorf("invalid world utc_date %q", utcDate))
@@ -147,19 +159,19 @@ func (s *Server) handleJobWorldCapture(ctx context.Context, j jobs.Job) error {
 			return jobs.Transient(err)
 		}
 		if entryCnt > 0 {
-			if err := s.commitWorldDayForArchive(ctx, j.ID, ta.id, ta.slug, yearStr, utcDate, collected, false); err != nil {
+			if err := s.commitWorldDayForArchive(ctx, j.ID, ta.id, ta.slug, yearStr, utcDate, loc.String(), collected, false); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := s.stageWorldDay(ta.id, utcDate, collected); err != nil {
+		if err := s.stageWorldDay(ta.id, utcDate, loc.String(), collected); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Server) stageWorldDay(archiveID, utcDate string, newItems []archive.WorldItemManifest) error {
+func (s *Server) stageWorldDay(archiveID, utcDate, tz string, newItems []archive.WorldItemManifest) error {
 	stageAbs, err := archive.SafeJoinInside(s.cfg.StagingWorldDir(), filepath.Join(utcDate, archiveID+".json"))
 	if err != nil {
 		return jobs.Permanent(err)
@@ -172,6 +184,7 @@ func (s *Server) stageWorldDay(archiveID, utcDate string, newItems []archive.Wor
 	nowStr := s.now().UTC().Format(time.RFC3339)
 	dayFile := archive.WorldDayFile{
 		UTCDate:    utcDate,
+		Timezone:   worldDayZone(prevExists(stageAbs), curDay.Timezone, tz),
 		UpdatedUTC: nowStr,
 		Items:      merged,
 	}
@@ -231,7 +244,7 @@ func (s *Server) handleJobWorldPromote(ctx context.Context, j jobs.Job) error {
 		return jobs.Permanent(fmt.Errorf("corrupt staged world file %s: %w", stageAbs, err))
 	}
 	if len(dayFile.Items) > 0 {
-		if err := s.commitWorldDayForArchive(ctx, j.ID, p.ArchiveID, slug, yearStr, p.UTCDate, dayFile.Items, true); err != nil {
+		if err := s.commitWorldDayForArchive(ctx, j.ID, p.ArchiveID, slug, yearStr, p.UTCDate, dayFile.Timezone, dayFile.Items, true); err != nil {
 			return err
 		}
 	}
@@ -325,7 +338,7 @@ func mergeWorldItems(existing, incoming []archive.WorldItemManifest) []archive.W
 
 func (s *Server) commitWorldDayForArchive(
 	ctx context.Context,
-	jobID, archiveID, slug, yearStr, utcDate string,
+	jobID, archiveID, slug, yearStr, utcDate, tz string,
 	newItems []archive.WorldItemManifest,
 	finishJob bool,
 ) error {
@@ -362,6 +375,7 @@ func (s *Server) commitWorldDayForArchive(
 	nowStr := s.now().UTC().Format(time.RFC3339)
 	dayFile := archive.WorldDayFile{
 		UTCDate:    utcDate,
+		Timezone:   worldDayZone(hadPrev, curDay.Timezone, tz),
 		UpdatedUTC: nowStr,
 		Items:      merged,
 	}
@@ -454,4 +468,22 @@ func (s *Server) commitWorldDayForArchive(
 		return jobs.Transient(err)
 	}
 	return nil
+}
+
+// worldDayZone is the zone a world day file names. A file that already exists
+// keeps what it said (none = a UTC day); a new one names the zone it was taken
+// in, leaving UTC unnamed as before (PHASE4_PROPOSALS.md P4-1).
+func worldDayZone(existed bool, existing, tz string) string {
+	if existed {
+		return existing
+	}
+	if tz == "UTC" {
+		return ""
+	}
+	return tz
+}
+
+func prevExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }

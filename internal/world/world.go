@@ -160,6 +160,7 @@ func captureFeed(ctx context.Context, client *http.Client, cfg map[string]any, u
 		return nil, errors.New("unrecognized feed XML")
 	}
 
+	loc := LocationFrom(ctx)
 	var out []archive.WorldItemManifest
 	for _, it := range items {
 		hl := strings.TrimSpace(it.title)
@@ -168,7 +169,8 @@ func captureFeed(ctx context.Context, client *http.Client, cfg map[string]any, u
 		}
 		var timePtr *string
 		if when, ok := parseFeedTime(it.date); ok {
-			if when.Format("2006-01-02") != utcDate {
+			// The captured day is a day in the server's zone (P4-1); item_time stays UTC.
+			if when.In(loc).Format("2006-01-02") != utcDate {
 				continue
 			}
 			t := when.Format(time.RFC3339)
@@ -236,7 +238,7 @@ func (openMeteoAdapter) Capture(ctx context.Context, client *http.Client, cfg ma
 			"latitude":  {lat},
 			"longitude": {lon},
 			"daily":     {"temperature_2m_max,temperature_2m_min,precipitation_sum"},
-			"timezone":  {"UTC"},
+			"timezone":  {LocationFrom(ctx).String()},
 		}
 		rawURL = "https://api.open-meteo.com/v1/forecast?" + q.Encode()
 	}
@@ -251,7 +253,8 @@ func (openMeteoAdapter) Capture(ctx context.Context, client *http.Client, cfg ma
 		q.Set("daily", "temperature_2m_max,temperature_2m_min,precipitation_sum")
 	}
 	if q.Get("timezone") == "" {
-		q.Set("timezone", "UTC")
+		// The local day's high, low and rain (P4-1); a URL that names its own zone keeps it.
+		q.Set("timezone", LocationFrom(ctx).String())
 	}
 	u.RawQuery = q.Encode()
 	reqURL := u.String()
@@ -378,4 +381,20 @@ func deterministicWorldID(adapter, utcDate, headline string) string {
 		return hex.EncodeToString(sum[:16])
 	}
 	return id.String()
+}
+
+type locationKey struct{}
+
+// WithLocation returns ctx carrying the time zone a captured day is in
+// (PHASE4_PROPOSALS.md P4-1). Without one, a day is a UTC day.
+func WithLocation(ctx context.Context, loc *time.Location) context.Context {
+	return context.WithValue(ctx, locationKey{}, loc)
+}
+
+// LocationFrom returns the zone WithLocation set, or UTC.
+func LocationFrom(ctx context.Context) *time.Location {
+	if loc, ok := ctx.Value(locationKey{}).(*time.Location); ok && loc != nil {
+		return loc
+	}
+	return time.UTC
 }

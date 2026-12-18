@@ -137,7 +137,7 @@ type entryRefIn struct {
 
 type worldIn struct {
 	Archive string `json:"archive" jsonschema:"archive slug"`
-	Date    string `json:"date" jsonschema:"UTC date YYYY-MM-DD"`
+	Date    string `json:"date" jsonschema:"a calendar day YYYY-MM-DD, the entry's own local date (date_sort)"`
 }
 
 type uploadIn struct {
