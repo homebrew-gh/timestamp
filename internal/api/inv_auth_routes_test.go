@@ -130,6 +130,9 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"POST /api/v1/auth/tokens", "mint token", invAuthClassHuman, func(*invAuthFixture) (string, any) {
 		return "/api/v1/auth/tokens", map[string]any{"kind": "api", "label": "x", "scopes": []string{"read"}}
 	}, false},
+	{"PATCH /api/v1/auth/tokens/{id}", "edit token access", invAuthClassHuman, func(*invAuthFixture) (string, any) {
+		return "/api/v1/auth/tokens/nonexistent", map[string]any{"label": "x"}
+	}, false},
 	{"DELETE /api/v1/auth/tokens/{id}", "revoke token", invAuthClassHuman, invAuthP("/api/v1/auth/tokens/nonexistent"), false},
 	// Admin credential routes need the acting admin's own step-up (R4-A3), so the
 	// session control can't pass them with a session alone.

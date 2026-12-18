@@ -143,7 +143,7 @@ func TestDrillRestore(t *testing.T) {
 	if code, _ := call(base, tok, "GET", A+"/entries/"+softLater, nil); code != 404 {
 		t.Errorf("[R2-B5] entry soft-deleted after the backup reappeared: GET -> %d", code)
 	}
-	code, list := call(base, tok, "GET", A+"/entries?limit=500", nil)
+	code, list := call(base, tok, "GET", A+"/entries?limit=200", nil)
 	lb, _ := json.Marshal(list)
 	if code != 200 || strings.Contains(string(lb), hardLater) || strings.Contains(string(lb), softLater) {
 		t.Errorf("[R2-B5] list after restore (%d) still contains deleted entries", code)

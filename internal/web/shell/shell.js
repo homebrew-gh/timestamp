@@ -833,7 +833,7 @@
     actionCancel.onclick = () => modal.close();
   });
 
-  // Agent keys (SCHEMA §11.4): mint, show once, list and revoke mcp keys.
+  // Agent keys (SCHEMA §11.4, §11.9): mint, show once, list, edit access and revoke mcp keys.
   function el(tag, props, text) {
     const e = Object.assign(document.createElement(tag), props || {});
     if (text !== undefined) e.textContent = text;
@@ -855,6 +855,47 @@
     return () => inputs.filter((i) => i.checked).map((i) => i.value);
   }
 
+  // The choices a key's access is made of, filled in from `k` when editing.
+  function agentKeyAccessFields(k) {
+    const has = (list, v) => !!k && (list || []).includes(v);
+    const getScopes = checkboxGroup("It may", [
+      { value: "read", text: "read what it can see", checked: has(k && k.scopes, "read") },
+      { value: "draft", text: "propose drafts for you to approve", checked: has(k && k.scopes, "draft") },
+      { value: "capture", text: "file new entries directly (tagged as filed by it)", checked: has(k && k.scopes, "capture") },
+    ]);
+    const archOpts = archives.map((a) => ({ value: a.id, text: a.title || a.slug,
+      checked: k ? has(k.archive_ids, a.id) : a.slug === currentArchive }));
+    if (k && has(k.archive_ids, "*")) archOpts.unshift({ value: "*", text: "all my archives, now and later", checked: true });
+    const getArchives = checkboxGroup("Archives", archOpts);
+    const getVis = checkboxGroup("Visibilities", [
+      { value: "private", text: "private", checked: has(k && k.allowed_visibilities, "private") },
+      { value: "family", text: "family", checked: k ? has(k.allowed_visibilities, "family") : true },
+      { value: "public", text: "public", checked: has(k && k.allowed_visibilities, "public") },
+    ]);
+    return { getScopes, getArchives, getVis };
+  }
+
+  // Edit access (SCHEMA §11.9): same key, same secret; applies on its next request.
+  function editAgentKey(k) {
+    let nameIn, f;
+    openModal("Edit access: " + (k.label || k.id), () => {
+      nameIn = addField("Name (shown on what it files)", el("input", { value: k.label || "" }));
+      f = agentKeyAccessFields(k);
+    }, async () => {
+      const label = nameIn.value.trim();
+      const scopes = f.getScopes(), archiveIds = f.getArchives(), vis = f.getVis();
+      if (!label || scopes.length === 0 || archiveIds.length === 0 || vis.length === 0) {
+        throw new Error("Give the key a name and at least one permission, archive and visibility.");
+      }
+      await api("PATCH", "/api/v1/auth/tokens/" + encodeURIComponent(k.id), {
+        label, scopes, archive_ids: archiveIds, allowed_visibilities: vis,
+      });
+      modal.close();
+      document.getElementById("btn-agent-keys").click();
+    });
+    actionCancel.onclick = () => modal.close();
+  }
+
   document.getElementById("btn-agent-keys").addEventListener("click", async () => {
     const listed = await api("GET", "/api/v1/auth/tokens").catch(() => ({ tokens: [] }));
     const keys = ((listed && listed.tokens) || []).filter((k) => k.kind === "mcp");
@@ -864,6 +905,9 @@
       if (keys.length === 0) list.appendChild(el("li", {}, "No agent keys yet."));
       for (const k of keys) {
         const li = el("li", {}, (k.label || k.id) + " · " + (k.scopes || []).join(", ") + " · " + (k.allowed_visibilities || []).join(", ") + " ");
+        const ed = el("button", { type: "button" }, "Edit access");
+        ed.onclick = () => editAgentKey(k);
+        li.appendChild(ed);
         const rv = el("button", { type: "button" }, "Revoke");
         rv.onclick = async () => {
           if (!confirm("Revoke the key \"" + (k.label || k.id) + "\"? The agent loses access immediately.")) return;
@@ -875,17 +919,7 @@
       }
       addField("Your agent keys", list);
       nameIn = addField("New key name (shown on what it files)", el("input", { placeholder: "Hermes" }));
-      getScopes = checkboxGroup("It may", [
-        { value: "read", text: "read what it can see" },
-        { value: "draft", text: "propose drafts for you to approve" },
-        { value: "capture", text: "file new entries directly (tagged as filed by it)" },
-      ]);
-      getArchives = checkboxGroup("Archives", archives.map((a) => ({ value: a.id, text: a.title || a.slug, checked: a.slug === currentArchive })));
-      getVis = checkboxGroup("Visibilities", [
-        { value: "private", text: "private" },
-        { value: "family", text: "family", checked: true },
-        { value: "public", text: "public" },
-      ]);
+      ({ getScopes, getArchives, getVis } = agentKeyAccessFields(null));
     }, async () => {
       const label = nameIn.value.trim();
       const scopes = getScopes();

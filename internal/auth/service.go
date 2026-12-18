@@ -1676,72 +1676,25 @@ func (s *Service) CreateScopedToken(ctx context.Context, caller *Principal, kind
 		scopes = []string{"read"}
 	}
 	hasCapture := slices.Contains(scopes, "capture")
-	hasWrite := slices.Contains(scopes, "write")
-	if hasWrite && (kind == "mcp" || kind == "peer_app") {
-		return nil, fmt.Errorf("%w: %s tokens cannot hold write", ErrValidation, kind)
-	}
 	if hasCapture && kind != "api" && kind != "mcp" {
 		return nil, fmt.Errorf("%w: capture scope requires api or mcp token", ErrValidation)
-	}
-	for _, sc := range scopes {
-		switch sc {
-		case "read", "draft", "write", "backlink", "theme", "capture":
-		default:
-			return nil, fmt.Errorf("%w: unknown scope %q", ErrValidation, sc)
-		}
-		if sc != "capture" && !caller.HasScope(sc) {
-			return nil, ErrForbidden
-		}
 	}
 	if hasCapture {
 		if len(archiveIDs) == 0 {
 			return nil, fmt.Errorf("%w: capture scope requires explicit archive_ids", ErrValidation)
 		}
-		for _, aid := range archiveIDs {
-			if strings.TrimSpace(aid) == "" || aid == "*" {
-				return nil, fmt.Errorf("%w: capture scope requires explicit archive_ids (no wildcard)", ErrValidation)
-			}
-		}
 		if len(allowedVis) == 0 {
 			return nil, fmt.Errorf("%w: capture scope requires explicit allowed_visibilities", ErrValidation)
-		}
-		for _, v := range allowedVis {
-			if v == "after_death" {
-				return nil, fmt.Errorf("%w: capture scope cannot allow after_death", ErrValidation)
-			}
 		}
 	}
 	if len(archiveIDs) == 0 {
 		archiveIDs = slices.Clone(caller.ArchiveIDs)
-	} else {
-		for _, aid := range archiveIDs {
-			if !caller.AllowsArchive(aid) {
-				return nil, ErrForbidden
-			}
-			if hasCapture {
-				var memberCnt int
-				if err := s.db.QueryRowContext(ctx,
-					`SELECT COUNT(*) FROM archive_members WHERE archive_id = ? AND user_id = ?`,
-					aid, caller.UserID,
-				).Scan(&memberCnt); err != nil {
-					return nil, err
-				}
-				if memberCnt == 0 {
-					return nil, ErrForbidden
-				}
-			}
-		}
 	}
 	if len(allowedVis) == 0 {
 		allowedVis = []string{"family", "public"}
 	}
-	for _, v := range allowedVis {
-		if v != "private" && v != "family" && v != "after_death" && v != "public" {
-			return nil, fmt.Errorf("%w: invalid visibility %q", ErrValidation, v)
-		}
-		if !caller.AllowsVisibility(v) {
-			return nil, ErrForbidden
-		}
+	if err := s.checkTokenAccess(ctx, caller, kind, archiveIDs, allowedVis, scopes); err != nil {
+		return nil, err
 	}
 	var exp *string
 	if ttl != nil {
@@ -1762,6 +1715,191 @@ func (s *Service) CreateScopedToken(ctx context.Context, caller *Principal, kind
 		return nil, err
 	}
 	return tv, nil
+}
+
+// checkTokenAccess applies every minting rule to a key's complete access
+// (SCHEMA §8, §11.3): known scopes within the caller's own, no write on mcp
+// or peer_app keys, capture only on api or mcp keys with explicit archives the
+// person belongs to and no after_death, and archives and visibilities within
+// the caller's rights. Minting and editing (§11.9) both call it, so an edit
+// can never leave a key in a state minting refuses.
+func (s *Service) checkTokenAccess(ctx context.Context, caller *Principal, kind string, archiveIDs, allowedVis, scopes []string) error {
+	hasCapture := slices.Contains(scopes, "capture")
+	if slices.Contains(scopes, "write") && (kind == "mcp" || kind == "peer_app") {
+		return fmt.Errorf("%w: %s tokens cannot hold write", ErrValidation, kind)
+	}
+	if hasCapture && kind != "api" && kind != "mcp" {
+		return fmt.Errorf("%w: capture scope requires api or mcp token", ErrValidation)
+	}
+	for _, sc := range scopes {
+		switch sc {
+		case "read", "draft", "write", "backlink", "theme", "capture":
+		default:
+			return fmt.Errorf("%w: unknown scope %q", ErrValidation, sc)
+		}
+	}
+	for _, v := range allowedVis {
+		if v != "private" && v != "family" && v != "after_death" && v != "public" {
+			return fmt.Errorf("%w: invalid visibility %q", ErrValidation, v)
+		}
+	}
+	if hasCapture {
+		for _, aid := range archiveIDs {
+			if strings.TrimSpace(aid) == "" || aid == "*" {
+				return fmt.Errorf("%w: capture scope requires explicit archive_ids (no wildcard)", ErrValidation)
+			}
+		}
+		for _, v := range allowedVis {
+			if v == "after_death" {
+				return fmt.Errorf("%w: capture scope cannot allow after_death", ErrValidation)
+			}
+		}
+	}
+	for _, sc := range scopes {
+		if sc != "capture" && !caller.HasScope(sc) {
+			return ErrForbidden
+		}
+	}
+	for _, aid := range archiveIDs {
+		if !caller.AllowsArchive(aid) {
+			return ErrForbidden
+		}
+		if hasCapture {
+			var memberCnt int
+			if err := s.db.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM archive_members WHERE archive_id = ? AND user_id = ?`,
+				aid, caller.UserID,
+			).Scan(&memberCnt); err != nil {
+				return err
+			}
+			if memberCnt == 0 {
+				return ErrForbidden
+			}
+		}
+	}
+	for _, v := range allowedVis {
+		if !caller.AllowsVisibility(v) {
+			return ErrForbidden
+		}
+	}
+	return nil
+}
+
+// TokenEdit is a change to a key's access (SCHEMA §11.9). A nil field is left
+// as it is; a given list replaces the stored one and must not be empty.
+type TokenEdit struct {
+	Label               *string
+	ArchiveIDs          *[]string
+	AllowedVisibilities *[]string
+	Scopes              *[]string
+}
+
+// UpdateTokenAccess edits one of the caller's own api, mcp or peer_app keys in
+// place. The secret, kind, expiry and sign-in binding never change. Anything
+// else (another person's key, a session, a revoked or missing id) is
+// ErrNotFound. The edited key must pass every minting rule; when the edit adds
+// capture, it must list archive_ids and allowed_visibilities itself.
+func (s *Service) UpdateTokenAccess(ctx context.Context, caller *Principal, tokenID string, ed TokenEdit) (*TokenView, error) {
+	if caller == nil || (caller.TokenKind != "session" && caller.TokenKind != "nip98") {
+		return nil, ErrForbidden
+	}
+	if ed.Label == nil && ed.ArchiveIDs == nil && ed.AllowedVisibilities == nil && ed.Scopes == nil {
+		return nil, fmt.Errorf("%w: nothing to change", ErrValidation)
+	}
+	cur, err := s.loadEditableToken(ctx, caller.UserID, tokenID)
+	if err != nil {
+		return nil, err
+	}
+	next := *cur
+	if ed.Label != nil {
+		if strings.TrimSpace(*ed.Label) == "" {
+			return nil, fmt.Errorf("%w: token label is required", ErrValidation)
+		}
+		next.Label = *ed.Label
+	}
+	for name, pair := range map[string]struct {
+		in  *[]string
+		dst *[]string
+	}{
+		"archive_ids":          {ed.ArchiveIDs, &next.ArchiveIDs},
+		"allowed_visibilities": {ed.AllowedVisibilities, &next.AllowedVisibilities},
+		"scopes":               {ed.Scopes, &next.Scopes},
+	} {
+		if pair.in == nil {
+			continue
+		}
+		if len(*pair.in) == 0 {
+			return nil, fmt.Errorf("%w: %s must not be empty", ErrValidation, name)
+		}
+		*pair.dst = slices.Clone(*pair.in)
+	}
+	if slices.Contains(next.Scopes, "capture") && !slices.Contains(cur.Scopes, "capture") &&
+		(ed.ArchiveIDs == nil || ed.AllowedVisibilities == nil) {
+		return nil, fmt.Errorf("%w: adding capture requires explicit archive_ids and allowed_visibilities", ErrValidation)
+	}
+	if err := s.checkTokenAccess(ctx, caller, next.Kind, next.ArchiveIDs, next.AllowedVisibilities, next.Scopes); err != nil {
+		return nil, err
+	}
+	newArch, _ := json.Marshal(next.ArchiveIDs)
+	newVis, _ := json.Marshal(next.AllowedVisibilities)
+	newSc, _ := json.Marshal(next.Scopes)
+	// Compare-and-set against what was read, so a concurrent edit or revoke is
+	// never overwritten by values merged from a stale read.
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE auth_tokens
+		    SET label = ?, archive_ids_json = ?, allowed_visibilities_json = ?, scopes_json = ?
+		  WHERE id = ? AND user_id = ? AND kind IN ('api', 'mcp', 'peer_app')
+		    AND label = ? AND archive_ids_json = ? AND allowed_visibilities_json = ? AND scopes_json = ?`,
+		next.Label, string(newArch), string(newVis), string(newSc),
+		tokenID, caller.UserID,
+		cur.Label, cur.rawArch, cur.rawVis, cur.rawSc,
+	)
+	if err != nil {
+		if strings.Contains(err.Error(), "CHECK") {
+			return nil, fmt.Errorf("%w: invalid token configuration", ErrValidation)
+		}
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if _, err := s.loadEditableToken(ctx, caller.UserID, tokenID); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: the key changed while it was being edited; try again", ErrConflict)
+	}
+	out := next.TokenView
+	return &out, nil
+}
+
+type editableToken struct {
+	TokenView
+	rawArch, rawVis, rawSc string
+}
+
+func (s *Service) loadEditableToken(ctx context.Context, userID, tokenID string) (*editableToken, error) {
+	var t editableToken
+	var exp, last sql.NullString
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, kind, label, archive_ids_json, allowed_visibilities_json, scopes_json, expires_utc, last_used_utc, created_utc
+		   FROM auth_tokens
+		  WHERE id = ? AND user_id = ? AND kind IN ('api', 'mcp', 'peer_app')`,
+		tokenID, userID,
+	).Scan(&t.ID, &t.Kind, &t.Label, &t.rawArch, &t.rawVis, &t.rawSc, &exp, &last, &t.CreatedUTC)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(t.rawArch), &t.ArchiveIDs)
+	_ = json.Unmarshal([]byte(t.rawVis), &t.AllowedVisibilities)
+	_ = json.Unmarshal([]byte(t.rawSc), &t.Scopes)
+	if exp.Valid {
+		t.ExpiresUTC = &exp.String
+	}
+	if last.Valid {
+		t.LastUsedUTC = &last.String
+	}
+	return &t, nil
 }
 
 // ListTokens lists non-ephemeral auth tokens owned by userID.

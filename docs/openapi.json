@@ -1,0 +1,6894 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "TimeStamp API",
+    "version": "0.1.0-dev",
+    "summary": "The HTTP API of a self-hosted TimeStamp server.",
+    "description": "Every route the server answers under /api/v1, plus /mcp. SCHEMA.md §8 and §11 are normative; this file lists what the server serves today and is checked against the real routes by internal/api/openapi_test.go. Errors are {\"error\": \"...\"}; a record the caller can't see answers exactly like one that doesn't exist (404 {\"error\":\"not found\"}). x-timestamp-access gives the credential a route needs: none, human (a signed-in person: session cookie or per-request NIP-98, never a key), mcp_key, or scoped (a signed-in person, or a key holding any one of the listed scopes). Cookie writes also need the app's own Origin and a JSON body.",
+    "license": {
+      "name": "See repository"
+    }
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "The TimeStamp server itself."
+    }
+  ],
+  "tags": [
+    {
+      "name": "System"
+    },
+    {
+      "name": "Sign-in"
+    },
+    {
+      "name": "Account"
+    },
+    {
+      "name": "Keys"
+    },
+    {
+      "name": "Admin"
+    },
+    {
+      "name": "Archives"
+    },
+    {
+      "name": "People and events"
+    },
+    {
+      "name": "Entries"
+    },
+    {
+      "name": "Agents"
+    },
+    {
+      "name": "Drafts"
+    },
+    {
+      "name": "Timeline"
+    },
+    {
+      "name": "World"
+    },
+    {
+      "name": "Uploads"
+    },
+    {
+      "name": "Media"
+    },
+    {
+      "name": "Themes"
+    },
+    {
+      "name": "View"
+    }
+  ],
+  "paths": {
+    "/api/v1/admin/credentials": {
+      "get": {
+        "operationId": "get_api_v1_admin_credentials",
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Server credentials",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Server credentials.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Never the secret, any part of it, or its length.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{credentials: [...]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_v1_admin_credentials",
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Add a server credential",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Add a server credential.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "secret": {
+                    "type": "string"
+                  },
+                  "owner_user_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "archive_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "adapter": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "label",
+                  "secret"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Credential, without its secret."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/credentials/{id}": {
+      "put": {
+        "operationId": "put_api_v1_admin_credentials_id",
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Change a server credential",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Change a server credential.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "label": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "secret": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "owner_user_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "archive_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "adapter": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Credential, without its secret."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v1_admin_credentials_id",
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Remove a server credential",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Remove a server credential.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/users/{id}/nostr-keys": {
+      "post": {
+        "operationId": "post_api_v1_admin_users_id_nostr_keys",
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Attach a Nostr key to a user",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Attach a Nostr key to a user.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "npub": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "current_password": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "npub"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Attached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Key."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/admin/users/{id}/reset-password": {
+      "post": {
+        "operationId": "post_api_v1_admin_users_id_reset_password",
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Set a user's password",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Set a user's password.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "password": {
+                    "type": "string"
+                  },
+                  "current_password": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "password"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Status."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives": {
+      "get": {
+        "operationId": "get_api_v1_archives",
+        "tags": [
+          "Archives"
+        ],
+        "summary": "Archives you (or the key) may use",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read",
+            "capture"
+          ]
+        },
+        "description": "Archives you (or the key) may use.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read",
+              "capture"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Archives.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "archives": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Archive"
+                      }
+                    }
+                  },
+                  "required": [
+                    "archives"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_v1_archives",
+        "tags": [
+          "Archives"
+        ],
+        "summary": "Create an archive",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "A key needs write and access to every archive.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "slug": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "family",
+                      "personal",
+                      "research",
+                      "case"
+                    ]
+                  },
+                  "world_context_enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "slug",
+                  "title",
+                  "kind"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Archive"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/display-defaults": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_display_defaults",
+        "tags": [
+          "Archives"
+        ],
+        "summary": "Archive-wide display defaults",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Archive-wide display defaults.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Opaque JSON.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Defaults."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "operationId": "put_api_v1_archives_slug_display_defaults",
+        "tags": [
+          "Archives"
+        ],
+        "summary": "Save archive-wide display defaults",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Archive owners only.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Defaults."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Defaults."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/drafts": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_drafts",
+        "tags": [
+          "Drafts"
+        ],
+        "summary": "Your drafts and proposals",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read",
+            "draft"
+          ]
+        },
+        "description": "Your drafts and proposals.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read",
+              "draft"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "drafted_by",
+            "in": "query",
+            "required": false,
+            "description": "agent for the approval list.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Drafts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{drafts: [...]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_v1_archives_slug_drafts",
+        "tags": [
+          "Drafts"
+        ],
+        "summary": "Start a draft or propose a change",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "draft",
+            "write"
+          ]
+        },
+        "description": "Start a draft or propose a change.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "draft",
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "record_type": {
+                    "type": "string"
+                  },
+                  "target_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "base_revision": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "content": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "Draft content."
+                  },
+                  "content_encrypted": {
+                    "type": "boolean"
+                  },
+                  "upload_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "drafted_by": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "record_type"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Draft."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/drafts/{id}": {
+      "put": {
+        "operationId": "put_api_v1_archives_slug_drafts_id",
+        "tags": [
+          "Drafts"
+        ],
+        "summary": "Autosave a draft",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "draft",
+            "write"
+          ]
+        },
+        "description": "Autosave a draft.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "draft",
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "content": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "Draft content."
+                  },
+                  "upload_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Draft."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v1_archives_slug_drafts_id",
+        "tags": [
+          "Drafts"
+        ],
+        "summary": "Discard a draft",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "draft",
+            "write"
+          ]
+        },
+        "description": "Discard a draft.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "draft",
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Discarded."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/drafts/{id}/done": {
+      "post": {
+        "operationId": "post_api_v1_archives_slug_drafts_id_done",
+        "tags": [
+          "Drafts"
+        ],
+        "summary": "Write the record from a draft (approve)",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "409 if the entry changed since base_revision; the draft is kept.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "For an encrypted draft, the final envelope and payload (SCHEMA §5)."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Written; the draft is deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Result."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entities": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_entities",
+        "tags": [
+          "People and events"
+        ],
+        "summary": "People, places and other entities",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "People, places and other entities.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Archive-wide entities plus the caller's private ones.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{entities: [...]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_v1_archives_slug_entities",
+        "tags": [
+          "People and events"
+        ],
+        "summary": "Add an entity",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Add an entity.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string"
+                  },
+                  "visibility": {
+                    "type": "string",
+                    "enum": [
+                      "private",
+                      "family",
+                      "after_death",
+                      "public"
+                    ]
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "short_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "birth": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "A fuzzy date: date_sort, date_start, date_end, precision and an optional display_label (SCHEMA §2)."
+                  },
+                  "death": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "A fuzzy date: date_sort, date_start, date_end, precision and an optional display_label (SCHEMA §2)."
+                  },
+                  "nostr_pubkey": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "notes": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "external_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "extensions": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "Unknown fields are kept."
+                  },
+                  "color": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "#rrggbb"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Entity."
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Already filed with this external_id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Entity."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entities/{id}": {
+      "patch": {
+        "operationId": "patch_api_v1_archives_slug_entities_id",
+        "tags": [
+          "People and events"
+        ],
+        "summary": "Change an entity",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Change an entity.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "The fields to change."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Entity."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entities/{id}/claim": {
+      "post": {
+        "operationId": "post_api_v1_archives_slug_entities_id_claim",
+        "tags": [
+          "People and events"
+        ],
+        "summary": "Link a person entity to yourself",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Link a person entity to yourself.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Claimed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "linked_username": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "linked_username"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v1_archives_slug_entities_id_claim",
+        "tags": [
+          "People and events"
+        ],
+        "summary": "Unlink a person entity from yourself",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Unlink a person entity from yourself.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unclaimed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "linked_username": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "linked_username"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entities/{id}/make-archive-wide": {
+      "post": {
+        "operationId": "post_api_v1_archives_slug_entities_id_make_archive_wide",
+        "tags": [
+          "People and events"
+        ],
+        "summary": "Make a private entity archive-wide",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Make a private entity archive-wide.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Promoted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Entity."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entity-links": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_entity_links",
+        "tags": [
+          "People and events"
+        ],
+        "summary": "Relationships between entities",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Relationships between entities.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Links.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{links: [...]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_v1_archives_slug_entity_links",
+        "tags": [
+          "People and events"
+        ],
+        "summary": "Add a relationship",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Add a relationship.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "from_entity_id": {
+                    "type": "string"
+                  },
+                  "to_entity_id": {
+                    "type": "string"
+                  },
+                  "relation": {
+                    "type": "string"
+                  },
+                  "start_date": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "end_date": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "notes": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "from_entity_id",
+                  "to_entity_id",
+                  "relation"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Link."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entity-links/{id}/make-archive-wide": {
+      "post": {
+        "operationId": "post_api_v1_archives_slug_entity_links_id_make_archive_wide",
+        "tags": [
+          "People and events"
+        ],
+        "summary": "Make a private relationship archive-wide",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Make a private relationship archive-wide.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Promoted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Link."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entries": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_entries",
+        "tags": [
+          "Entries"
+        ],
+        "summary": "List and search entries",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "List and search entries.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "description": "family, mine or all.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "required": false,
+            "description": "Entry type.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "entity",
+            "in": "query",
+            "required": false,
+            "description": "An entity id the entry mentions.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "YYYY-MM-DD.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "YYYY-MM-DD.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "description": "Full-text search, transcripts included.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "1–200, default 200.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "next_cursor from the previous page.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Newest first, only entries the caller can see.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EntryList"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_v1_archives_slug_entries",
+        "tags": [
+          "Entries"
+        ],
+        "summary": "Create an entry",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write",
+            "capture"
+          ]
+        },
+        "description": "Needs write, or capture for a person's own agent filing a new entry into its archives and visibilities (SCHEMA §11.3).",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write",
+              "capture"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EntryCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EntryRecord"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Already filed with this external_id (write callers only; a capture key gets 409).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EntryRecord"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entries/{id}": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_entries_id",
+        "tags": [
+          "Entries"
+        ],
+        "summary": "Get an entry",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Get an entry.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The entry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EntryRecord"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patch_api_v1_archives_slug_entries_id",
+        "tags": [
+          "Entries"
+        ],
+        "summary": "Save a new revision",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "409 if someone saved in between.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Changed fields plus expected_revision (or an If-Match header)."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The new revision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EntryRecord"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v1_archives_slug_entries_id",
+        "tags": [
+          "Entries"
+        ],
+        "summary": "Delete an entry",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Delete an entry.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hard",
+            "in": "query",
+            "required": false,
+            "description": "true for a hard delete (owner only).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entries/{id}/pins": {
+      "post": {
+        "operationId": "post_api_v1_archives_slug_entries_id_pins",
+        "tags": [
+          "World"
+        ],
+        "summary": "Pin a headline to an entry",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Pin a headline to an entry.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "world_item_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "world_item_id"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Pinned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Pin."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entries/{id}/pins/{worldItemId}": {
+      "delete": {
+        "operationId": "delete_api_v1_archives_slug_entries_id_pins_worlditemid",
+        "tags": [
+          "World"
+        ],
+        "summary": "Unpin a headline",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Unpin a headline.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "worldItemId",
+            "in": "path",
+            "required": true,
+            "description": "World item id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Unpinned."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entries/{id}/proof": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_entries_id_proof",
+        "tags": [
+          "Entries"
+        ],
+        "summary": "Download an entry's OpenTimestamps proof",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "404 when there is no proof yet, and for a hidden entry exactly as for a missing one (SCHEMA §11.4).",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "entry.json.ots bytes.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entries/{id}/restore": {
+      "post": {
+        "operationId": "post_api_v1_archives_slug_entries_id_restore",
+        "tags": [
+          "Entries"
+        ],
+        "summary": "Restore a deleted entry",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Restore a deleted entry.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Restored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EntryRecord"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entries/{id}/share": {
+      "post": {
+        "operationId": "post_api_v1_archives_slug_entries_id_share",
+        "tags": [
+          "Entries"
+        ],
+        "summary": "Share an entry more widely",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Widening makes a shared copy (SCHEMA §2, Sharing).",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "visibility": {
+                    "type": "string",
+                    "enum": [
+                      "private",
+                      "family",
+                      "after_death",
+                      "public"
+                    ]
+                  },
+                  "expected_revision": {
+                    "type": "integer"
+                  },
+                  "allowed_external_refs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "visibility",
+                  "expected_revision"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "A shared copy was made.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Result."
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Already shared.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Result."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/export/folder": {
+      "post": {
+        "operationId": "post_api_v1_archives_slug_export_folder",
+        "tags": [
+          "Archives"
+        ],
+        "summary": "Export a plain folder",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Only what the caller may export (SCHEMA §6).",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "include_own_private": {
+                    "type": "boolean"
+                  },
+                  "include_own_legacy": {
+                    "type": "boolean"
+                  },
+                  "scope": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Export started or built.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Export result."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/invitations": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_invitations",
+        "tags": [
+          "Archives"
+        ],
+        "summary": "Open invitations",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Archive owners only.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Invitations.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{invitations: [...]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_v1_archives_slug_invitations",
+        "tags": [
+          "Archives"
+        ],
+        "summary": "Invite someone",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Archive owners only. By email (sends a link) or by npub.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "owner",
+                      "contributor",
+                      "reader"
+                    ]
+                  },
+                  "email": {
+                    "type": "string"
+                  },
+                  "nostr_pubkey": {
+                    "type": "string"
+                  },
+                  "npub": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "role"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Invitation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Invitation."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/invitations/{id}": {
+      "delete": {
+        "operationId": "delete_api_v1_archives_slug_invitations_id",
+        "tags": [
+          "Archives"
+        ],
+        "summary": "Withdraw an invitation",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Withdraw an invitation.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Withdrawn."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/preferences": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_preferences",
+        "tags": [
+          "Archives"
+        ],
+        "summary": "Your display preferences",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Your display preferences.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Opaque JSON; {} when unset.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Preferences."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "operationId": "put_api_v1_archives_slug_preferences",
+        "tags": [
+          "Archives"
+        ],
+        "summary": "Save your display preferences",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Save your display preferences.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Preferences (theme, palette, mode, ...)."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved, normalized.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Preferences."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/shared-events": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_shared_events",
+        "tags": [
+          "People and events"
+        ],
+        "summary": "Shared events",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Shared events.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Events.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{events: [...]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_v1_archives_slug_shared_events",
+        "tags": [
+          "People and events"
+        ],
+        "summary": "Add a shared event",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Add a shared event.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "visibility": {
+                    "type": "string",
+                    "enum": [
+                      "private",
+                      "family",
+                      "after_death",
+                      "public"
+                    ]
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "date_sort": {
+                    "type": "string"
+                  },
+                  "date_start": {
+                    "type": "string"
+                  },
+                  "date_end": {
+                    "type": "string"
+                  },
+                  "date_precision": {
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "title",
+                  "date_sort"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Event."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/shared-events/{id}/make-archive-wide": {
+      "post": {
+        "operationId": "post_api_v1_archives_slug_shared_events_id_make_archive_wide",
+        "tags": [
+          "People and events"
+        ],
+        "summary": "Make a private shared event archive-wide",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Make a private shared event archive-wide.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Promoted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Event."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/theme": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_theme",
+        "tags": [
+          "Themes"
+        ],
+        "summary": "The theme to show for this archive",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "The theme to show for this archive.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Theme, palette and mode the shell should load.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Theme choice."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/timeline/dial": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_timeline_dial",
+        "tags": [
+          "Timeline"
+        ],
+        "summary": "Dial coordinates",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Dial coordinates.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "year",
+            "in": "query",
+            "required": false,
+            "description": "YYYY or ALL.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Entries per entity ring and shared events.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Dial."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/timeline/wall": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_timeline_wall",
+        "tags": [
+          "Timeline"
+        ],
+        "summary": "Day counts for a year",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Day counts for a year.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "year",
+            "in": "query",
+            "required": false,
+            "description": "YYYY.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Counts per day, only entries the caller can see.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{year, days: [{date, count}]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/uploads": {
+      "post": {
+        "operationId": "post_api_v1_archives_slug_uploads",
+        "tags": [
+          "Uploads"
+        ],
+        "summary": "Start a tus upload",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write",
+            "capture"
+          ]
+        },
+        "description": "tus 1.0.0 (SCHEMA §10.3): Tus-Resumable, Upload-Length and Upload-Metadata headers. Needs write or capture.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write",
+              "capture"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Tus-Resumable",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1.0.0"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Created; Location names the upload.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/uploads/{uploadId}": {
+      "head": {
+        "operationId": "head_api_v1_archives_slug_uploads_uploadid",
+        "tags": [
+          "Uploads"
+        ],
+        "summary": "Upload offset",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write",
+            "capture"
+          ]
+        },
+        "description": "Upload offset.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write",
+              "capture"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "uploadId",
+            "in": "path",
+            "required": true,
+            "description": "Upload id.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Tus-Resumable",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1.0.0"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Upload-Offset and Upload-Length headers.",
+            "headers": {
+              "Upload-Offset": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patch_api_v1_archives_slug_uploads_uploadid",
+        "tags": [
+          "Uploads"
+        ],
+        "summary": "Send upload bytes",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write",
+            "capture"
+          ]
+        },
+        "description": "Send upload bytes.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write",
+              "capture"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "uploadId",
+            "in": "path",
+            "required": true,
+            "description": "Upload id.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Tus-Resumable",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1.0.0"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/offset+octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Accepted; Upload-Offset is the new offset.",
+            "headers": {
+              "Upload-Offset": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v1_archives_slug_uploads_uploadid",
+        "tags": [
+          "Uploads"
+        ],
+        "summary": "Cancel an upload",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write",
+            "capture"
+          ]
+        },
+        "description": "Cancel an upload.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write",
+              "capture"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "uploadId",
+            "in": "path",
+            "required": true,
+            "description": "Upload id.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Tus-Resumable",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1.0.0"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Cancelled."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/view/calendar/{year}": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_view_calendar_year",
+        "tags": [
+          "View"
+        ],
+        "summary": "Day counts for a year",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Day counts for a year.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "year",
+            "in": "path",
+            "required": true,
+            "description": "YYYY.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Counts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "year": {
+                      "type": "integer"
+                    },
+                    "days": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "date": {
+                            "$ref": "theme-api-v1.schema.json#/$defs/Day"
+                          },
+                          "count": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "date",
+                          "count"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "year",
+                    "days"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/view/capabilities": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_view_capabilities",
+        "tags": [
+          "View"
+        ],
+        "summary": "What this archive and caller can do",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "What this archive and caller can do.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "theme-api capabilities result without ops and events.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Capabilities."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/view/days/{date}": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_view_days_date",
+        "tags": [
+          "View"
+        ],
+        "summary": "One day",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "One day.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "date",
+            "in": "path",
+            "required": true,
+            "description": "YYYY-MM-DD.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The day.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "date": {
+                      "$ref": "theme-api-v1.schema.json#/$defs/Day"
+                    },
+                    "world": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "theme-api-v1.schema.json#/$defs/WorldItem"
+                      }
+                    },
+                    "entries": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "theme-api-v1.schema.json#/$defs/EntrySummary"
+                      }
+                    }
+                  },
+                  "required": [
+                    "date",
+                    "world",
+                    "entries"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/view/entries": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_view_entries",
+        "tags": [
+          "View"
+        ],
+        "summary": "Timeline page",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Timeline page.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "description": "family, mine or all.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "YYYY-MM-DD.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "YYYY-MM-DD.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "description": "Search.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "people",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated entity ids.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "types",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated entry types.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "required": false,
+            "description": "newest (default) or oldest.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "owners",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated usernames (SCHEMA §11.6).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "1–200.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "next_cursor.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of entry summaries.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "entries": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "theme-api-v1.schema.json#/$defs/EntrySummary"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "entries",
+                    "next_cursor"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/view/entries/{id}": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_view_entries_id",
+        "tags": [
+          "View"
+        ],
+        "summary": "One entry",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "One entry.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The entry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "theme-api-v1.schema.json#/$defs/Entry"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/view/people": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_view_people",
+        "tags": [
+          "View"
+        ],
+        "summary": "People",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "People.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "People.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "people": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "theme-api-v1.schema.json#/$defs/Person"
+                      }
+                    }
+                  },
+                  "required": [
+                    "people"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/view/summary": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_view_summary",
+        "tags": [
+          "View"
+        ],
+        "summary": "Archive summary counts",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Archive summary counts.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Counts (SCHEMA §11.6).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Summary."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/world/adapters": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_world_adapters",
+        "tags": [
+          "World"
+        ],
+        "summary": "World context sources",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "World context sources.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Adapters.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{adapters: [...]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "operationId": "put_api_v1_archives_slug_world_adapters",
+        "tags": [
+          "World"
+        ],
+        "summary": "Configure world context sources",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Configure world context sources.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "adapters": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": true,
+                      "description": "Adapter manifest."
+                    }
+                  }
+                },
+                "required": [
+                  "adapters"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{adapters: [...]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/world/{date}": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_world_date",
+        "tags": [
+          "World"
+        ],
+        "summary": "The World That Day",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "The World That Day.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "date",
+            "in": "path",
+            "required": true,
+            "description": "YYYY-MM-DD.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The snapshot only if the caller can see an entry that day; otherwise [] exactly as if none existed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": [
+                    "array",
+                    "object"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/email-verify/confirm": {
+      "post": {
+        "operationId": "post_api_v1_auth_email_verify_confirm",
+        "tags": [
+          "Sign-in"
+        ],
+        "summary": "Confirm an email address",
+        "x-timestamp-access": {
+          "credential": "none"
+        },
+        "description": "Confirm an email address.",
+        "security": [
+          {},
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "token": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "token"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Verified.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/login": {
+      "post": {
+        "operationId": "post_api_v1_auth_login",
+        "tags": [
+          "Sign-in"
+        ],
+        "summary": "Sign in with a username or email and password",
+        "x-timestamp-access": {
+          "credential": "none"
+        },
+        "description": "Sign in with a username or email and password.",
+        "security": [
+          {},
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "username": {
+                    "type": "string"
+                  },
+                  "email": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string"
+                  },
+                  "remember_device": {
+                    "type": "boolean"
+                  },
+                  "device_label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "password"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Signed in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/logout": {
+      "post": {
+        "operationId": "post_api_v1_auth_logout",
+        "tags": [
+          "Sign-in"
+        ],
+        "summary": "Sign out",
+        "x-timestamp-access": {
+          "credential": "none"
+        },
+        "description": "Works with an expired, revoked or garbage cookie (it just clears cookies). A key can never end someone's sessions.",
+        "security": [
+          {},
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Signed out; the session and device cookies are cleared."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/nostr/challenge": {
+      "post": {
+        "operationId": "post_api_v1_auth_nostr_challenge",
+        "tags": [
+          "Sign-in"
+        ],
+        "summary": "Get a Nostr challenge",
+        "x-timestamp-access": {
+          "credential": "none"
+        },
+        "description": "add_key and step_up need a signed-in person and are bound to them (SCHEMA §8).",
+        "security": [
+          {},
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "purpose": {
+                    "type": "string",
+                    "enum": [
+                      "sign_in",
+                      "add_key",
+                      "step_up"
+                    ]
+                  }
+                },
+                "required": [
+                  "purpose"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A one-time challenge.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "challenge": {
+                      "type": "string"
+                    },
+                    "expires_utc": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "challenge",
+                    "expires_utc"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/nostr/verify": {
+      "post": {
+        "operationId": "post_api_v1_auth_nostr_verify",
+        "tags": [
+          "Sign-in"
+        ],
+        "summary": "Sign in with a signed NIP-98 event",
+        "x-timestamp-access": {
+          "credential": "none"
+        },
+        "description": "Sign in with a signed NIP-98 event.",
+        "security": [
+          {},
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "The signed kind 27235 event, plus optional remember_device and device_label."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Signed in, or needs_profile for an invited key with no account yet.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/password-reset": {
+      "post": {
+        "operationId": "post_api_v1_auth_password_reset",
+        "tags": [
+          "Sign-in"
+        ],
+        "summary": "Ask for a password reset link",
+        "x-timestamp-access": {
+          "credential": "none"
+        },
+        "description": "Ask for a password reset link.",
+        "security": [
+          {},
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "email": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "email"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Always 202, so it can't be used to find accounts."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/password-reset/confirm": {
+      "post": {
+        "operationId": "post_api_v1_auth_password_reset_confirm",
+        "tags": [
+          "Sign-in"
+        ],
+        "summary": "Set a new password from a reset link",
+        "x-timestamp-access": {
+          "credential": "none"
+        },
+        "description": "Set a new password from a reset link.",
+        "security": [
+          {},
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "token": {
+                    "type": "string"
+                  },
+                  "new_password": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string",
+                    "description": "Accepted as a synonym of new_password."
+                  }
+                },
+                "required": [
+                  "token"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Password changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Status."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/tokens": {
+      "get": {
+        "operationId": "get_api_v1_auth_tokens",
+        "tags": [
+          "Keys"
+        ],
+        "summary": "Your keys and sessions",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Your keys and sessions.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Keys, newest first. Never their secrets.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "tokens": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/TokenView"
+                      }
+                    }
+                  },
+                  "required": [
+                    "tokens"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_v1_auth_tokens",
+        "tags": [
+          "Keys"
+        ],
+        "summary": "Mint a scoped key",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Scopes, archives and visibilities must be within the person's own rights (SCHEMA §9 invariants 1 and 5, §11.3).",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The key, with its secret shown this once.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenView"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/tokens/{id}": {
+      "patch": {
+        "operationId": "patch_api_v1_auth_tokens_id",
+        "tags": [
+          "Keys"
+        ],
+        "summary": "Edit a key's access",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "SCHEMA §11.9. Only your own api, mcp and peer_app keys. Another person's key, a session, a revoked key and an unknown id all answer 404 {\"error\":\"not found\"}. A refused edit changes nothing. 409 when the key changed during the edit.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenEdit"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The key's view, without its secret. The change applies on the key's next request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenView"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v1_auth_tokens_id",
+        "tags": [
+          "Keys"
+        ],
+        "summary": "Revoke a key",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Revoke a key.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked; it stops working at once."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "operationId": "get_api_v1_health",
+        "tags": [
+          "System"
+        ],
+        "summary": "Server health and version",
+        "x-timestamp-access": {
+          "credential": "none"
+        },
+        "description": "Server health and version.",
+        "security": [
+          {},
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Healthy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "version"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/invitations/accept": {
+      "post": {
+        "operationId": "post_api_v1_invitations_accept",
+        "tags": [
+          "Sign-in"
+        ],
+        "summary": "Accept an invitation",
+        "x-timestamp-access": {
+          "credential": "none"
+        },
+        "description": "Accept an invitation.",
+        "security": [
+          {},
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "token": {
+                    "type": "string"
+                  },
+                  "signup_ticket": {
+                    "type": "string"
+                  },
+                  "username": {
+                    "type": "string"
+                  },
+                  "display_name": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string"
+                  },
+                  "remember_device": {
+                    "type": "boolean"
+                  },
+                  "device_label": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Account created and signed in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Session, user, archive_id and role."
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "A signed-in person joined the archive; no session is made.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "user, archive_id, role."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/me/devices": {
+      "get": {
+        "operationId": "get_api_v1_me_devices",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Your trusted devices",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Your trusted devices.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Devices.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{devices: [...]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/me/devices/{id}": {
+      "delete": {
+        "operationId": "delete_api_v1_me_devices_id",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Revoke a trusted device",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Revoke a trusted device.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/me/nostr-keys": {
+      "get": {
+        "operationId": "get_api_v1_me_nostr_keys",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Your Nostr keys",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Your Nostr keys.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Keys.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{keys: [...]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_v1_me_nostr_keys",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Add a Nostr key",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Credential changes need step-up proof (SCHEMA §8, Security mechanisms).",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "event": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "The add_key challenge signed by the new key."
+                  },
+                  "current_password": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "event"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Added.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Key."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/me/nostr-keys/{pubkey}": {
+      "delete": {
+        "operationId": "delete_api_v1_me_nostr_keys_pubkey",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Remove a Nostr key",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Remove a Nostr key.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "pubkey",
+            "in": "path",
+            "required": true,
+            "description": "Hex pubkey.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "current_password": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Removed; its sessions end. The last way in can't be removed."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/me/notifications/channels": {
+      "get": {
+        "operationId": "get_api_v1_me_notifications_channels",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Your notification channels",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Your notification channels.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Channels.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{channels: [...]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_v1_me_notifications_channels",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Add a notification channel",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Add a notification channel.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "kind (email, nostr_dm, shoutrrr, webhook), label, config and events (SCHEMA §7, §8)."
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created; a test message is sent.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Channel."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/me/notifications/channels/{id}": {
+      "put": {
+        "operationId": "put_api_v1_me_notifications_channels_id",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Change a notification channel",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Change a notification channel.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Channel fields."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Channel."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v1_me_notifications_channels_id",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Remove a notification channel",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Remove a notification channel.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/me/notifications/channels/{id}/test": {
+      "post": {
+        "operationId": "post_api_v1_me_notifications_channels_id_test",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Send a test notification",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Send a test notification.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Queued."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/me/palettes": {
+      "get": {
+        "operationId": "get_api_v1_me_palettes",
+        "tags": [
+          "Themes"
+        ],
+        "summary": "Palettes",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "theme"
+          ]
+        },
+        "description": "Palettes.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "theme"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Built-in and personal palettes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{palettes: [...]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/me/palettes/{id}": {
+      "put": {
+        "operationId": "put_api_v1_me_palettes_id",
+        "tags": [
+          "Themes"
+        ],
+        "summary": "Save a personal palette",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "theme"
+          ]
+        },
+        "description": "Save a personal palette.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "theme"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Palette JSON (SCHEMA §11.2)."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Palette."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v1_me_palettes_id",
+        "tags": [
+          "Themes"
+        ],
+        "summary": "Remove a personal palette",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "theme"
+          ]
+        },
+        "description": "Remove a personal palette.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "theme"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/me/profile": {
+      "get": {
+        "operationId": "get_api_v1_me_profile",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Your profile",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Your profile.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The profile.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Display name, email, email_reset_allowed, has_password and more."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patch_api_v1_me_profile",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Change your profile",
+        "x-timestamp-access": {
+          "credential": "human"
+        },
+        "description": "Change your profile.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "display_name, email (sends a verification link), email_reset_allowed, password changes."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated profile.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Profile."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/me/themes": {
+      "get": {
+        "operationId": "get_api_v1_me_themes",
+        "tags": [
+          "Themes"
+        ],
+        "summary": "Your themes",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "theme"
+          ]
+        },
+        "description": "Your themes.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "theme"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Themes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{themes: [...]}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/me/themes/{id}": {
+      "put": {
+        "operationId": "put_api_v1_me_themes_id",
+        "tags": [
+          "Themes"
+        ],
+        "summary": "Upload a personal theme",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "theme"
+          ]
+        },
+        "description": "A theme zip (SCHEMA §11.2).",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "theme"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/zip": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Installed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Theme."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v1_me_themes_id",
+        "tags": [
+          "Themes"
+        ],
+        "summary": "Remove a personal theme",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "theme"
+          ]
+        },
+        "description": "Remove a personal theme.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "theme"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/media/{mediaId}/captions.vtt": {
+      "get": {
+        "operationId": "get_api_v1_media_mediaid_captions_vtt",
+        "tags": [
+          "Media"
+        ],
+        "summary": "WebVTT captions",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "WebVTT captions.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "mediaId",
+            "in": "path",
+            "required": true,
+            "description": "Media id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Captions.",
+            "content": {
+              "text/vtt": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/media/{mediaId}/original": {
+      "get": {
+        "operationId": "get_api_v1_media_mediaid_original",
+        "tags": [
+          "Media"
+        ],
+        "summary": "The original file",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "The original file.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "mediaId",
+            "in": "path",
+            "required": true,
+            "description": "Media id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The exact original, with Range support (206).",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/media/{mediaId}/proxy": {
+      "get": {
+        "operationId": "get_api_v1_media_mediaid_proxy",
+        "tags": [
+          "Media"
+        ],
+        "summary": "Streaming copy",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Streaming copy.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "mediaId",
+            "in": "path",
+            "required": true,
+            "description": "Media id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "MP4 or Opus with Range support (206).",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/media/{mediaId}/thumb": {
+      "get": {
+        "operationId": "get_api_v1_media_mediaid_thumb",
+        "tags": [
+          "Media"
+        ],
+        "summary": "Thumbnail",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Thumbnail.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "mediaId",
+            "in": "path",
+            "required": true,
+            "description": "Media id.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "w",
+            "in": "query",
+            "required": false,
+            "description": "400 or 1080.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JPEG or WebP.",
+            "content": {
+              "image/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/media/{mediaId}/transcript": {
+      "put": {
+        "operationId": "put_api_v1_media_mediaid_transcript",
+        "tags": [
+          "Media"
+        ],
+        "summary": "Supply or correct a transcript",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Supply or correct a transcript.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "mediaId",
+            "in": "path",
+            "required": true,
+            "description": "Media id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "A transcript with word timings (SCHEMA §11.1)."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Result."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/media/{mediaId}/words.json": {
+      "get": {
+        "operationId": "get_api_v1_media_mediaid_words_json",
+        "tags": [
+          "Media"
+        ],
+        "summary": "Word timings",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Word timings.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "mediaId",
+            "in": "path",
+            "required": true,
+            "description": "Media id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "[{word, start, end}]",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "theme-api-v1.schema.json#/$defs/Word"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/mcp": {
+      "post": {
+        "operationId": "post_mcp",
+        "tags": [
+          "Agents"
+        ],
+        "summary": "MCP over Streamable HTTP",
+        "x-timestamp-access": {
+          "credential": "mcp_key"
+        },
+        "description": "Only an mcp-kind key: no key or an unknown key is 401; a session or another kind of key is 403. Tools are listed in SCHEMA §11.4.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "A JSON-RPC 2.0 MCP message (stateless mode)."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC answer, as JSON or an event stream.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "JSON-RPC message."
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "timestamp_session",
+        "description": "Browser session from sign-in. Session tokens may also be sent as Bearer."
+      },
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A scoped key (api, mcp or peer_app) or a session token. Scopes: read, draft, write, backlink, theme, capture."
+      },
+      "nostr": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Authorization",
+        "description": "Authorization: Nostr <base64 NIP-98 event> signing this one request (SCHEMA §8, Signing in). Each event works once."
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "An error.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "What went wrong. A hidden record answers exactly like a missing one: {\"error\":\"not found\"} (rule 8)."
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "TokenView": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "session",
+              "device_tv",
+              "api",
+              "mcp",
+              "peer_app"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "archive_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Archive ids, or [\"*\"] for every archive the person belongs to."
+          },
+          "allowed_visibilities": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "private",
+                "family",
+                "after_death",
+                "public"
+              ]
+            }
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "read",
+                "draft",
+                "write",
+                "backlink",
+                "theme",
+                "capture"
+              ]
+            }
+          },
+          "expires_utc": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_used_utc": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_utc": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string",
+            "description": "The secret. Present only in the answer to POST /api/v1/auth/tokens: it is shown once."
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "label",
+          "archive_ids",
+          "allowed_visibilities",
+          "scopes",
+          "expires_utc",
+          "last_used_utc",
+          "created_utc"
+        ],
+        "additionalProperties": false
+      },
+      "TokenCreate": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "api",
+              "mcp",
+              "peer_app"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "archive_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Omitted means every archive the caller may use; capture needs an explicit list (SCHEMA §11.3)."
+          },
+          "allowed_visibilities": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "private",
+                "family",
+                "after_death",
+                "public"
+              ]
+            },
+            "description": "Omitted means family and public; capture needs an explicit list without after_death."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "read",
+                "draft",
+                "write",
+                "backlink",
+                "theme",
+                "capture"
+              ]
+            },
+            "description": "Omitted means [\"read\"]. mcp and peer_app keys can never hold write."
+          },
+          "ttl_seconds": {
+            "type": "integer",
+            "description": "Optional lifetime; the key never expires when omitted."
+          }
+        },
+        "required": [
+          "kind",
+          "label"
+        ],
+        "additionalProperties": false
+      },
+      "TokenEdit": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "archive_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          },
+          "allowed_visibilities": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "private",
+                "family",
+                "after_death",
+                "public"
+              ]
+            },
+            "minItems": 1
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "read",
+                "draft",
+                "write",
+                "backlink",
+                "theme",
+                "capture"
+              ]
+            },
+            "minItems": 1
+          }
+        },
+        "additionalProperties": false,
+        "description": "SCHEMA §11.9. At least one field. A given list replaces the stored one and must not be empty. Adding capture needs archive_ids and allowed_visibilities in the same body."
+      },
+      "Archive": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "family",
+              "personal",
+              "research",
+              "case"
+            ]
+          },
+          "world_context_enabled": {
+            "type": "boolean"
+          },
+          "created_utc": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "owner",
+              "contributor",
+              "reader"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "title"
+        ],
+        "additionalProperties": false,
+        "description": "A capture-only key sees only id, slug and title (SCHEMA §11.4)."
+      },
+      "EntryList": {
+        "type": "object",
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "An entry index row."
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass back as cursor for the next page; null on the last page."
+          }
+        },
+        "required": [
+          "entries",
+          "next_cursor"
+        ],
+        "additionalProperties": false
+      },
+      "EntryCreate": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "The new entry: type, visibility, times (with date_about), and optional title, body, body_format, tags, external_id, entity mentions and media items (by upload_id, with an optional transcript). SCHEMA §2, §8, §10.3, §11.1, §11.3."
+      },
+      "EntryRecord": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "The entry's entry.json and entry.state.json view, with revisions, entities, media and proof status (SCHEMA §2, §3)."
+      },
+      "ProofInfo": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": true,
+        "description": "Raw .ots bytes are served as application/octet-stream."
+      },
+      "Session": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Sign-in result: the user, and a session token for Bearer clients (browsers get the timestamp_session cookie). An npub with an open invitation and no account answers {status: \"needs_profile\", signup_ticket} instead."
+      }
+    }
+  }
+}

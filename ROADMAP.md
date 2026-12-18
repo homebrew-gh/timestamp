@@ -42,7 +42,7 @@ How to read the "How" column:
 | Database | SQLite via `modernc.org/sqlite` | Library | Pure Go, zero CGO. `WAL` mode + `FTS5` for full-text search |
 | Database migrations | `pressly/goose` | Library | Versioned schema changes, embedded in the binary |
 | HTTP server | Go standard library `net/http` | Library | Go 1.22+ routing; no heavy web framework |
-| API definition | Code-first OpenAPI 3.1 (`huma` or struct export) | Library / tool | Keep OpenAPI generated from real Go handlers rather than fighting YAML-first codegen churn during v0.1 |
+| API definition | OpenAPI 3.1 file checked against the real routes ([`docs/openapi.json`](docs/openapi.json)) | Pattern | Written by hand, no generator dependency; a test fails when the file and the registered routes or their auth wrappers drift apart (Sam, 17 Dec 2026). Phase 6 tightens request and response schemas |
 | IDs | UUIDv7 via `google/uuid` | Library | Time-ordered IDs, already in the schema |
 | Resumable uploads | tus protocol + `tus/tusd` | Library | Standard resumable uploads for phones and large videos |
 | Media processing | FFmpeg / ffprobe | Sidecar | Playback proxies, audio extraction, thumbnails, durations, container metadata |

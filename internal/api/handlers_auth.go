@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -549,6 +550,37 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request, p *au
 		return
 	}
 	s.writeJSON(w, http.StatusCreated, tv)
+}
+
+// handleUpdateToken edits an agent key's access in place (SCHEMA §11.9).
+// Only label, archive_ids, allowed_visibilities and scopes may be sent.
+func (s *Server) handleUpdateToken(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
+	var req struct {
+		Label               *string   `json:"label"`
+		ArchiveIDs          *[]string `json:"archive_ids"`
+		AllowedVisibilities *[]string `json:"allowed_visibilities"`
+		Scopes              *[]string `json:"scopes"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if len(bytes.TrimSpace(body)) == 0 || dec.Decode(&req) != nil || dec.More() {
+		s.writeError(w, auth.ErrInvalidBody)
+		return
+	}
+	tv, err := s.auth.UpdateTokenAccess(r.Context(), p, r.PathValue("id"), auth.TokenEdit{
+		Label: req.Label, ArchiveIDs: req.ArchiveIDs, AllowedVisibilities: req.AllowedVisibilities, Scopes: req.Scopes,
+	})
+	if err != nil {
+		if errors.Is(err, auth.ErrNotFound) {
+			// Hidden equals missing: another person's key, a session, a revoked
+			// key and an unknown id all answer exactly this.
+			s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, tv)
 }
 
 func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {

@@ -428,6 +428,7 @@ var invPrivExcludedRoutes = map[string]string{
 	"DELETE /api/v1/me/devices/{id}":                   "caller's own trusted devices (auth suite)",
 	"GET /api/v1/auth/tokens":                          "caller's own tokens (auth suite)",
 	"POST /api/v1/auth/tokens":                         "caller's own tokens (auth suite)",
+	"PATCH /api/v1/auth/tokens/{id}":                   "caller's own tokens (auth suite; hidden == missing in inv_p3_token_edit_test.go)",
 	"DELETE /api/v1/auth/tokens/{id}":                  "caller's own tokens (auth suite)",
 	"POST /api/v1/admin/users/{id}/reset-password":     "admin account op (auth suite)",
 	"POST /api/v1/admin/users/{id}/nostr-keys":         "admin account op (auth suite)",

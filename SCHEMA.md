@@ -1105,6 +1105,8 @@ People choose how the server reaches them across four durable channels, and can 
 
 ## 8. `/api/v1/...` HTTP & Streaming Contract
 
+**Machine-readable routes.** [`docs/openapi.json`](docs/openapi.json) (OpenAPI 3.1) lists every route the server serves under `/api/v1`, plus `/mcp`, with the credential each needs (`x-timestamp-access`). This section stays normative and also lists routes not built yet; the OpenAPI file lists only what exists. `internal/api/openapi_test.go` fails when the two drift: a registered API route missing from the file, an operation the server doesn't route, a credential that differs from the route's wrapper, undeclared path parameters, or a `$ref` that points nowhere. The file is edited by hand; a new route adds its operation in the same change.
+
 ### Signing in
 
 **Sign in with Nostr** is the primary button; **email and password** sits underneath for anyone who doesn't use Nostr. Both lead to the same kind of account, and one person can have both.
@@ -1201,7 +1203,7 @@ These four mechanisms are specified here so they are built once, the same way, e
 - `POST /api/v1/auth/device/authorize` — RFC 8628 device authorization start; returns `user_code` (`ABCD-1234`), `device_code`, `interval`, and `expires_in`
 - `POST /api/v1/auth/device/approve` — logged-in browser approves the `user_code`
 - `POST /api/v1/auth/device/token` — device polls with `{ device_code }`; returns the scoped token **once** after approval, then the pairing is `claimed` (rate-limited, locks on abuse)
-- `GET/POST/DELETE /api/v1/auth/tokens` — create/revoke scoped API & MCP tokens (the token is shown once at creation)
+- `GET/POST/PATCH/DELETE /api/v1/auth/tokens` — create, edit the access of (§11.9) and revoke scoped API & MCP tokens (the token is shown once at creation)
 - `GET/PATCH /api/v1/me/profile` — display name, email (a change sends a verification link), `email_reset_allowed`, and setting or removing a password
 
 ### Archives & Preferences
@@ -1817,3 +1819,17 @@ Because every element allowed can only appear where a browser's parser would put
 **Built-in themes.** `plain` shows `body_html` in an entry's detail and `wall` when a post is expanded; both fall back to `text`.
 
 **The editor** (shell, New Entry, Record notes and Edit). A toolbar over an editable area: paragraph style (Paragraph, Heading, Subheading, Quote), text size (Small, Normal, Large, Extra large), bold, italic, underline, strikethrough, bulleted and numbered lists, link, line, and clear formatting, with the usual keyboard shortcuts (Ctrl/Cmd+B, I, U, and K for a link). Pasting brings in plain text only. On Save the shell walks the editor's content and writes rich text v1 itself (it never sends the browser's own HTML). When the result is nothing but paragraphs of unformatted text, it saves plain text instead, so simple entries stay easy to read on disk. Opening an existing rich entry for editing parses the stored body in an inert document and copies only allowed elements into the editor.
+
+### 11.9 Editing an agent key's access
+
+Step 2 of the agent access plan (PHASE3_PROPOSALS.md): a person changes what one of their own keys may do without re-issuing it, so the agent keeps the same secret.
+
+- **Route.** `PATCH /api/v1/auth/tokens/{id}`, human session or per-request NIP-98 only, like the other token routes. No key of any kind can edit a key, itself included (`403`). No step-up proof is needed (Sam, 2026-12-15).
+- **Body.** Any of `label`, `archive_ids`, `allowed_visibilities`, `scopes`. An omitted field (or `null`) is left as it is; a given list replaces the stored one. Nothing else may be sent: `kind`, `ttl_seconds`, `token` or any unknown field is `400`, and so is a body with none of the four.
+  - A given list must not be empty. Unlike minting, `[]` never means "all archives" or "the default visibilities": it is `400`.
+  - The secret, `kind`, `expires_utc`, `created_utc`, `signed_in_with_pubkey` and the key's `capture_filings` count never change.
+- **Rules.** The edited key, the stored values with the given fields replaced, must pass every minting rule against the person's rights now (§8 tokens, §9 invariants 1 and 5, §11.3): known scopes within the person's own; no `write` on `mcp` or `peer_app` keys; `capture` only on `api` or `mcp` keys, with explicit archives (never `"*"`) that the person belongs to, and never `after_death`. An edit that **adds** `capture` must itself list `archive_ids` and `allowed_visibilities`, as minting must. Minting and editing share one check, so they can't drift apart.
+- **Answers.** `200` with the key's view (the `GET /api/v1/auth/tokens` item: no `token` field). A refused edit is `400` or `403` and changes nothing. Another person's key, a session or device token, a revoked key and an unknown id all answer exactly `404 {"error":"not found"}` (rule 8).
+- **When it applies.** A key's access is read from `auth_tokens` on every request, so an edit, widening or narrowing, is in force on the key's next request, over HTTP and over an MCP session that is already open.
+- **Concurrency.** The update is a compare-and-set against the values just read. If the key changed in between, the answer is `409 {"error":"conflict: the key changed while it was being edited; try again"}`; if it was revoked in between, `404`.
+- **Shell.** Each key on the Agent keys screen has an **Edit access** button that opens the same choices as a new key (permissions, archives, visibilities, name), filled in with the key's current access.

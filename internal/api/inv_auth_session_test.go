@@ -37,6 +37,7 @@ func TestInvAuthCookieWritesRequireOriginAndJSON(t *testing.T) {
 		{"POST", invAuthF + "/entries", `{"type":"text","visibility":"family","times":{"date_about":{"date_sort":"2026-12-03"}},"title":"csrf"}`},
 		{"PUT", invAuthF + "/preferences", `{"theme":"csrf"}`},
 		{"PATCH", "/api/v1/me/profile", `{"display_name":"csrf"}`},
+		{"PATCH", "/api/v1/auth/tokens/nonexistent", `{"label":"csrf"}`},
 		{"POST", invAuthF + "/invitations", `{"email":"csrf@x.example"}`},
 	}
 	bad := []struct {

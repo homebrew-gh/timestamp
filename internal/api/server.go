@@ -359,6 +359,7 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /api/v1/auth/tokens", s.withHumanAuth(s.handleListTokens))
 	s.mux.HandleFunc("POST /api/v1/auth/tokens", s.withHumanAuth(s.handleCreateToken))
+	s.mux.HandleFunc("PATCH /api/v1/auth/tokens/{id}", s.withHumanAuth(s.handleUpdateToken))
 	s.mux.HandleFunc("DELETE /api/v1/auth/tokens/{id}", s.withHumanAuth(s.handleRevokeToken))
 
 	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/reset-password", s.withHumanAuth(s.handleAdminResetPassword))
