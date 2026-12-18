@@ -208,6 +208,7 @@ Sharing a private entry with the family, or a legacy release, creates a **new en
 
 **Field notes**
 - `type`: `text | audio | video | photo`. `provenance` says how it came to exist: `typed | dictated | recorded | transcribed_letter | imported`. A transcribed letter is a `text` entry with `provenance: "transcribed_letter"`.
+- `body_format`: absent (or `null`) for a plain-text `body`; `"html"` when `body` is TimeStamp rich text v1, the strict HTML subset written by the writing editor (§11.8). Only written when it is `"html"`.
 - `owner_username` is in the manifest so a rebuild knows whose private entry it is without trusting the folder path. Usernames, not user IDs, because user IDs live only in the database (rule 2).
 - `date_about.timezone` is the time zone of the event the entry is about. It defaults to the writer's, and differs when someone recording in New York describes an event elsewhere.
 - `transcript_corrections`: `null` until someone corrects the machine transcript; then `{ "<media id>": "<corrected full text>" }`, and that text becomes the authoritative transcript.
@@ -594,6 +595,7 @@ CREATE TABLE entries (
   -- Content columns are NULL for encrypted entries (see §5).
   title TEXT,
   body TEXT,
+  body_format TEXT,                              -- migration 0009: 'html' for rich text v1 (§11.8), else NULL
   caption TEXT,
   location_label TEXT,
   location_lat REAL,
@@ -1745,3 +1747,73 @@ Gaps found building the `chamber` theme (`docs/THEME_API_PROPOSALS.md`, findings
 - `total` counts every matching entry. `years` groups them by the year of `date_sort` (an integer), oldest first. `types` lists each `type` with at least one entry, in the order `text`, `audio`, `video`, `photo`, then any other alphabetically. `people` counts, for each person the caller can see (as `EntrySummary.people`), the matching unencrypted entries that mention them; most entries first, then name, then `id`; people with no matching entry are left out.
 - Theme op `summary` (shell forwarding, §11.2) and the `owners` argument of `timeline` are added to the theme API by the shell.
 
+
+### 11.7 Video recording and audio for transcription
+
+Sam (18 Dec 2026): the built-in Record screen records video as well as voice, and the server sends only the sound of a video to transcription.
+
+- **The Record screen** (shell, §11.2) offers **Voice** and **Video**. Video asks the browser for camera and microphone together, shows a live preview, and after stopping plays the recording back before Save. A voice recording is saved as an entry of `type: "audio"`, provenance `recorded`; a video recording as `type: "video"`, provenance `recorded`. The file goes through the same tus upload and attach path as any upload (§10.3), so the extension allowlist, the type check and sealing are unchanged. The extension comes from the file's first bytes: `OggS` → `ogg`, `ftyp` at offset 4 → `mp4` for video or `m4a` for voice, anything else → `webm`.
+- **Uploads go in chunks.** The shell sends a tus upload as `PATCH` requests of at most 16 MiB each, so a recording or file larger than the 64 MiB per-`PATCH` cap (§10.3) still uploads. The New Entry screen sets the entry's `type` from the attached file: an image is `photo`, a video `video`, audio `audio`; a typed entry with no file is `text`.
+- **Only the sound is sent.** For a `whisper` job whose media is a video (by its stored `mime`, or its extension when the type is unknown), the server never sends the video file or its proxy. Instead, after the §10.5 checks pass, it extracts the first audio stream with the hardened `ffmpeg` runner (§10.2: no shell, `-nostdin`, file protocol only, the format allowlist, the timeout and process-group kill):
+
+  ```
+  -vn -map 0:a:0 -ac 1 -ar 16000 -c:a libopus -b:a 32k -f ogg <temp file>
+  ```
+
+  and sends that file as `audio.ogg` (§10.5: a generic name and nothing else about the entry). Mono 16 kHz Opus at 32 kbit/s is about 14 MiB per hour, which keeps a long video under common 25 MiB endpoint limits. The temp file lives outside `archives/` and is removed when the job attempt ends, whatever the outcome.
+- **Checked again before sending.** Extraction runs without the entry's lock (it can take minutes). The §10.5 checks are therefore made twice: once to decide whether to extract, and again under `EntryLocker.Lock(entryID)` immediately before the request, against the entry's current state. If the second check fails, nothing is sent and the job ends as §10.5 says.
+- **A video with no sound.** When `ffprobe` finds no audio stream, nothing is sent, the transcript status becomes `none`, and the job is `done`. Any other extraction failure is transient (§10.2).
+- **Audio media** is unchanged: the original is sent when it is at most 24 MiB, otherwise its `proxy.opus` when one exists.
+
+### 11.8 Rich text: the writing editor
+
+Sam (18 Dec 2026): a proper writing suite for people who type: headings, font size, bold, italic, underline and the rest.
+
+**Stored format.** An entry's `body` stays a string. A new top-level `entry.json` field says how to read it:
+
+- `body_format` absent or `null`: plain text, exactly as before. TimeStamp never writes `"body_format": "plain"`; a plain body simply has no `body_format`.
+- `body_format: "html"`: the body is **TimeStamp rich text v1**, below.
+
+Any other value is refused on write (`400 {"error":"invalid rich text"}`). A file on disk with another value is read as plain text (reindex warns, and the value is kept byte-for-byte under rule 4).
+
+**TimeStamp rich text v1 (normative).** A small, strict subset of HTML that reads sensibly in any browser or text editor decades from now. The server accepts it only when it matches this grammar exactly; it never repairs or rewrites it, so the stamped bytes are the bytes the person's editor produced.
+
+```
+document    = *( ws / block )
+block       = "<p>" inline "</p>" / "<h2>" inline "</h2>" / "<h3>" inline "</h3>"
+            / list / "<blockquote>" *( ws / "<p>" inline "</p>" / list ) "</blockquote>" / "<hr>"
+list        = ( "<ul>" / "<ol>" ) *( ws / item ) ( "</ul>" / "</ol>" )      ; closed by its own tag
+item        = "<li>" inline [ list ] "</li>"
+inline      = *( text / "<br>" / "<strong>" inline "</strong>" / "<em>" inline "</em>"
+            / "<u>" inline "</u>" / "<s>" inline "</s>"
+            / "<span data-size=\"" size "\">" inline "</span>"
+            / "<a href=\"" url "\">" inline-no-link "</a>" )
+size        = "small" / "large" / "x-large"
+ws          = SP / HTAB / CR / LF
+```
+
+- Tag and attribute names are lower case, exactly as written; no other attributes, no spaces inside tags, attribute values in double quotes.
+- `text` is any UTF-8 without `<` or NUL, where `&` only begins one of `&amp;` `&lt;` `&gt;` `&quot;` `&#39;`. Attribute values follow the same rule and may not contain a raw `"`.
+- `url` must begin `https://`, `http://` or `mailto:` (lower case) and contain no control characters or spaces. A link may not contain another link.
+- Nesting is at most 32 elements deep, and the body is at most 1 MiB.
+- Anything else (another tag, `<script>`, `style`, `on…` attributes, comments, `<!DOCTYPE>`, CDATA, an unknown entity, an unclosed or misnested tag) makes the whole body invalid.
+
+Because every element allowed can only appear where a browser's parser would put it, the stored text parses into exactly the tree the grammar describes; there is nothing for a browser to rearrange.
+
+**Writing.** `POST .../entries`, `PATCH .../entries/{id}`, draft Done and `capture` filings take `"body_format": "html" | null` next to `body`.
+- With `"html"`, the body must be valid rich text v1, else `400 {"error":"invalid rich text"}` and nothing on disk or in the database changes.
+- `PATCH` without `body_format` keeps the entry's current format, and a new `body` is checked against it. `"body_format": null` turns the entry back into plain text, and the key is removed from `entry.json` (it is a known field, so rule 4's keep-unknown merge does not carry it over).
+- Sharing copies `body_format` with the body (§2, Sharing).
+
+**Reading.**
+- `GET .../entries` returns each row's `body` as stored and `body_format` (`"html"` or `null`). `GET .../entries/{id}` returns the manifest, which carries `body_format` only when it is set.
+- The index keeps `entries.body_format` (migration `0009`, a plain `ALTER TABLE … ADD COLUMN` inside goose's transaction): `'html'` when the manifest says `html`, else `NULL`. Reindex sets it the same way, so `live == rebuilt` holds.
+- **Search** (`entries_fts.body`) indexes the plain text of a rich body, never its markup: searching for `strong` does not find every bold entry.
+- **Plain text of a rich body:** the text of each block, with `&…;` entities decoded; blocks separated by a blank line (empty blocks left out); each list item on its own line, prefixed `- ` (or `1. `, `2. `… in an `ol`), a nested list indented two spaces; each line of a quote prefixed `> `; `<br>` as a line break; `<hr>` as `---`; a link as `text (url)`, or just the URL when the text is the URL. Exports (`entry.md`) use this text.
+- **View routes** (§11.5): `Entry.text` and `EntrySummary.excerpt` are always plain text (the plain text of a rich body). `Entry` gains `body_html`: the stored body when `body_format` is `html` and the body is valid rich text v1, else `null`. A theme may insert `body_html` as HTML; it contains no scripts, styles, event handlers or links other than `http(s)`/`mailto`.
+- **The fallback reader** (§11.2) shows a valid rich body as HTML and anything else, including an invalid rich body edited by hand on disk, as escaped plain text.
+- **Encrypted entries** keep the §5 envelope: no body, no `body_html`.
+
+**Built-in themes.** `plain` shows `body_html` in an entry's detail and `wall` when a post is expanded; both fall back to `text`.
+
+**The editor** (shell, New Entry, Record notes and Edit). A toolbar over an editable area: paragraph style (Paragraph, Heading, Subheading, Quote), text size (Small, Normal, Large, Extra large), bold, italic, underline, strikethrough, bulleted and numbered lists, link, line, and clear formatting, with the usual keyboard shortcuts (Ctrl/Cmd+B, I, U, and K for a link). Pasting brings in plain text only. On Save the shell walks the editor's content and writes rich text v1 itself (it never sends the browser's own HTML). When the result is nothing but paragraphs of unformatted text, it saves plain text instead, so simple entries stay easy to read on disk. Opening an existing rich entry for editing parses the stored body in an inert document and copies only allowed elements into the editor.

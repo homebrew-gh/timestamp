@@ -634,6 +634,7 @@
       "type": "object",
       "required": [
         "text",
+        "body_html",
         "caption",
         "location",
         "sources",
@@ -650,6 +651,13 @@
             "string",
             "null"
           ]
+        },
+        "body_html": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "TimeStamp rich text v1 (SCHEMA.md §11.8) when the entry was written in the writing editor, else null."
         },
         "caption": {
           "type": [

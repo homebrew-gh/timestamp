@@ -20,6 +20,7 @@ import (
 	"github.com/homebrew-gh/timestamp/internal/auth"
 	"github.com/homebrew-gh/timestamp/internal/db"
 	"github.com/homebrew-gh/timestamp/internal/media"
+	"github.com/homebrew-gh/timestamp/internal/richtext"
 )
 
 type createMediaItem struct {
@@ -37,6 +38,7 @@ type createEntryPayload struct {
 	Times          archive.TimesInfo    `json:"times"`
 	Title          *string              `json:"title"`
 	Body           *string              `json:"body"`
+	BodyFormat     *string              `json:"body_format"`
 	Caption        *string              `json:"caption"`
 	Location       archive.LocationInfo `json:"location"`
 	Tags           []string             `json:"tags"`
@@ -101,7 +103,8 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 	                       sf.visibility, COALESCE(sf.unlock_at_utc, ''), COALESCE(sf.deleted_utc, ''),
 	                       e.date_sort, e.date_start, e.date_end, e.date_precision, e.date_timezone, e.date_display_label,
 	                       e.recorded_utc, e.recorded_timezone, e.title, e.body, e.caption,
-	                       e.location_label, e.tags_json, e.shared_event_id, e.current_revision, e.ots_status
+	                       e.location_label, e.tags_json, e.shared_event_id, e.current_revision, e.ots_status,
+	                       e.body_format
 	                  FROM entries e
 	                  LEFT JOIN users u ON u.id = e.owner_user_id
 	                  LEFT JOIN entries sf ON sf.id = e.shared_from_entry_id`)
@@ -168,6 +171,7 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 		RecordedUTC      string   `json:"recorded_utc"`
 		Title            *string  `json:"title"`
 		Body             *string  `json:"body"`
+		BodyFormat       *string  `json:"body_format"`
 		Caption          *string  `json:"caption"`
 		LocationLabel    *string  `json:"location_label"`
 		Tags             []string `json:"tags"`
@@ -180,6 +184,7 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 		var it entrySummary
 		var ownerUID, ownerName, sharedFromID, sharedFromSHA, sfVis, dateTZ, dispLabel, recTZ, title, body, caption, locLabel, tagsJ, sharedEv sql.NullString
 		var sfUnlock, sfDel string
+		var bodyFmt sql.NullString
 		if err := rows.Scan(
 			&it.ID, &ownerUID, &ownerName, &it.Type, &it.Provenance, &it.Visibility,
 			&sharedFromID, &sharedFromSHA,
@@ -187,6 +192,7 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 			&it.DateSort, &it.DateStart, &it.DateEnd, &it.DatePrecision, &dateTZ, &dispLabel,
 			&it.RecordedUTC, &recTZ, &title, &body, &caption,
 			&locLabel, &tagsJ, &sharedEv, &it.CurrentRevision, &it.OTSStatus,
+			&bodyFmt,
 		); err != nil {
 			s.writeError(w, err)
 			return
@@ -209,6 +215,9 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 		}
 		if body.Valid {
 			it.Body = &body.String
+		}
+		if bodyFmt.Valid {
+			it.BodyFormat = &bodyFmt.String
 		}
 		if caption.Valid {
 			it.Caption = &caption.String
@@ -363,6 +372,9 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 	}
 	if !isValidEntryVisibility(req.Visibility) {
 		return archive.EntryManifest{}, archive.EntryState{}, "", false, fmt.Errorf("%w: invalid visibility %q", auth.ErrValidation, req.Visibility)
+	}
+	if err := checkRichBody(req.Body, req.BodyFormat, true); err != nil {
+		return archive.EntryManifest{}, archive.EntryState{}, "", false, err
 	}
 	if !p.AllowsVisibility(req.Visibility) {
 		return archive.EntryManifest{}, archive.EntryState{}, "", false, auth.ErrForbidden
@@ -581,6 +593,7 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 		Times:          req.Times,
 		Title:          req.Title,
 		Body:           req.Body,
+		BodyFormat:     req.BodyFormat,
 		Caption:        req.Caption,
 		Location:       req.Location,
 		Tags:           req.Tags,
@@ -1587,6 +1600,7 @@ func (s *Server) applyEntryPatch(next *archive.EntryManifest, body []byte, rawFi
 		} `json:"times"`
 		Title                 *string               `json:"title"`
 		Body                  *string               `json:"body"`
+		BodyFormat            *string               `json:"body_format"`
 		Caption               *string               `json:"caption"`
 		Location              *archive.LocationInfo `json:"location"`
 		Tags                  *[]string             `json:"tags"`
@@ -1655,6 +1669,18 @@ func (s *Server) applyEntryPatch(next *archive.EntryManifest, body []byte, rawFi
 	}
 	if _, ok := rawFields["body"]; ok {
 		next.Body = p.Body
+	}
+	_, setFormat := rawFields["body_format"]
+	if setFormat {
+		next.BodyFormat = p.BodyFormat
+	}
+	if _, setBody := rawFields["body"]; setBody || setFormat {
+		// SCHEMA §11.8: a body is checked against the format it will have; a
+		// format the request didn't set (even one TimeStamp doesn't know,
+		// kept from disk under rule 4) stays as it is.
+		if err := checkRichBody(next.Body, next.BodyFormat, setFormat); err != nil {
+			return err
+		}
 	}
 	if _, ok := rawFields["caption"]; ok {
 		next.Caption = p.Caption
@@ -1872,4 +1898,28 @@ func derefStr(s *string) string {
 		return ""
 	}
 	return *s
+}
+
+// checkRichBody enforces SCHEMA §11.8 on a body about to be written. A
+// body_format the caller set must be absent/null or "html"; an "html" body
+// must be TimeStamp rich text v1. formatFromCaller is false when the format
+// was kept from disk, so an unknown kept value is left alone.
+func checkRichBody(body, format *string, formatFromCaller bool) error {
+	if format == nil {
+		return nil
+	}
+	if *format != richtext.FormatHTML {
+		if formatFromCaller {
+			return errInvalidRichText
+		}
+		return nil
+	}
+	b := ""
+	if body != nil {
+		b = *body
+	}
+	if richtext.Validate(b) != nil {
+		return errInvalidRichText
+	}
+	return nil
 }

@@ -213,7 +213,15 @@
     const seal = await call("seal", { entryId: id }).catch(() => ent.seal);
     detail.appendChild(el("div", "muted", "Seal: " + seal.status + (seal.btc_block ? " (Bitcoin block " + seal.btc_block + ")" : "")));
     if (ent.people.length) detail.appendChild(el("div", "muted", "With " + ent.people.map(personName).join(", ")));
-    if (ent.text) detail.appendChild(el("p", "", ent.text));
+    if (ent.body_html) {
+      // body_html is rich text v1, checked by the server (SCHEMA §11.8): no
+      // scripts, styles or handlers, so it may be set as HTML.
+      const rich = el("div", "rich");
+      rich.innerHTML = ent.body_html;
+      detail.appendChild(rich);
+    } else if (ent.text) {
+      detail.appendChild(el("p", "plain-text", ent.text));
+    }
     if (ent.caption) detail.appendChild(el("p", "muted", ent.caption));
     for (const src of ent.sources) {
       if (src.url) detail.appendChild(button("Source: " + (src.citation || src.url), () => call("open_link", { url: src.url }).catch(() => {})));

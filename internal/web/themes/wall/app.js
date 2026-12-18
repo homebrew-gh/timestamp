@@ -197,8 +197,16 @@
     }
     moreBtn.remove();
     const text = post.querySelector(".post-text");
-    const full = [ent.text, ent.caption].filter(Boolean).join("\n\n");
-    if (full) { text.textContent = full; text.hidden = false; }
+    if (ent.body_html) {
+      // Rich text v1, checked by the server (SCHEMA §11.8): safe as HTML.
+      const rich = el("div", "post-rich");
+      rich.innerHTML = ent.body_html;
+      text.replaceWith(rich);
+      if (ent.caption) rich.after(el("p", "post-text", ent.caption));
+    } else {
+      const full = [ent.text, ent.caption].filter(Boolean).join("\n\n");
+      if (full) { text.textContent = full; text.hidden = false; }
+    }
     const actions = post.querySelector(".post-actions");
     for (const m of ent.media) {
       if (m.transcript && m.transcript.text) {

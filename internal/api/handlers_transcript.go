@@ -20,6 +20,7 @@ import (
 
 var (
 	errInvalidTranscript    = errors.New("invalid transcript")
+	errInvalidRichText      = errors.New("invalid rich text")
 	validTranscriptSourceRe = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,64}$`)
 )
 

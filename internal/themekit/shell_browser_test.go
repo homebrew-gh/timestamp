@@ -134,6 +134,13 @@ func TestThemeCheckCutsLongMessages(t *testing.T) {
 // console errors seen so far (read through the function).
 func shellPage(t *testing.T, folder, dataset string, w, h int64, before func(in *Instance)) (context.Context, func() []string) {
 	t.Helper()
+	return shellPageWith(t, folder, dataset, w, h, before)
+}
+
+// shellPageWith is shellPage with extra browser options (fake camera and
+// microphone, for the Record screen).
+func shellPageWith(t *testing.T, folder, dataset string, w, h int64, before func(in *Instance), extra ...chromedp.ExecAllocatorOption) (context.Context, func() []string) {
+	t.Helper()
 	chrome := findChrome(t)
 	in, err := Start(context.Background(), "127.0.0.1:0", dataset)
 	if err != nil {
@@ -152,6 +159,7 @@ func shellPage(t *testing.T, folder, dataset string, w, h int64, before func(in 
 	if os.Geteuid() == 0 {
 		opts = append(opts, chromedp.NoSandbox)
 	}
+	opts = append(opts, extra...)
 	actx, cancelA := chromedp.NewExecAllocator(context.Background(), opts...)
 	t.Cleanup(cancelA)
 	bctx, cancelB := chromedp.NewContext(actx)

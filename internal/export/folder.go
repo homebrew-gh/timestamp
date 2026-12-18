@@ -506,7 +506,8 @@ func renderEntryMarkdown(m archive.EntryManifest, st archive.EntryState) string 
 	}
 	b.WriteString("\n---\n\n")
 	if m.Body != nil && *m.Body != "" {
-		b.WriteString(*m.Body)
+		// A rich body is exported as its plain text (SCHEMA §11.8).
+		b.WriteString(archive.SearchableBody(m.Body, m.BodyFormat))
 		b.WriteString("\n")
 	} else if m.Caption != nil && *m.Caption != "" {
 		b.WriteString(*m.Caption)

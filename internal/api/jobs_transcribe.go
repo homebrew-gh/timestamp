@@ -18,6 +18,7 @@ import (
 	"github.com/homebrew-gh/timestamp/internal/archive"
 	"github.com/homebrew-gh/timestamp/internal/config"
 	"github.com/homebrew-gh/timestamp/internal/jobs"
+	"github.com/homebrew-gh/timestamp/internal/media"
 	"github.com/homebrew-gh/timestamp/internal/outbound"
 )
 
@@ -83,12 +84,32 @@ func (s *Server) handleJobWhisper(ctx context.Context, j jobs.Job) error {
 
 	// Stage 1: Re-evaluate §10.5 gate and read audio bytes under EntryLocker.Lock(entryID)
 	// immediately before sending any outbound request.
-	audioBytes, audioExt, lm, doneNoSend, err := s.prepareWhisperSend(ctx, j.ID, p.EntryID, p.MediaID, txURL, endpointIsLocal, allowRemote)
+	audioBytes, audioExt, lm, doneNoSend, err := s.prepareWhisperSend(ctx, j.ID, p.EntryID, p.MediaID, txURL, endpointIsLocal, allowRemote, nil)
 	if err != nil {
 		return err
 	}
 	if doneNoSend {
 		return nil
+	}
+	if lm.videoRel != "" {
+		// SCHEMA §11.7: a video sends only its sound. Extract it without the
+		// entry's lock (it can take minutes), then check §10.5 again under the
+		// lock immediately before sending.
+		extracted, noSound, xErr := extractWhisperAudio(ctx, lm.entryDir, lm.videoRel)
+		if xErr != nil {
+			fmt.Fprintf(os.Stderr, "whisper audio extraction error (entry=%s media=%s): %v\n", p.EntryID, p.MediaID, xErr)
+			return jobs.Transient(errors.New("transcription unavailable"))
+		}
+		if noSound {
+			return s.finishWhisperNoSound(ctx, j.ID, p.EntryID, p.MediaID)
+		}
+		audioBytes, audioExt, lm, doneNoSend, err = s.prepareWhisperSend(ctx, j.ID, p.EntryID, p.MediaID, txURL, endpointIsLocal, allowRemote, extracted)
+		if err != nil {
+			return err
+		}
+		if doneNoSend {
+			return nil
+		}
 	}
 
 	// Stage 2: Outbound HTTP POST with generic filename audio.<ext> ONLY (no title/body/entry metadata).
@@ -245,6 +266,7 @@ func (s *Server) prepareWhisperSend(
 	ctx context.Context,
 	jobID, entryID, mediaID, txURL string,
 	endpointIsLocal, allowRemote bool,
+	extracted []byte,
 ) ([]byte, string, *loadedJobMedia, bool, error) {
 	defer s.locker.Lock(entryID)()
 
@@ -364,6 +386,23 @@ func (s *Server) prepareWhisperSend(
 		}
 	}
 
+	// SCHEMA §11.7: a video never goes out, nor its proxy. The first call
+	// names the video to extract from (lm.videoRel); the second, made with
+	// the extracted sound after every check above passed again, sends that.
+	if classifyJobMediaKind(mimeType, origRel.String) == "video" {
+		if extracted != nil {
+			return extracted, "ogg", lm, false, nil
+		}
+		lm.videoRel = strings.TrimSpace(origRel.String)
+		if lm.videoRel == "" {
+			if err := s.worker.FinishFencedDoneTx(ctx, tx, jobID); err != nil {
+				return nil, "", nil, false, err
+			}
+			return nil, "", nil, true, tx.Commit()
+		}
+		return nil, "", lm, false, nil
+	}
+
 	const whisperDirectAudioMaxBytes = 24 << 20
 	srcRel := strings.TrimSpace(origRel.String)
 	if proxyRel.Valid && strings.TrimSpace(proxyRel.String) != "" {
@@ -398,6 +437,64 @@ func (s *Server) prepareWhisperSend(
 		ext = "wav"
 	}
 	return audioBytes, ext, lm, false, nil
+}
+
+// extractWhisperAudio extracts videoRel's sound to a temp file outside
+// archives/ and returns its bytes; the temp dir is always removed. noSound is
+// true when ffprobe finds no audio stream (SCHEMA §11.7).
+func extractWhisperAudio(ctx context.Context, entryDir, videoRel string) (data []byte, noSound bool, err error) {
+	pr, err := media.Probe(ctx, entryDir, videoRel)
+	if err != nil {
+		return nil, false, err
+	}
+	if !pr.HasAudio {
+		return nil, true, nil
+	}
+	tmpDir, err := os.MkdirTemp("", "ts-whisper-*")
+	if err != nil {
+		return nil, false, err
+	}
+	defer os.RemoveAll(tmpDir)
+	out := filepath.Join(tmpDir, "audio.ogg")
+	if err := media.ExtractAudioForTranscription(ctx, entryDir, videoRel, out); err != nil {
+		return nil, false, err
+	}
+	data, err = os.ReadFile(out)
+	return data, false, err
+}
+
+// finishWhisperNoSound ends a video's whisper job with status "none" when it
+// has no sound to transcribe (SCHEMA §11.7), fenced like every other finish.
+func (s *Server) finishWhisperNoSound(ctx context.Context, jobID, entryID, mediaID string) error {
+	defer s.locker.Lock(entryID)()
+	var archiveSlug, entryRel string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT a.slug, e.manifest_relpath FROM entries e JOIN archives a ON a.id = e.archive_id WHERE e.id = ?`,
+		entryID,
+	).Scan(&archiveSlug, &entryRel)
+	tx, txErr := s.db.BeginTx(ctx, nil)
+	if txErr != nil {
+		return jobs.Transient(txErr)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if !s.worker.VerifyLeaseTx(ctx, tx, jobID) {
+		return jobs.ErrLeaseLost
+	}
+	if err != nil {
+		if err := s.worker.FinishFencedDoneTx(ctx, tx, jobID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	archDir := filepath.Join(s.cfg.DataDir, "archives", archiveSlug)
+	manifestAbs, jErr := archive.SafeJoinInside(archDir, filepath.FromSlash(entryRel))
+	if jErr != nil {
+		return jobs.Permanent(jErr)
+	}
+	if err := s.finishWhisperDecisionTx(ctx, tx, jobID, entryID, mediaID, filepath.Dir(manifestAbs), "none"); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Server) finishWhisperDecisionTx(ctx context.Context, tx *sql.Tx, jobID, entryID, mediaID, entryDir, newStatus string) error {

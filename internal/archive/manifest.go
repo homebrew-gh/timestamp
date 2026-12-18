@@ -59,6 +59,7 @@ type EntryManifest struct {
 	Times                 TimesInfo         `json:"times"`
 	Title                 *string           `json:"title"`
 	Body                  *string           `json:"body"`
+	BodyFormat            *string           `json:"body_format,omitempty"` // SCHEMA §11.8: absent = plain text, "html" = rich text v1
 	Caption               *string           `json:"caption"`
 	Location              LocationInfo      `json:"location"`
 	Tags                  []string          `json:"tags"`

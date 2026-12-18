@@ -149,6 +149,8 @@ Not yet shown, carried into Phase 3:
 - Ship the plain, accessible fallback reader inside the core binary so broken themes never lock anyone out.
 - Use it with family for real for several weeks across private and shared entries; fix every workflow and API paper cut.
 - **Agents file memories too** (see [PHASE3_PROPOSALS.md](PHASE3_PROPOSALS.md)): clients and personal agents can bring their own transcript with word timings, server transcription becomes optional, and a narrow `capture` scope lets a person's own agent file new entries wherever it was explicitly allowed, tagged as agent-filed. A thin MCP server over the same API (upload, create, attach transcript, get proof) moves here from Phase 4.
+- **Video recording** (Sam, 17 Dec 2026): the built-in Record screen records video (camera plus microphone) as well as voice, and the server extracts a video's sound with `ffmpeg` before sending it to transcription, so Speaches gets a small audio file rather than the whole video (SCHEMA.md §11.7).
+- **A writing editor for typed entries** (Sam, 17 Dec 2026): headings, text size, bold, italic, underline, strikethrough, lists, quotes and links, stored as a strict, readable HTML subset that the server checks before sealing (SCHEMA.md §11.8).
 - Record from a phone in the browser, play back with words highlighted, and show *Sealing… / Sealed* and the day's world context, so Phase 2's "Done when" can be shown end to end.
 
 **Done when:** Your own family has used it for real for several weeks across private and shared memories, and nothing had to be fixed by editing files by hand.

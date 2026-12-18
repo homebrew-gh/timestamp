@@ -77,3 +77,9 @@ pre.transcript { white-space: pre-wrap; background: var(--bg); padding: 8px; bor
 .words span { cursor: pointer; border-radius: 3px; }
 .words span.now { background: var(--highlight); }
 [hidden] { display: none !important; }
+/* Rich text from the writing editor (SCHEMA §11.8) */
+.plain-text { white-space: pre-wrap; }
+.rich [data-size="small"] { font-size: 0.85em; }
+.rich [data-size="large"] { font-size: 1.25em; }
+.rich [data-size="x-large"] { font-size: 1.6em; }
+.rich blockquote { border-left: 3px solid var(--muted); margin: 0.5em 0; padding-left: 10px; }

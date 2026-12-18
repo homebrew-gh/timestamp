@@ -229,7 +229,8 @@ An `EntrySummary` plus:
 
 ```json
 {
-  "text": "…the full body…",
+  "text": "…the full body, as plain text…",
+  "body_html": null,
   "caption": "…",
   "location": { "label": "Oak Ridge Living Room", "lat": null, "lon": null },
   "sources": [{ "url": "https://…", "citation": "NASA Apollo 11 mission page", "note": null }],
@@ -244,6 +245,7 @@ An `EntrySummary` plus:
 }
 ```
 
+- `text` is always plain text. When the person wrote the entry in the writing editor, `body_html` holds the formatted version: a strict HTML subset (`p`, `h2`, `h3`, `ul`, `ol`, `li`, `blockquote`, `hr`, `br`, `strong`, `em`, `u`, `s`, `span data-size="small|large|x-large"` and `a href` to `http(s)`/`mailto` only), checked by the server, with no scripts, styles or event handlers, so a theme may set it as `innerHTML`. Otherwise it is `null`; show `text`. The grammar is `SCHEMA.md` §11.8.
 - In `Entry`, `media[].transcript` is an object rather than a status string. `origin` is `server`, `supplied` (from the person's agent) or `corrected` (by a person). Word timings come from `media {kind: "words"}`.
 - `seal` is a `Seal` object rather than a status string.
 - `world` is that day's world, the same as `day.world`. `world_pins` are the items someone marked as mattering to this memory.

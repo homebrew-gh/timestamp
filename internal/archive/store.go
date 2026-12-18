@@ -781,6 +781,7 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 	next.Unlock = src.Unlock
 	next.Title = src.Title
 	next.Body = src.Body
+	next.BodyFormat = src.BodyFormat
 	next.Caption = src.Caption
 	next.Location = src.Location
 	next.Tags = src.Tags
@@ -907,6 +908,20 @@ func formatRevisionTimestamp(rfc3339 string) string {
 // retaining unknown top-level fields, unknown nested map keys (location, unlock,
 // revision, times), unknown array-item fields (media, links, sources), and exact json.Number integers.
 func mergeEntryManifestPreservingUnknown(curRaw map[string]any, next EntryManifest) ([]byte, error) {
+	// body_format is a known field written only when set (SCHEMA §11.8): when
+	// next has none, an old value in curRaw must not be carried over as if it
+	// were unknown.
+	if next.BodyFormat == nil && curRaw != nil {
+		if _, has := curRaw["body_format"]; has {
+			trimmed := make(map[string]any, len(curRaw))
+			for k, v := range curRaw {
+				if k != "body_format" {
+					trimmed[k] = v
+				}
+			}
+			curRaw = trimmed
+		}
+	}
 	return mergeStructOverRaw(
 		curRaw,
 		next,

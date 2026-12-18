@@ -100,3 +100,9 @@ audio, video { width: 100%; margin-top: var(--space); }
 .feed-end { text-align: center; padding: calc(var(--space) * 2); }
 .feed-end button { background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: var(--space) calc(var(--space) * 2); }
 .empty { text-align: center; padding: calc(var(--space) * 4) var(--space); }
+/* Rich text from the writing editor (SCHEMA §11.8) */
+.post-rich { margin: 8px 0; line-height: 1.5; }
+.post-rich [data-size="small"] { font-size: 0.85em; }
+.post-rich [data-size="large"] { font-size: 1.25em; }
+.post-rich [data-size="x-large"] { font-size: 1.6em; }
+.post-rich blockquote { border-left: 3px solid currentColor; opacity: 0.85; margin: 0.5em 0; padding-left: 10px; }

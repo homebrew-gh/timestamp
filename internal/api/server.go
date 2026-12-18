@@ -719,7 +719,7 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, auth.ErrConflict), errors.Is(err, archive.ErrConflict):
 		status = http.StatusConflict
 		msg = err.Error()
-	case errors.Is(err, errInvalidTranscript), errors.Is(err, errInvalidTheme), errors.Is(err, errUnknownTheme), errors.Is(err, errInvalidPalette):
+	case errors.Is(err, errInvalidTranscript), errors.Is(err, errInvalidRichText), errors.Is(err, errInvalidTheme), errors.Is(err, errUnknownTheme), errors.Is(err, errInvalidPalette):
 		status = http.StatusBadRequest
 		msg = err.Error()
 	case errors.Is(err, auth.ErrInvalidBody):

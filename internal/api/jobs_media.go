@@ -69,6 +69,7 @@ type loadedJobMedia struct {
 	origRel     string
 	mime        string
 	mediaKind   string
+	videoRel    string // whisper: the video whose sound must be extracted first (SCHEMA §11.7)
 	deleted     bool
 	encrypted   bool
 	readOnly    bool

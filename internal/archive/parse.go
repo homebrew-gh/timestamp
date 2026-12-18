@@ -448,6 +448,9 @@ func extractLenientEntryManifest(m map[string]any) EntryManifest {
 	if v, ok := m["body"].(string); ok {
 		out.Body = &v
 	}
+	if v, ok := m["body_format"].(string); ok {
+		out.BodyFormat = &v
+	}
 	if v, ok := m["caption"].(string); ok {
 		out.Caption = &v
 	}

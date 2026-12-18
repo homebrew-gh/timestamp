@@ -13,6 +13,7 @@ import (
 
 	"github.com/homebrew-gh/timestamp/internal/archive"
 	"github.com/homebrew-gh/timestamp/internal/auth"
+	"github.com/homebrew-gh/timestamp/internal/richtext"
 )
 
 const (
@@ -70,6 +71,11 @@ var (
     img{max-width:100%;height:auto}
     audio,video{width:100%;margin-top:8px}
     a{color:#1d4ed8}
+    .plain{white-space:pre-wrap}
+    .rich [data-size="small"]{font-size:.85em}
+    .rich [data-size="large"]{font-size:1.25em}
+    .rich [data-size="x-large"]{font-size:1.6em}
+    .rich blockquote{border-left:3px solid #d4d4d4;margin:8px 0;padding-left:12px;color:#444}
   </style>
 </head>
 <body>
@@ -85,7 +91,7 @@ var (
   {{if .Encrypted}}
   <div class="box">Client-encrypted entry (ciphertext only).</div>
   {{else}}
-  {{if .Body}}<div class="box"><p>{{.Body}}</p></div>{{end}}
+  {{if .BodyHTML}}<div class="box rich">{{.BodyHTML}}</div>{{else if .Body}}<div class="box plain">{{.Body}}</div>{{end}}
   {{if .Caption}}<p class="meta">{{.Caption}}</p>{{end}}
   {{range .Media}}
   <div class="box">
@@ -172,7 +178,7 @@ func (s *Server) handleReaderList(w http.ResponseWriter, r *http.Request) {
 	visCond, visArgs := visibleEntryWhere("e", p, nowStr, "all")
 	var sb strings.Builder
 	args := make([]any, 0, len(visArgs)+4)
-	sb.WriteString(`SELECT e.id, e.entry_type, e.visibility, e.date_sort, e.title, e.body, e.caption, e.ots_status, e.encryption_mode
+	sb.WriteString(`SELECT e.id, e.entry_type, e.visibility, e.date_sort, e.title, e.body, e.caption, e.ots_status, e.encryption_mode, e.body_format
 	                  FROM entries e
 	                 WHERE e.archive_id = ? AND `)
 	args = append(args, acc.ArchiveID)
@@ -203,8 +209,8 @@ func (s *Server) handleReaderList(w http.ResponseWriter, r *http.Request) {
 	var items []rowItem
 	for rows.Next() {
 		var id, typ, vis, dSort, ots, encMode string
-		var title, body, caption sql.NullString
-		if rows.Scan(&id, &typ, &vis, &dSort, &title, &body, &caption, &ots, &encMode) != nil {
+		var title, body, caption, bodyFmt sql.NullString
+		if rows.Scan(&id, &typ, &vis, &dSort, &title, &body, &caption, &ots, &encMode, &bodyFmt) != nil {
 			continue
 		}
 		heading := dSort
@@ -215,13 +221,14 @@ func (s *Server) handleReaderList(w http.ResponseWriter, r *http.Request) {
 		}
 		excerpt := ""
 		if encMode == "none" {
-			if body.Valid && strings.TrimSpace(body.String) != "" {
-				excerpt = strings.TrimSpace(body.String)
+			plain := archive.SearchableBody(&body.String, viewStr(bodyFmt))
+			if body.Valid && strings.TrimSpace(plain) != "" {
+				excerpt = strings.TrimSpace(plain)
 			} else if caption.Valid && strings.TrimSpace(caption.String) != "" {
 				excerpt = strings.TrimSpace(caption.String)
 			}
-			if len(excerpt) > 200 {
-				excerpt = excerpt[:200] + "..."
+			if r := []rune(excerpt); len(r) > 200 {
+				excerpt = string(r[:200]) + "..."
 			}
 		}
 		items = append(items, rowItem{
@@ -277,7 +284,7 @@ func (s *Server) handleReaderEntry(w http.ResponseWriter, r *http.Request) {
 	query := fmt.Sprintf(
 		`SELECT e.manifest_relpath, u.username, e.visibility, e.encryption_mode,
 		        e.ots_status, e.ots_btc_block, e.ots_verified_utc,
-		        e.date_sort, e.title, e.body, e.caption, e.current_revision
+		        e.date_sort, e.title, e.body, e.caption, e.current_revision, e.body_format
 		   FROM entries e
 		   LEFT JOIN users u ON u.id = e.owner_user_id
 		  WHERE e.archive_id = ? AND e.id = ? AND %s`,
@@ -286,13 +293,13 @@ func (s *Server) handleReaderEntry(w http.ResponseWriter, r *http.Request) {
 	args := append([]any{acc.ArchiveID, entryID}, visArgs...)
 
 	var relpath, vis, encMode, otsStatus, dSort string
-	var ownerName, title, body, caption, verifiedUTC sql.NullString
+	var ownerName, title, body, caption, verifiedUTC, bodyFmt sql.NullString
 	var btcBlock sql.NullInt64
 	var curRev int
 	err = s.db.QueryRowContext(r.Context(), query, args...).Scan(
 		&relpath, &ownerName, &vis, &encMode,
 		&otsStatus, &btcBlock, &verifiedUTC,
-		&dSort, &title, &body, &caption, &curRev,
+		&dSort, &title, &body, &caption, &curRev, &bodyFmt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		readerWriteNotFound(w)
@@ -394,6 +401,16 @@ func (s *Server) handleReaderEntry(w http.ResponseWriter, r *http.Request) {
 		btcPtr = &v
 	}
 
+	// SCHEMA §11.8: a rich body is shown as HTML only when it is valid rich
+	// text v1 (the grammar admits nothing executable); anything else, a
+	// hand-edited invalid body included, is escaped plain text.
+	plainBody := body.String
+	var bodyHTML template.HTML
+	if bodyFmt.Valid && bodyFmt.String == richtext.FormatHTML && richtext.Validate(body.String) == nil {
+		bodyHTML = template.HTML(body.String) // #nosec G203 -- checked against the rich text v1 grammar just above
+		plainBody = ""
+	}
+
 	setReaderHeaders(w)
 	w.WriteHeader(http.StatusOK)
 	_ = readerDetailTmpl.Execute(w, map[string]any{
@@ -408,7 +425,8 @@ func (s *Server) handleReaderEntry(w http.ResponseWriter, r *http.Request) {
 		"BTCBlock":      btcPtr,
 		"VerifiedUTC":   verifiedUTC.String,
 		"Encrypted":     encMode != "none",
-		"Body":          body.String,
+		"Body":          plainBody,
+		"BodyHTML":      bodyHTML,
 		"Caption":       caption.String,
 		"Media":         mediaViews,
 		"WorldItems":    worldViews,

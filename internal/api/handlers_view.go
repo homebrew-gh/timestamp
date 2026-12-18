@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/homebrew-gh/timestamp/internal/auth"
+	"github.com/homebrew-gh/timestamp/internal/richtext"
 )
 
 const viewExcerptMax = 280
@@ -85,7 +86,8 @@ type viewEntrySummary struct {
 	ownerUID     string
 	encrypted    bool
 	readOnly     bool
-	body         *string
+	body         *string // plain text (the plain text of a rich body, SCHEMA §11.8)
+	bodyHTML     *string // the stored rich body when valid rich text v1, else nil
 	caption      *string
 	lat, lon     *float64
 	sourcesJSON  sql.NullString
@@ -221,7 +223,7 @@ func (s *Server) queryViewEntries(ctx context.Context, acc archiveAccess, p *aut
 	                       e.tags_json, e.sources_json, e.shared_event_id, e.ots_status, e.ots_btc_block, e.ots_verified_utc,
 	                       e.manifest_relpath,
 	                       (SELECT r.drafted_by FROM entry_revisions r WHERE r.entry_id = e.id ORDER BY r.version ASC LIMIT 1),
-	                       e.author_entity_id`)
+	                       e.author_entity_id, e.body_format`)
 	from, args := s.viewEntryFrom(acc, p, f)
 	sb.WriteString(from)
 	cmp, dir := "<", "DESC"
@@ -306,7 +308,7 @@ func (s *Server) scanViewEntries(ctx context.Context, acc archiveAccess, p *auth
 	out := []viewEntrySummary{}
 	for rows.Next() {
 		var it viewEntrySummary
-		var ownerUID, label, title, body, caption, place, tagsJ, sharedEv, verified, firstDraftedBy sql.NullString
+		var ownerUID, label, title, body, caption, place, tagsJ, sharedEv, verified, firstDraftedBy, bodyFmt sql.NullString
 		var lat, lon sql.NullFloat64
 		var block sql.NullInt64
 		var encMode, ots string
@@ -317,7 +319,7 @@ func (s *Server) scanViewEntries(ctx context.Context, acc archiveAccess, p *auth
 			&dSort, &dStart, &dEnd, &dPrec, &label,
 			&it.RecordedUTC, &title, &body, &caption, &place, &lat, &lon,
 			&tagsJ, &it.sourcesJSON, &sharedEv, &ots, &block, &verified,
-			&it.manifestRel, &firstDraftedBy, &it.authorID); err != nil {
+			&it.manifestRel, &firstDraftedBy, &it.authorID, &bodyFmt); err != nil {
 			_ = rows.Close()
 			return nil, "", err
 		}
@@ -340,6 +342,14 @@ func (s *Server) scanViewEntries(ctx context.Context, acc archiveAccess, p *auth
 		if !it.encrypted {
 			it.Title = viewStr(title)
 			it.body, it.caption = viewStr(body), viewStr(caption)
+			if bodyFmt.Valid && bodyFmt.String == richtext.FormatHTML && it.body != nil {
+				if richtext.Validate(*it.body) == nil {
+					raw := *it.body
+					it.bodyHTML = &raw
+					plain := richtext.PlainText(raw)
+					it.body = &plain
+				}
+			}
 			it.Place = viewStr(place)
 			if lat.Valid {
 				v := lat.Float64
@@ -733,6 +743,7 @@ func (s *Server) handleViewEntry(w http.ResponseWriter, r *http.Request, p *auth
 	s.writeJSON(w, http.StatusOK, struct {
 		viewEntrySummary
 		Text      *string         `json:"text"`
+		BodyHTML  *string         `json:"body_html"`
 		Caption   *string         `json:"caption"`
 		Location  map[string]any  `json:"location"`
 		Sources   []source        `json:"sources"`
@@ -744,6 +755,7 @@ func (s *Server) handleViewEntry(w http.ResponseWriter, r *http.Request, p *auth
 	}{
 		viewEntrySummary: it,
 		Text:             it.body,
+		BodyHTML:         it.bodyHTML,
 		Caption:          it.caption,
 		Location:         location,
 		Sources:          sources,

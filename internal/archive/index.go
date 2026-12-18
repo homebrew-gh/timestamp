@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/homebrew-gh/timestamp/internal/db"
+	"github.com/homebrew-gh/timestamp/internal/richtext"
 )
 
 // IndexEntryOptions controls shared disk -> SQLite entry indexing across live API
@@ -135,11 +136,15 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 		return err
 	}
 
-	var titleV, bodyV, captionV, locLabel *string
+	var titleV, bodyV, captionV, locLabel, bodyFmtV *string
 	var locLat, locLon *float64
 	if encMode == "none" {
 		titleV = m.Title
 		bodyV = m.Body
+		bodyFmtV = IndexedBodyFormat(m.BodyFormat)
+		if m.BodyFormat != nil && bodyFmtV == nil && opts.Warnings != nil {
+			*opts.Warnings = append(*opts.Warnings, fmt.Sprintf("unknown body_format %q on %s: read as plain text", *m.BodyFormat, m.ID))
+		}
 		captionV = m.Caption
 		locLabel = m.Location.Label
 		locLat = m.Location.Lat
@@ -199,8 +204,8 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 			title, body, caption, location_label, location_lat, location_lon,
 			tags_json, sources_json, ots_status, ots_btc_block, ots_verified_utc,
 			external_id, extensions_json, manifest_relpath, manifest_sha256,
-			current_revision, read_only, deleted_utc, change_seq
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			current_revision, read_only, deleted_utc, change_seq, body_format
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 			owner_user_id = excluded.owner_user_id,
 			author_entity_id = excluded.author_entity_id,
@@ -239,7 +244,8 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 			current_revision = excluded.current_revision,
 			read_only = excluded.read_only,
 			deleted_utc = excluded.deleted_utc,
-			change_seq = excluded.change_seq`,
+			change_seq = excluded.change_seq,
+			body_format = excluded.body_format`,
 		m.ID, opts.ArchiveID, opts.OwnerUserID, authorEntID, sharedEvID,
 		m.Type, m.Provenance, effectiveVis, sharedFromID, sharedFromSHA,
 		m.Unlock.AtUTC, encMode, encPayload,
@@ -249,7 +255,7 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 		titleV, bodyV, captionV, locLabel, locLat, locLon,
 		tagsJ, sourcesJ, otsStat, st.OTS.BTCBlock, st.OTS.VerifiedUTC,
 		m.ExternalID, string(extB), relManifest, opts.ManifestSHA,
-		m.Revision.Version, boolToInt(opts.ReadOnly), st.DeletedUTC, seq,
+		m.Revision.Version, boolToInt(opts.ReadOnly), st.DeletedUTC, seq, bodyFmtV,
 	); err != nil {
 		return err
 	}
@@ -575,7 +581,7 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO entries_fts (entry_id, archive_id, title, body, caption, transcript_text, location_label, tags_text, world_text)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			m.ID, opts.ArchiveID, deref(m.Title), deref(m.Body), deref(m.Caption),
+			m.ID, opts.ArchiveID, deref(m.Title), SearchableBody(m.Body, m.BodyFormat), deref(m.Caption),
 			strings.TrimSpace(transcriptsSB.String()), deref(m.Location.Label),
 			strings.Join(m.Tags, " "), worldText,
 		); err != nil {
@@ -583,4 +589,25 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 		}
 	}
 	return nil
+}
+
+// IndexedBodyFormat is the entries.body_format value for a manifest's
+// body_format (SCHEMA §11.8): "html" for rich text, else NULL. An unknown
+// value is read as plain text.
+func IndexedBodyFormat(f *string) *string {
+	if f != nil && *f == richtext.FormatHTML {
+		h := richtext.FormatHTML
+		return &h
+	}
+	return nil
+}
+
+// SearchableBody is the text of a body for search and plain-text readers:
+// the plain text of a rich body, never its markup (SCHEMA §11.8).
+func SearchableBody(body, format *string) string {
+	b := deref(body)
+	if format != nil && *format == richtext.FormatHTML {
+		return richtext.PlainText(b)
+	}
+	return b
 }

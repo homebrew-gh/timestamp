@@ -29,6 +29,7 @@ type ProbeResult struct {
 	DurationSec *float64
 	Width       *int
 	Height      *int
+	HasAudio    bool // at least one audio stream (SCHEMA §11.7)
 }
 
 // RunFFmpeg executes ffmpeg directly (never via a shell) with -nostdin,
@@ -97,6 +98,9 @@ func Probe(ctx context.Context, entryDir, inputRel string) (ProbeResult, error) 
 
 	durStr := strings.TrimSpace(parsed.Format.Duration)
 	for _, st := range parsed.Streams {
+		if st.CodecType == "audio" {
+			res.HasAudio = true
+		}
 		if st.CodecType == "video" && res.Width == nil && st.Width > 0 && st.Height > 0 {
 			w, h := st.Width, st.Height
 			res.Width = &w
@@ -144,6 +148,26 @@ func TranscodeProxy(ctx context.Context, entryDir, inputRel, mediaKind, tmpOutAb
 	default:
 		return fmt.Errorf("cannot transcode proxy for kind %q", mediaKind)
 	}
+}
+
+// ExtractAudioForTranscription writes the first audio stream of inputRel
+// (inside entryDir) to outAbs as mono 16 kHz Opus at 32 kbit/s in Ogg, the
+// only thing a video's transcription request carries (SCHEMA §11.7). It uses
+// the same hardened runner as every other ffmpeg call (§10.2).
+func ExtractAudioForTranscription(ctx context.Context, entryDir, inputRel, outAbs string) error {
+	if err := RunFFmpeg(ctx, entryDir, inputRel,
+		"-vn",
+		"-map", "0:a:0",
+		"-ac", "1",
+		"-ar", "16000",
+		"-c:a", "libopus",
+		"-b:a", "32k",
+		"-f", "ogg",
+		outAbs,
+	); err != nil {
+		return err
+	}
+	return VerifyNonEmptyFile(outAbs)
 }
 
 func runHardenedBinary(ctx context.Context, bin string, timeout time.Duration, args ...string) error {
