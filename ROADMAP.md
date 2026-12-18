@@ -140,8 +140,8 @@ The server is assumed to face the internet someday, so the auth hardening stays 
 - A real voice note was recorded in the browser and transcribed by local Whisper (Speaches, distil-large-v3), with word timings stored.
 
 Not yet shown, carried into Phase 3:
-- Recording from a **phone**. The server so far only answers on the laptop; phone access arrives with the Start9 package or a tunnel.
-- **Citadel Wire** attaching. It is waiting on the feed URL from Sam.
+- Recording from a **phone**. The server so far only answers on the laptop; phone access arrives with the Start9 package. The Grokbot tunnel test waits until the Start9 package is built (Sam, 18 Dec 2026).
+- **Citadel Wire** attaching. Shown on 18 Dec 2026 after the E9 fix (3a5b256): an entry dated 17 Dec got exactly one Daily Wire, the 17 Dec edition (21:30 UTC, edition `daily`), next to that day's weather, through staging and promote-on-entry. 16 Dec could not be shown because the server was off all of 17 Dec UTC, and capture never goes back for missed days (SCHEMA §10.9).
 - **Word highlighting** during playback, checked by eye in a theme.
 
 ### Phase 3: Daily family app (dogfooding)
@@ -193,6 +193,7 @@ Not yet shown, carried into Phase 3:
 - Freeze what daily use proved out: publish JSON Schemas (`entry.json`, `entry.state.json`, `archive.json`, `entities.json`, `legacy.json`, world snapshots), OpenAPI 3.1, MCP tool schemas, a sample archive, and a validation/conformance suite.
 - Write concise docs: export `README.md`, "Build a frontend in an afternoon", "Write a world adapter", and "How sealing works".
 - Publish Docker image and StartOS package; apply license; tag `v0.1.0`.
+- Grokbot tunnel test, once the StartOS package is built (moved here from Phase 3 by Sam, 18 Dec 2026).
 
 **Done when:** Someone outside the project can validate the sample archive, deploy via Docker/StartOS, and build a minimal custom frontend or importer from the docs alone.
 
