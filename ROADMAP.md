@@ -2,7 +2,7 @@
 
 How we get from planning documents to a lean, durable, open-source self-hosted archive that real families use and agents/frontends can bolt onto. See [BRIEF.md](BRIEF.md) for what TimeStamp is and isn't, [PLANNING.md](PLANNING.md) for product rationale, and [SCHEMA.md](SCHEMA.md) for the data model.
 
-Revised 13 Dec 2026.
+Revised 18 Dec 2026.
 
 ## What we are building
 
@@ -13,7 +13,7 @@ It is not a commercial SaaS, not a passive digital-exhaust hoarder, and not proj
 The deliverables, in order of priority:
 
 1. **The working core server & plain-folder archive:** a small Go binary + SQLite index + self-describing disk folders that rebuild cleanly from disk.
-2. **The daily-use app & themes:** the Recordist 3D Chamber and Heirloom Journal frontends (plus a plain accessible fallback reader) tested through real family use.
+2. **The daily-use app & themes:** a shell with swappable themes (plus a plain accessible fallback reader) used day to day.
 3. **Agent & connector interop:** scoped MCP tools and clean API hooks (`external_id`, `extensions`) for Immich, NAS archives, and bolt-on apps.
 4. **The published specification & conformance suite:** formal JSON Schemas, OpenAPI 3.1, a sample archive, and validation tests *extracted from the battle-tested v0.1 implementation*.
 
@@ -144,17 +144,16 @@ Not yet shown, carried into Phase 3:
 - **Citadel Wire** attaching. Shown on 18 Dec 2026 after the E9 fix (3a5b256): an entry dated 17 Dec got exactly one Daily Wire, the 17 Dec edition (21:30 UTC, edition `daily`), next to that day's weather, through staging and promote-on-entry. 16 Dec could not be shown because the server was off all of 17 Dec UTC, and capture never goes back for missed days (SCHEMA §10.9).
 - **Word highlighting** during playback, checked by eye in a theme.
 
-### Phase 3: Daily family app (dogfooding)
+### Phase 3: Daily family app — Completed (18 Dec 2026)
 
-- Extract a thin shared headless browser client (`TimeStampCore`) and connect both [`index.html`](index.html) (Recordist 3D) and [`heirloom.html`](heirloom.html) (Heirloom Journal) to `/api/v1/...`, replacing `localStorage` demo data.
-- Ship the plain, accessible fallback reader inside the core binary so broken themes never lock anyone out.
-- Use it with family for real for several weeks across private and shared entries; fix every workflow and API paper cut.
-- **Agents file memories too** (see [PHASE3_PROPOSALS.md](PHASE3_PROPOSALS.md)): clients and personal agents can bring their own transcript with word timings, server transcription becomes optional, and a narrow `capture` scope lets a person's own agent file new entries wherever it was explicitly allowed, tagged as agent-filed. A thin MCP server over the same API (upload, create, attach transcript, get proof) moves here from Phase 4.
-- **Video recording** (Sam, 17 Dec 2026): the built-in Record screen records video (camera plus microphone) as well as voice, and the server extracts a video's sound with `ffmpeg` before sending it to transcription, so Speaches gets a small audio file rather than the whole video (SCHEMA.md §11.7).
-- **A writing editor for typed entries** (Sam, 17 Dec 2026): headings, text size, bold, italic, underline, strikethrough, lists, quotes and links, stored as a strict, readable HTML subset that the server checks before sealing (SCHEMA.md §11.8).
-- Record from a phone in the browser, play back with words highlighted, and show *Sealing… / Sealed* and the day's world context, so Phase 2's "Done when" can be shown end to end.
+- **Interfaces** (SCHEMA §11.2, §11.5, §11.6): a shell with sandboxed, display-only themes, the theme API and theme kit, personal themes, light and dark mode, colour palettes, the built-in wall view, and the plain fallback reader at `/read/` inside the core binary, so a broken theme never locks anyone out. This replaced the earlier plan to port the Recordist 3D and Heirloom Journal demos onto a shared client; which theme comes standard is decided later (Sam, 18 Dec 2026).
+- **Agents file memories too** (see [PHASE3_PROPOSALS.md](PHASE3_PROPOSALS.md)): clients and personal agents bring their own transcript with word timings, server transcription is optional, a narrow `capture` scope lets a person's own agent file entries wherever it was explicitly allowed (§11.3), and a thin MCP server over the same API with revocable, editable keys and an OpenAPI spec (§11.4, §11.9).
+- **Video recording** (§11.7) and **a writing editor for typed entries** (§11.8).
+- **Search by meaning** (§11.10), pulled forward from Phase 4.
 
-**Done when:** Your own family has used it for real for several weeks across private and shared memories, and nothing had to be fixed by editing files by hand.
+**Closed by Sam on 18 Dec 2026.** The original gate, several weeks of real family use, was dropped as unrealistic. Problems found in daily use are fixed as they come up. Carried forward:
+- Recording from a **phone**, and the Phase 2 demo end to end on one. Phone access arrives with the Start9 package (Phase 6), and the Grokbot tunnel test waits for that package.
+- **Word highlighting** during playback, checked by eye in a theme.
 
 ### Phase 4: Agents (MCP), external media & bolt-ons
 
@@ -162,8 +161,12 @@ Not yet shown, carried into Phase 3:
 - The approval list: drafts proposed by agents and importers wait for a person, labelled with who drafted them and why.
 - The `/changes` sync feed (`change_seq`, `entry_removals`, `sync_epoch`), for phone and TV clients and for other apps following TimeStamp. Adding `change_seq` to an existing database numbers every entry the same way `reindex` does.
 - Interop endpoints from the suite contract: `timestamp:<type>:<id>` refs, cards (`/cards`), the `record_links` index and link endpoints, backlink notices (`record_backlinks`, `POST /backlinks`), and peer cards (`/peer-cards`, using tokens each person grants in other apps).
-- Curated media attach from Immich API and read-only NAS/home-video folders (plus Google Drive / `rclone` copy-on-attach).
+- Curated media attach from Immich API and read-only NAS/home-video folders (NAS-linked media, Sam 18 Dec 2026) (plus Google Drive / `rclone` copy-on-attach).
 - **Search by meaning** (Sam, 18 Dec 2026): an optional, local embedding model so search finds entries by what they are about, not only their exact words, blended with full-text search and limited to what each person can see; with "related entries"; themes later. Built ahead of the rest of Phase 4 with nomic-embed-text as the default model and stemmed full-text search (SCHEMA §11.10, INVARIANTS rule 29, decisions in [SEMANTIC_SEARCH_PROPOSALS.md](SEMANTIC_SEARCH_PROPOSALS.md)).
+- **Entry dates in local time** (Sam, 18 Dec 2026): entries are dated in UTC today, so anything recorded after about 7 PM Eastern lands on the next day. Do this first.
+- **PDF and document uploads** (Sam, 18 Dec 2026), which the agent test below needs.
+- **Search by meaning for images and video** (Sam, 18 Dec 2026), for example with EmbeddingGemma 2, which places text, images, video and audio in one space.
+- **Filling in missed world days** (Sam, 18 Dec 2026): the weather and news snapshots for days the server was off, which nightly capture never goes back for today (SCHEMA §10.9). A spec change, so it needs a written proposal first.
 - Historical world adapters (FRED, Chronicling America) + optional external CLI/webhook adapter hook if an out-of-process adapter is genuinely needed.
 - **Agent test:** give an AI agent the MCP tools and mixed material (documents, emails, photos) and ask it to assemble a timeline; log every point of friction.
 - **Suite test** (the homebrew-suite plan's first thin slice): a rebuilt CypherLog links a home project to a TimeStamp shared event and a FiatLife budget card; an agent answers "how's the kitchen remodel going?" across the three apps and drafts a TimeStamp entry that a person approves.
@@ -208,6 +211,7 @@ Not yet shown, carried into Phase 3:
 - Shared news cache (only with explicit permission from sources).
 - Umbrel package.
 - Physical archive cubes.
+- A 3D museum theme (Sam, 18 Dec 2026). Themes do not wait on phases, so this can happen any time.
 
 ## Decisions needed
 
