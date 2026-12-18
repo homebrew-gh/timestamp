@@ -3,7 +3,8 @@ package api
 // Search by meaning (SCHEMA §11.10, INVARIANTS rule 29). A fake embeddings
 // service stands in for nomic-embed-text: words from a small table of
 // concepts ("farm", "barn", "hay" ...) share one dimension, so "farm" is near
-// "barn" in meaning although no word matches. Every text the server sends is
+// "barn" in meaning although no word matches (other words add only a little
+// noise, so entries about one concept score close together). Every text the server sends is
 // recorded, so a test can prove what never left the server.
 
 import (
@@ -43,7 +44,7 @@ var invSemConcepts = map[string]int{
 const invSemDim = 64
 
 // invSemVector is the fake model: concept words count 1 in their concept's
-// dimension, every other word 0.3 in a hashed dimension.
+// dimension, every other word 0.05 in a hashed dimension.
 func invSemVector(text string) []float64 {
 	v := make([]float64, invSemDim)
 	for _, w := range strings.Fields(strings.ToLower(text)) {
@@ -54,7 +55,7 @@ func invSemVector(text string) []float64 {
 		}
 		h := fnv.New32a()
 		_, _ = h.Write([]byte(w))
-		v[3+int(h.Sum32()%(invSemDim-3))] += 0.3
+		v[3+int(h.Sum32()%(invSemDim-3))] += 0.05
 	}
 	return v
 }

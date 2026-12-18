@@ -23,7 +23,7 @@ import (
 // embedConfig is one consistent view of the embedding settings.
 type embedConfig struct {
 	url, model, queryPrefix, docPrefix string
-	minScore                           float64
+	minScore, margin                   float64
 }
 
 func (c embedConfig) modelKey() string { return c.model + "|" + c.docPrefix }
@@ -52,11 +52,15 @@ func embedConfigFrom(cfg config.Config) embedConfig {
 	if cfg.EmbedMinScore != nil {
 		floor = *cfg.EmbedMinScore
 	}
-	return embedConfig{url: strings.TrimSpace(cfg.EmbedURL), model: model, queryPrefix: q, docPrefix: d, minScore: floor}
+	margin := config.DefaultEmbedMargin
+	if cfg.EmbedMargin != nil {
+		margin = *cfg.EmbedMargin
+	}
+	return embedConfig{url: strings.TrimSpace(cfg.EmbedURL), model: model, queryPrefix: q, docPrefix: d, minScore: floor, margin: margin}
 }
 
 // SetEmbedding configures the embeddings service for tests (SCHEMA §11.10,
-// §10.8): prefixes from the model name, floor 0.5.
+// §10.8): prefixes from the model name, default floor and margin.
 func (s *Server) SetEmbedding(rawURL, model string) {
 	model = strings.TrimSpace(model)
 	if model == "" {
@@ -64,7 +68,7 @@ func (s *Server) SetEmbedding(rawURL, model string) {
 	}
 	q, d := embedDefaultPrefixes(model)
 	s.seamMu.Lock()
-	s.embed = embedConfig{url: strings.TrimSpace(rawURL), model: model, queryPrefix: q, docPrefix: d, minScore: config.DefaultEmbedMinScore}
+	s.embed = embedConfig{url: strings.TrimSpace(rawURL), model: model, queryPrefix: q, docPrefix: d, minScore: config.DefaultEmbedMinScore, margin: config.DefaultEmbedMargin}
 	s.seamMu.Unlock()
 }
 

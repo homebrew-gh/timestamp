@@ -111,6 +111,7 @@ func runServe(args []string) int {
 		"embed-query-prefix":     true,
 		"embed-doc-prefix":       true,
 		"embed-min-score":        true,
+		"embed-margin":           true,
 	})
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
@@ -137,7 +138,8 @@ func runServe(args []string) int {
 	embedModel := fs.String("embed-model", defaultEmbedModel, "embedding model name")
 	embedQueryPrefix := fs.String("embed-query-prefix", os.Getenv("EMBED_QUERY_PREFIX"), "text put before search queries (default: the model's own)")
 	embedDocPrefix := fs.String("embed-doc-prefix", os.Getenv("EMBED_DOC_PREFIX"), "text put before entry passages (default: the model's own)")
-	embedMinScore := fs.String("embed-min-score", os.Getenv("EMBED_MIN_SCORE"), "similarity floor for search by meaning (default 0.5)")
+	embedMinScore := fs.String("embed-min-score", os.Getenv("EMBED_MIN_SCORE"), "similarity floor for search by meaning (default 0.45)")
+	embedMargin := fs.String("embed-margin", os.Getenv("EMBED_MARGIN"), "keep meaning matches within this much of the best one; 0 turns it off (default 0.08)")
 	_ = fs.Parse(reordered)
 	setFlags := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
@@ -156,6 +158,15 @@ func runServe(args []string) int {
 			return 1
 		}
 		minScorePtr = &f
+	}
+	var marginPtr *float64
+	if raw := strings.TrimSpace(*embedMargin); raw != "" {
+		f, err := strconv.ParseFloat(raw, 64)
+		if err != nil || f < 0 || f > 2 {
+			fmt.Fprintf(os.Stderr, "invalid --embed-margin %q: want a number from 0 to 2\n", raw)
+			return 1
+		}
+		marginPtr = &f
 	}
 
 	absData, err := config.ResolveDataDir(*dataDir)
@@ -199,6 +210,7 @@ func runServe(args []string) int {
 		EmbedQueryPrefix:         queryPrefixPtr,
 		EmbedDocPrefix:           docPrefixPtr,
 		EmbedMinScore:            minScorePtr,
+		EmbedMargin:              marginPtr,
 	}
 	if err := config.EnsureLayout(cfg.DataDir); err != nil {
 		fmt.Fprintf(os.Stderr, "layout error: %v\n", err)

@@ -23,8 +23,9 @@ type Scored struct {
 }
 
 // BestPassage scores each candidate by its best passage against q, keeping
-// those at or above floor, best first (ties by id, larger first), at most max.
-func BestPassage(q []float32, candidates []string, vecs map[string][][]float32, floor float64, max int) []Scored {
+// those at or above floor and, when margin > 0, within margin of the best
+// candidate's score; best first (ties by id, larger first), at most max.
+func BestPassage(q []float32, candidates []string, vecs map[string][][]float32, floor, margin float64, max int) []Scored {
 	var out []Scored
 	for _, id := range candidates {
 		best, ok := -2.0, false
@@ -43,6 +44,14 @@ func BestPassage(q []float32, candidates []string, vecs map[string][][]float32, 
 		}
 		return out[i].ID > out[j].ID
 	})
+	if margin > 0 && len(out) > 0 {
+		cut := out[0].Score - margin
+		n := 0
+		for n < len(out) && out[n].Score >= cut {
+			n++
+		}
+		out = out[:n]
+	}
 	if max > 0 && len(out) > max {
 		out = out[:max]
 	}

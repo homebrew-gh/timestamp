@@ -193,7 +193,7 @@ func (s *Server) rankedEntryIDs(ctx context.Context, q url.Values, p *auth.Princ
 		if err != nil {
 			return nil, nil, err
 		}
-		scored := semantic.BestPassage(m.queryVec, candidates, s.entryVectors(ctx, m.embedCfg), m.embedCfg.minScore, rankedPerHalf)
+		scored := semantic.BestPassage(m.queryVec, candidates, s.entryVectors(ctx, m.embedCfg), m.embedCfg.minScore, m.embedCfg.margin, rankedPerHalf)
 		ids := make([]string, len(scored))
 		for i, sc := range scored {
 			ids[i] = sc.ID
@@ -336,7 +336,7 @@ func (s *Server) handleRelatedEntries(w http.ResponseWriter, r *http.Request, p 
 			kept = append(kept, id)
 		}
 	}
-	scored := semantic.BestPassage(center, kept, vecs, c.minScore, limit)
+	scored := semantic.BestPassage(center, kept, vecs, c.minScore, c.margin, limit)
 	ids := make([]string, len(scored))
 	for i, sc := range scored {
 		ids[i] = sc.ID

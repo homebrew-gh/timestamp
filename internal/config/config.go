@@ -56,6 +56,7 @@ type Config struct {
 	EmbedQueryPrefix         *string  // nil = the model's built-in prefix
 	EmbedDocPrefix           *string  // nil = the model's built-in prefix
 	EmbedMinScore            *float64 // nil = DefaultEmbedMinScore
+	EmbedMargin              *float64 // nil = DefaultEmbedMargin
 	OTSEnabled               bool
 	OTSCalendars             []string
 	OutboundAllowedHosts     []string
@@ -245,5 +246,6 @@ func writeSecretAtomic(path string, data []byte, perm os.FileMode) error {
 // Search by meaning defaults (SCHEMA.md §11.10).
 const (
 	DefaultEmbedModel    = "nomic-embed-text"
-	DefaultEmbedMinScore = 0.5
+	DefaultEmbedMinScore = 0.45
+	DefaultEmbedMargin   = 0.08
 )

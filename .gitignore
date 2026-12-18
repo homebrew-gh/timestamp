@@ -15,3 +15,6 @@
 # OS / editor noise
 .DS_Store
 Thumbs.db
+
+# Local model servers and models for trying search by meaning (not committed)
+/.local/
