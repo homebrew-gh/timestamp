@@ -55,6 +55,7 @@ func (s *Server) StartWorker(ctx context.Context) {
 		}
 	}()
 	go s.worker.RunLoop(ctx, 2*time.Second)
+	s.StartEmbedder(ctx) // search by meaning (SCHEMA §11.10); idle when off
 }
 
 type mediaJobPayload struct {

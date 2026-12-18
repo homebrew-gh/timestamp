@@ -145,6 +145,14 @@ A failure message starts with the finding it guards, e.g. `[R3-N1]`. Look that I
     - Media is never cached as `public`, and its type comes from its bytes, never from the uploader.
 28. **Email can't be used to flood an inbox or find an account** (SCHEMA §10.7). Password reset always answers the same `202`; at most 3 emails per address per hour; a used reset link revokes everything that account had signed in.
 
+## 6. Search by meaning (Phase 4 bolt-on)
+
+29. **Search by meaning never reaches past what a person may see, and never needs the model to stay correct** (SCHEMA §11.10).
+    - A hidden entry is never scored, ranked or returned by `match=meaning|both` or by `related`; `related` on a hidden entry is identical to a missing one.
+    - Encrypted, deleted, fail-closed and draft text never reaches the embedding service.
+    - The vector cache lives outside the database and `archives/`: live == rebuilt holds without it, `reindex` keeps it, and a hard delete removes the entry's vectors.
+    - With no service configured, or the service down, search answers with words, never an error.
+
 ## Which tests enforce which rule
 
 Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting with `TestDrill` or `TestInvAuthDrill` need `-tags drills`.
@@ -179,3 +187,4 @@ Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting
 | 26 | `TestInvP2OutIPAllowedTable`, `TestInvP2OutNoEnvProxy`, `TestInvP2OutUserClientBlocksLoopback`, `TestInvP2OutAdminClientAllowlist`, `TestInvP2OutRedirects`, `TestInvP2OutChannelSchemes`, `TestInvP2OutChannelErrorsDontEcho`, `TestInvP2TxEndpointLocalClassification`, `TestInvP2TxRemoteGate`, `TestInvP2TxSendTimeCheck`, `TestInvP2TxOptInNotInheritedByShare` |
 | 27 | `TestInvP2UpProtocolExactCodes`, `TestInvP2UpWhoMayTouchAnUpload`, `TestInvP2UpOneWriterPerUpload`, `TestInvP2UpQuota`, `TestInvP2UpAttachOnceByRename`, `TestInvP2MediaOwnerHeadersAndRange`, `TestInvP2MediaHiddenEqualsMissing`, `TestInvP2MediaTypeFromBytes`, `TestInvP2MediaEncryptedOriginalOnly` |
 | 28 | `TestInvP2MailResetAlwaysSame202AndCapsSends`, `TestInvP2MailResetConfirmRevokesEverything` |
+| 29 | `TestInvSemSearchNeverRanksHidden`, `TestInvSemRelatedHiddenEqualsMissing`, `TestInvSemOnlyEligibleTextIsSent`, `TestInvSemCacheOutsideRebuild`, `TestInvSemHardDeleteForgetsVectors`, `TestInvSemFallsBackToWords`, `TestInvSemFindsByMeaning`, `TestInvSemStemming` |

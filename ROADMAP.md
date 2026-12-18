@@ -48,6 +48,7 @@ How to read the "How" column:
 | Media processing | FFmpeg / ffprobe | Sidecar | Playback proxies, audio extraction, thumbnails, durations, container metadata |
 | Photo metadata | Pure-Go EXIF (`evanoberholster/imagemeta`) + `ffprobe` | Library / sidecar | Keeps Perl/ExifTool out of core runtime requirements; ExifTool stays optional |
 | Transcription | WhisperX, Speaches, whisper.cpp server | Sidecar | Any OpenAI-compatible transcription endpoint; WhisperX gives word timings |
+| Search by meaning | Ollama, llama.cpp server, TEI or Infinity with a small embedding model (e.g. nomic-embed-text) | Sidecar (optional) | Any OpenAI-compatible `/v1/embeddings` endpoint (`EMBED_URL`), local hosts only; the Start9 package ships it as an optional container. SCHEMA §11.10 |
 | Sealing | OpenTimestamps public calendar HTTP API (pure Go) | Library / pattern | Stamps and upgrades `.ots` proofs without bundling Python; proofs verify independently with the reference `ots` CLI |
 | Opt-in encryption | `age` (`filippo.io/age`) | Library | 256-bit passphrase mode (`scrypt`) |
 | Passwords | `golang.org/x/crypto` (argon2id) | Library | Password and token hashing |
@@ -162,6 +163,7 @@ Not yet shown, carried into Phase 3:
 - The `/changes` sync feed (`change_seq`, `entry_removals`, `sync_epoch`), for phone and TV clients and for other apps following TimeStamp. Adding `change_seq` to an existing database numbers every entry the same way `reindex` does.
 - Interop endpoints from the suite contract: `timestamp:<type>:<id>` refs, cards (`/cards`), the `record_links` index and link endpoints, backlink notices (`record_backlinks`, `POST /backlinks`), and peer cards (`/peer-cards`, using tokens each person grants in other apps).
 - Curated media attach from Immich API and read-only NAS/home-video folders (plus Google Drive / `rclone` copy-on-attach).
+- **Search by meaning** (Sam, 18 Dec 2026): an optional, local embedding model so search finds entries by what they are about, not only their exact words, blended with full-text search and limited to what each person can see; with "related entries"; themes later. Built ahead of the rest of Phase 4 with nomic-embed-text as the default model and stemmed full-text search (SCHEMA §11.10, INVARIANTS rule 29, decisions in [SEMANTIC_SEARCH_PROPOSALS.md](SEMANTIC_SEARCH_PROPOSALS.md)).
 - Historical world adapters (FRED, Chronicling America) + optional external CLI/webhook adapter hook if an out-of-process adapter is genuinely needed.
 - **Agent test:** give an AI agent the MCP tools and mixed material (documents, emails, photos) and ask it to assemble a timeline; log every point of friction.
 - **Suite test** (the homebrew-suite plan's first thin slice): a rebuilt CypherLog links a home project to a TimeStamp shared event and a FiatLife budget card; an agent answers "how's the kitchen remodel going?" across the three apps and drafts a TimeStamp entry that a person approves.

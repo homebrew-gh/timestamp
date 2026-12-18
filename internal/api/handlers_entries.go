@@ -84,6 +84,16 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 		s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid limit"})
 		return
 	}
+	mode, err := s.parseSearchMode(r.Context(), q)
+	if err != nil {
+		s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if mode.ranked {
+		// Search by meaning or by relevance (SCHEMA §11.10).
+		s.writeRankedList(w, r, p, acc.ArchiveID, scope, limit, mode)
+		return
+	}
 	var after *entriesCursor
 	if raw := q.Get("cursor"); raw != "" {
 		c, ok := decodeEntriesCursor(raw)
@@ -98,16 +108,7 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 
 	var sb strings.Builder
 	args := []any{}
-	sb.WriteString(`SELECT e.id, e.owner_user_id, u.username, e.entry_type, e.provenance, e.visibility,
-	                       e.shared_from_entry_id, e.shared_from_sha256,
-	                       sf.visibility, COALESCE(sf.unlock_at_utc, ''), COALESCE(sf.deleted_utc, ''),
-	                       e.date_sort, e.date_start, e.date_end, e.date_precision, e.date_timezone, e.date_display_label,
-	                       e.recorded_utc, e.recorded_timezone, e.title, e.body, e.caption,
-	                       e.location_label, e.tags_json, e.shared_event_id, e.current_revision, e.ots_status,
-	                       e.body_format
-	                  FROM entries e
-	                  LEFT JOIN users u ON u.id = e.owner_user_id
-	                  LEFT JOIN entries sf ON sf.id = e.shared_from_entry_id`)
+	sb.WriteString(entrySummarySelect)
 
 	ftsQuery := strings.TrimSpace(q.Get("q"))
 	if ftsQuery != "" {
@@ -156,81 +157,12 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 	}
 	defer rows.Close()
 
-	type entrySummary struct {
-		ID               string   `json:"id"`
-		OwnerUsername    string   `json:"owner_username"`
-		Type             string   `json:"type"`
-		Provenance       string   `json:"provenance"`
-		Visibility       string   `json:"visibility"`
-		SharedFromID     *string  `json:"shared_from_entry_id,omitempty"`
-		DateSort         string   `json:"date_sort"`
-		DateStart        string   `json:"date_start"`
-		DateEnd          string   `json:"date_end"`
-		DatePrecision    string   `json:"date_precision"`
-		DateDisplayLabel *string  `json:"date_display_label"`
-		RecordedUTC      string   `json:"recorded_utc"`
-		Title            *string  `json:"title"`
-		Body             *string  `json:"body"`
-		BodyFormat       *string  `json:"body_format"`
-		Caption          *string  `json:"caption"`
-		LocationLabel    *string  `json:"location_label"`
-		Tags             []string `json:"tags"`
-		SharedEventID    *string  `json:"shared_event_id"`
-		CurrentRevision  int      `json:"current_revision"`
-		OTSStatus        string   `json:"ots_status"`
-	}
 	out := []entrySummary{}
 	for rows.Next() {
-		var it entrySummary
-		var ownerUID, ownerName, sharedFromID, sharedFromSHA, sfVis, dateTZ, dispLabel, recTZ, title, body, caption, locLabel, tagsJ, sharedEv sql.NullString
-		var sfUnlock, sfDel string
-		var bodyFmt sql.NullString
-		if err := rows.Scan(
-			&it.ID, &ownerUID, &ownerName, &it.Type, &it.Provenance, &it.Visibility,
-			&sharedFromID, &sharedFromSHA,
-			&sfVis, &sfUnlock, &sfDel,
-			&it.DateSort, &it.DateStart, &it.DateEnd, &it.DatePrecision, &dateTZ, &dispLabel,
-			&it.RecordedUTC, &recTZ, &title, &body, &caption,
-			&locLabel, &tagsJ, &sharedEv, &it.CurrentRevision, &it.OTSStatus,
-			&bodyFmt,
-		); err != nil {
+		it, err := scanEntrySummary(rows, p, nowStr)
+		if err != nil {
 			s.writeError(w, err)
 			return
-		}
-		// Keep RecordedTimezone scan aligned: re-assign DateDisplayLabel cleanly!
-		if ownerName.Valid {
-			it.OwnerUsername = ownerName.String
-		}
-		if ownerUID.String == p.UserID && sharedFromID.Valid && sfVis.Valid && sfDel == "" &&
-			p.AllowsVisibility(sfVis.String) && (sfUnlock == "" || sfUnlock <= nowStr) {
-			it.SharedFromID = &sharedFromID.String
-		}
-		if dispLabel.Valid {
-			it.DateDisplayLabel = &dispLabel.String
-		} else {
-			it.DateDisplayLabel = nil
-		}
-		if title.Valid {
-			it.Title = &title.String
-		}
-		if body.Valid {
-			it.Body = &body.String
-		}
-		if bodyFmt.Valid {
-			it.BodyFormat = &bodyFmt.String
-		}
-		if caption.Valid {
-			it.Caption = &caption.String
-		}
-		if locLabel.Valid {
-			it.LocationLabel = &locLabel.String
-		}
-		if sharedEv.Valid {
-			it.SharedEventID = &sharedEv.String
-		}
-		it.Tags = []string{}
-		if tagsJ.Valid {
-			_ = json.Unmarshal([]byte(tagsJ.String), &it.Tags)
 		}
 		out = append(out, it)
 	}
@@ -244,7 +176,104 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 		last := out[len(out)-1]
 		next = encodeEntriesCursor(entriesCursor{DateSort: last.DateSort, ID: last.ID})
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"entries": out, "next_cursor": next})
+	resp := map[string]any{"entries": out, "next_cursor": next}
+	if mode.hasSection {
+		resp["search"] = mode.section()
+	}
+	s.writeJSON(w, http.StatusOK, resp)
+}
+
+// entrySummarySelect is the list query's columns and joins; callers add
+// WHERE, ORDER and LIMIT (SCHEMA §8; §11.10 reuses it for ranked lists).
+const entrySummarySelect = `SELECT e.id, e.owner_user_id, u.username, e.entry_type, e.provenance, e.visibility,
+	                       e.shared_from_entry_id, e.shared_from_sha256,
+	                       sf.visibility, COALESCE(sf.unlock_at_utc, ''), COALESCE(sf.deleted_utc, ''),
+	                       e.date_sort, e.date_start, e.date_end, e.date_precision, e.date_timezone, e.date_display_label,
+	                       e.recorded_utc, e.recorded_timezone, e.title, e.body, e.caption,
+	                       e.location_label, e.tags_json, e.shared_event_id, e.current_revision, e.ots_status,
+	                       e.body_format
+	                  FROM entries e
+	                  LEFT JOIN users u ON u.id = e.owner_user_id
+	                  LEFT JOIN entries sf ON sf.id = e.shared_from_entry_id`
+
+// entrySummary is one item of an entry list.
+type entrySummary struct {
+	ID               string   `json:"id"`
+	OwnerUsername    string   `json:"owner_username"`
+	Type             string   `json:"type"`
+	Provenance       string   `json:"provenance"`
+	Visibility       string   `json:"visibility"`
+	SharedFromID     *string  `json:"shared_from_entry_id,omitempty"`
+	DateSort         string   `json:"date_sort"`
+	DateStart        string   `json:"date_start"`
+	DateEnd          string   `json:"date_end"`
+	DatePrecision    string   `json:"date_precision"`
+	DateDisplayLabel *string  `json:"date_display_label"`
+	RecordedUTC      string   `json:"recorded_utc"`
+	Title            *string  `json:"title"`
+	Body             *string  `json:"body"`
+	BodyFormat       *string  `json:"body_format"`
+	Caption          *string  `json:"caption"`
+	LocationLabel    *string  `json:"location_label"`
+	Tags             []string `json:"tags"`
+	SharedEventID    *string  `json:"shared_event_id"`
+	CurrentRevision  int      `json:"current_revision"`
+	OTSStatus        string   `json:"ots_status"`
+}
+
+// scanEntrySummary reads one entrySummarySelect row for caller p.
+func scanEntrySummary(rows *sql.Rows, p *auth.Principal, nowStr string) (entrySummary, error) {
+	var it entrySummary
+	var ownerUID, ownerName, sharedFromID, sharedFromSHA, sfVis, dateTZ, dispLabel, recTZ, title, body, caption, locLabel, tagsJ, sharedEv sql.NullString
+	var sfUnlock, sfDel string
+	var bodyFmt sql.NullString
+	if err := rows.Scan(
+		&it.ID, &ownerUID, &ownerName, &it.Type, &it.Provenance, &it.Visibility,
+		&sharedFromID, &sharedFromSHA,
+		&sfVis, &sfUnlock, &sfDel,
+		&it.DateSort, &it.DateStart, &it.DateEnd, &it.DatePrecision, &dateTZ, &dispLabel,
+		&it.RecordedUTC, &recTZ, &title, &body, &caption,
+		&locLabel, &tagsJ, &sharedEv, &it.CurrentRevision, &it.OTSStatus,
+		&bodyFmt,
+	); err != nil {
+		return it, err
+	}
+	// Keep RecordedTimezone scan aligned: re-assign DateDisplayLabel cleanly!
+	if ownerName.Valid {
+		it.OwnerUsername = ownerName.String
+	}
+	if ownerUID.String == p.UserID && sharedFromID.Valid && sfVis.Valid && sfDel == "" &&
+		p.AllowsVisibility(sfVis.String) && (sfUnlock == "" || sfUnlock <= nowStr) {
+		it.SharedFromID = &sharedFromID.String
+	}
+	if dispLabel.Valid {
+		it.DateDisplayLabel = &dispLabel.String
+	} else {
+		it.DateDisplayLabel = nil
+	}
+	if title.Valid {
+		it.Title = &title.String
+	}
+	if body.Valid {
+		it.Body = &body.String
+	}
+	if bodyFmt.Valid {
+		it.BodyFormat = &bodyFmt.String
+	}
+	if caption.Valid {
+		it.Caption = &caption.String
+	}
+	if locLabel.Valid {
+		it.LocationLabel = &locLabel.String
+	}
+	if sharedEv.Valid {
+		it.SharedEventID = &sharedEv.String
+	}
+	it.Tags = []string{}
+	if tagsJ.Valid {
+		_ = json.Unmarshal([]byte(tagsJ.String), &it.Tags)
+	}
+	return it, nil
 }
 
 // Entry list paging (SCHEMA §8, "Entries, Timelines & Search").
@@ -1163,6 +1192,7 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request, p *au
 		}
 		movedToTrash = false
 		_ = os.RemoveAll(trashDir)
+		s.forgetEmbeddings(r.Context(), entryID) // §11.10: its vectors go with it
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

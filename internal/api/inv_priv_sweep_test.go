@@ -216,6 +216,10 @@ func invPrivSweepRoutes() []invPrivRoute {
 			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
 				return e.rawIn(c.slug, "GET", "/entries/"+p+"/proof", c.tok, nil)
 			}},
+		{name: "GET entries/{id}/related", keys: []string{"GET " + invPrivA + "/entries/{id}/related"}, kinds: entry, finding: invPrivFixed("RULE-29"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "GET", "/entries/"+p+"/related", c.tok, nil)
+			}},
 		{name: "PATCH entries/{id} content", keys: []string{"PATCH " + invPrivA + "/entries/{id}"}, kinds: entry, finding: entryFind,
 			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
 				return e.rawIn(c.slug, "PATCH", "/entries/"+p, c.tok, map[string]any{"expected_revision": 1, "title": "x"})

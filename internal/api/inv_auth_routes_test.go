@@ -216,6 +216,9 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"GET /api/v1/archives/{slug}/entries/{id}/proof", "family entry proof", invAuthClassRead, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/entries/" + fx.famEntry + "/proof", nil
 	}, false},
+	{"GET /api/v1/archives/{slug}/entries/{id}/related", "family entry related (SCHEMA §11.10)", invAuthClassRead, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entries/" + fx.famEntry + "/related", nil
+	}, false},
 	{"POST /mcp", "mcp initialize", invAuthClassMCP, func(*invAuthFixture) (string, any) {
 		return "/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "sweep", "version": "1"}}}
 	}, false},

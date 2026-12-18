@@ -23,6 +23,7 @@ import (
 	"github.com/homebrew-gh/timestamp/internal/jobs"
 	"github.com/homebrew-gh/timestamp/internal/outbound"
 	"github.com/homebrew-gh/timestamp/internal/secrets"
+	"github.com/homebrew-gh/timestamp/internal/semantic"
 )
 
 const (
@@ -63,6 +64,10 @@ type Server struct {
 	transcribeModel     string
 	transcribeLocal     bool
 	allowRemoteTx       bool
+	embed               embedConfig     // §11.10, guarded by seamMu
+	embedStoreMu        sync.Mutex      // guards embedStore
+	embedStore          *semantic.Store // the vector cache, opened on first use
+	embedSyncMu         sync.Mutex      // one sync round at a time
 	mailerFn            func(to, subject, body string) error
 	StartupWarnings     []string
 }
@@ -99,7 +104,9 @@ func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server 
 		transcribeModel:    txModel,
 		transcribeLocal:    cfg.TranscribeLocal,
 		allowRemoteTx:      cfg.AllowRemoteTranscription,
+		embed:              embedConfigFrom(cfg),
 	}
+	s.embedWarnIfNotAllowed()
 	if rep, err := archive.ReconcileStartup(context.Background(), cfg.DataDir, sqlDB, s.locker); err != nil {
 		msg := fmt.Sprintf("startup reconcile warning: %v", err)
 		s.StartupWarnings = append(s.StartupWarnings, msg)
@@ -401,6 +408,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entries", s.withAnyScope([]string{"write", "capture"}, s.handleCreateEntry))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries/{id}", s.withReadScope(s.handleGetEntry))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries/{id}/proof", s.withReadScope(s.handleGetEntryProof))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries/{id}/related", s.withReadScope(s.handleRelatedEntries))
 	s.mux.Handle("POST /mcp", s.mcpHandler())
 	s.mux.HandleFunc("PATCH /api/v1/archives/{slug}/entries/{id}", s.withWriteScope(s.handlePatchEntry))
 	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/entries/{id}", s.withWriteScope(s.handleDeleteEntry))

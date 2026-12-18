@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -105,6 +106,11 @@ func runServe(args []string) int {
 		"transcribe-model":       true,
 		"ots-calendars":          true,
 		"outbound-allowed-hosts": true,
+		"embed-url":              true,
+		"embed-model":            true,
+		"embed-query-prefix":     true,
+		"embed-doc-prefix":       true,
+		"embed-min-score":        true,
 	})
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
@@ -123,7 +129,34 @@ func runServe(args []string) int {
 	otsEnabled := fs.Bool("ots", os.Getenv("OTS_ENABLED") == "true", "enable OpenTimestamps sealing/upgrading")
 	otsCalendarsCSV := fs.String("ots-calendars", os.Getenv("OTS_CALENDARS"), "comma-separated OTS calendar URLs")
 	allowedHostsCSV := fs.String("outbound-allowed-hosts", os.Getenv("OUTBOUND_ALLOWED_HOSTS"), "comma-separated hosts/CIDRs allowed for admin outbound integrations")
+	embedURL := fs.String("embed-url", os.Getenv("EMBED_URL"), "OpenAI-compatible embeddings URL for search by meaning; its host must be in --outbound-allowed-hosts")
+	defaultEmbedModel := strings.TrimSpace(os.Getenv("EMBED_MODEL"))
+	if defaultEmbedModel == "" {
+		defaultEmbedModel = config.DefaultEmbedModel
+	}
+	embedModel := fs.String("embed-model", defaultEmbedModel, "embedding model name")
+	embedQueryPrefix := fs.String("embed-query-prefix", os.Getenv("EMBED_QUERY_PREFIX"), "text put before search queries (default: the model's own)")
+	embedDocPrefix := fs.String("embed-doc-prefix", os.Getenv("EMBED_DOC_PREFIX"), "text put before entry passages (default: the model's own)")
+	embedMinScore := fs.String("embed-min-score", os.Getenv("EMBED_MIN_SCORE"), "similarity floor for search by meaning (default 0.5)")
 	_ = fs.Parse(reordered)
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	var queryPrefixPtr, docPrefixPtr *string
+	if _, env := os.LookupEnv("EMBED_QUERY_PREFIX"); env || setFlags["embed-query-prefix"] {
+		queryPrefixPtr = embedQueryPrefix
+	}
+	if _, env := os.LookupEnv("EMBED_DOC_PREFIX"); env || setFlags["embed-doc-prefix"] {
+		docPrefixPtr = embedDocPrefix
+	}
+	var minScorePtr *float64
+	if raw := strings.TrimSpace(*embedMinScore); raw != "" {
+		f, err := strconv.ParseFloat(raw, 64)
+		if err != nil || f < -1 || f > 1 {
+			fmt.Fprintf(os.Stderr, "invalid --embed-min-score %q: want a number from -1 to 1\n", raw)
+			return 1
+		}
+		minScorePtr = &f
+	}
 
 	absData, err := config.ResolveDataDir(*dataDir)
 	if err != nil {
@@ -161,6 +194,11 @@ func runServe(args []string) int {
 		OTSEnabled:               *otsEnabled,
 		OTSCalendars:             otsCalendars,
 		OutboundAllowedHosts:     splitCSVList(*allowedHostsCSV),
+		EmbedURL:                 strings.TrimSpace(*embedURL),
+		EmbedModel:               strings.TrimSpace(*embedModel),
+		EmbedQueryPrefix:         queryPrefixPtr,
+		EmbedDocPrefix:           docPrefixPtr,
+		EmbedMinScore:            minScorePtr,
 	}
 	if err := config.EnsureLayout(cfg.DataDir); err != nil {
 		fmt.Fprintf(os.Stderr, "layout error: %v\n", err)

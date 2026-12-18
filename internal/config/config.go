@@ -51,6 +51,11 @@ type Config struct {
 	TranscribeModel          string
 	TranscribeLocal          bool
 	AllowRemoteTranscription bool
+	EmbedURL                 string   // §11.10: OpenAI-compatible embeddings service; empty = off
+	EmbedModel               string   // default DefaultEmbedModel
+	EmbedQueryPrefix         *string  // nil = the model's built-in prefix
+	EmbedDocPrefix           *string  // nil = the model's built-in prefix
+	EmbedMinScore            *float64 // nil = DefaultEmbedMinScore
 	OTSEnabled               bool
 	OTSCalendars             []string
 	OutboundAllowedHosts     []string
@@ -236,3 +241,9 @@ func writeSecretAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	return nil
 }
+
+// Search by meaning defaults (SCHEMA.md §11.10).
+const (
+	DefaultEmbedModel    = "nomic-embed-text"
+	DefaultEmbedMinScore = 0.5
+)

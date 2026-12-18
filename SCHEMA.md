@@ -987,7 +987,8 @@ CREATE VIRTUAL TABLE entries_fts USING fts5(
   transcript_text,
   location_label,
   tags_text,
-  world_text
+  world_text,
+  tokenize = 'porter unicode61'                  -- migration 0010: stemming, so "farm" finds "farms" (§11.10)
 );
 ```
 
@@ -1833,3 +1834,32 @@ Step 2 of the agent access plan (PHASE3_PROPOSALS.md): a person changes what one
 - **When it applies.** A key's access is read from `auth_tokens` on every request, so an edit, widening or narrowing, is in force on the key's next request, over HTTP and over an MCP session that is already open.
 - **Concurrency.** The update is a compare-and-set against the values just read. If the key changed in between, the answer is `409 {"error":"conflict: the key changed while it was being edited; try again"}`; if it was revoked in between, `404`.
 - **Shell.** Each key on the Agent keys screen has an **Edit access** button that opens the same choices as a new key (permissions, archives, visibilities, name), filled in with the key's current access.
+
+### 11.10 Search by meaning (embeddings)
+
+Sam, 18 Dec 2026 (SEMANTIC_SEARCH_PROPOSALS.md). An optional local embedding model lets search find entries by what they are about, blended with full-text search. With nothing configured, every route answers exactly as before this section, except that full-text search stems words (below).
+
+- **Stemming.** `entries_fts` uses `tokenize = 'porter unicode61'` (migration 0010), so "farm" matches "farms" and "farming". The migration copies the stored rows into the new table; nothing is re-read from disk.
+- **Where the model runs.** An OpenAI-compatible embeddings service, the same pattern as transcription (§11.1):
+  - `EMBED_URL` (`--embed-url`): its base URL. With no path (or `/`), the server posts to `/v1/embeddings`. Unset means search by meaning is off.
+  - `EMBED_MODEL` (`--embed-model`), default `nomic-embed-text`. `EMBED_QUERY_PREFIX` / `EMBED_DOC_PREFIX` (`--embed-query-prefix`, `--embed-doc-prefix`) are put before query and passage text; for a model name containing `nomic-embed-text` they default to `search_query: ` and `search_document: `, otherwise to empty. `EMBED_MIN_SCORE` (`--embed-min-score`, default `0.5`) is the similarity floor below.
+  - **Local only.** `EMBED_URL`'s host must be listed in `--outbound-allowed-hosts` (the exact host name, or an IP inside a listed CIDR). Otherwise the server logs a startup warning and search by meaning stays off. Requests go through `internal/outbound` with the admin policy (§10.4): 60 s per request, response bodies capped at 16 MiB, errors logged and never echoed.
+  - Request: `{"model": EMBED_MODEL, "input": [texts]}`, at most 16 texts. The answer must hold exactly one finite vector of 1–8192 numbers per input, all the same length, matched by `index`; anything else fails the whole batch.
+- **What is embedded.** Only entries that have an `entries_fts` row (so never encrypted, deleted or draft content) and `read_only = 0` (never fail-closed entries, §9 invariant 25). The text is the row's title, caption, body (plain text, §11.8), transcript text, location label and tags, joined by newlines in that order, blank parts left out. World context is not embedded.
+- **Passages.** The text is split on whitespace into windows of 200 words, each starting 160 words after the last (40 words overlap); text of 200 words or fewer is one passage. A passage's text is its words joined by single spaces.
+- **The vector cache** is `/data/index/embeddings.db`, a separate SQLite file. It is not in `archives/`, not in exports, not in the nightly backup, and not part of live == rebuilt: deleting it costs only the time to embed again. Its tables:
+  - `vectors (model_key, text_sha256, vec)`: one unit-length float32 little-endian vector per passage text. `model_key` is `EMBED_MODEL + "|" + EMBED_DOC_PREFIX`, so changing either starts fresh.
+  - `entry_passages (model_key, entry_id, passage_no, text_sha256)` and `entry_sources (model_key, entry_id, source_sha256)`: which passages an entry has, and the SHA-256 of the text they came from.
+  - `reindex` never touches the cache. Because vectors are keyed by the text's hash, a rebuilt index finds every vector it already had.
+- **Keeping it in step.** A background sync (every 10 s while the server runs, and on the `SyncEmbeddings` test seam) compares each eligible entry's text hash with `entry_sources`, embeds the passages it has no vector for, and records the entry. It forgets entries that are no longer eligible, rows for any other `model_key`, and vectors no passage points at. A failed request stops that round; the next round retries. Between an edit and the next round an entry may still be found by its earlier text, but only by people who can see the entry now (below).
+- **Hard delete** removes the entry's passages and any vectors only it used, in the same request, after the database commit.
+- **Searching:** `GET /api/v1/archives/{slug}/entries?q=…` takes two more parameters:
+  - `match = words | meaning | both`. Default `both` when search by meaning is on, else `words`. Any other value is `400 {"error":"invalid match"}`. When meaning is asked for but is off, or the query can't be embedded, the answer is the `words` answer.
+  - `sort = date | relevance`. Default `relevance` when meaning is used, else `date`. Any other value is `400 {"error":"invalid sort"}`.
+  - With `match = words` and `sort = date` (and with no `q`), the list, its order and its cursor are exactly as before.
+  - Otherwise the result is **ranked**: the candidates are only entries the caller could list with the same `scope`, `type`, `entity`, `from` and `to` (the same SQL visibility filter as every list). Words: the 100 best by FTS5 `rank`. Meaning: the query (with the query prefix) is embedded, each candidate scores its best passage's cosine similarity, and the 100 best at or above `EMBED_MIN_SCORE` are kept. The two lists merge by reciprocal rank fusion (score = Σ 1/(60 + rank), rank from 1); ties go to the later `date_sort`, then the larger id. At most 200 entries are ranked. `sort = date` orders that same set by `date_sort` then id, both descending.
+  - A ranked page's `next_cursor` is opaque (base64url of `r:<offset>`); a date cursor on a ranked request, or a ranked cursor on a date request, is `400 {"error":"invalid cursor"}`.
+  - When `q` is given, the response adds `"search": {"match": "words" | "meaning" | "both", "meaning": "on" | "off"}`: what was actually used. It carries no counts or progress, so it says nothing about anyone else's entries.
+- **Related entries:** `GET /api/v1/archives/{slug}/entries/{id}/related?limit=` (1–50, default 10; anything else `400 {"error":"invalid limit"}`), the same access as reading the entry. An entry the caller can't see answers exactly like one that doesn't exist (`404`, rule 8). The entry's passages are averaged into one vector; every other entry the caller could list (scope `all`) scores its best passage against it, leaving out the entry itself, the entry it was shared from and its shared copies. Those at or above `EMBED_MIN_SCORE`, best first, are returned as `{"entries": [summaries], "search": {"meaning": "on" | "off"}}`. With meaning off, or no vectors yet for the entry, `entries` is `[]`.
+- **Never more than the caller may see.** Scores are computed only for candidates that passed the visibility filter; a hidden entry is never scored, ranked, counted or named. An agent key's archives and visibilities apply exactly as for a list.
+- **Test seams (§10.8):** `SetEmbedding(url, model string)` configures the service (prefixes from the model name, floor `0.5`) and `SyncEmbeddings(ctx) error` runs one sync round.

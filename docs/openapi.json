@@ -1887,7 +1887,7 @@
             "read"
           ]
         },
-        "description": "List and search entries.",
+        "description": "List and search entries. With q, search matches words (stemmed) and, when search by meaning is on, meaning; results are then ranked (SCHEMA §11.10). Only entries the caller can see are ever scored or returned.",
         "security": [
           {
             "session": []
@@ -1960,9 +1960,36 @@
             "name": "q",
             "in": "query",
             "required": false,
-            "description": "Full-text search, transcripts included.",
+            "description": "Search text. Matches words (stemmed: farm finds farms) and, when search by meaning is on, meaning (SCHEMA §11.10).",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "match",
+            "in": "query",
+            "required": false,
+            "description": "words, meaning or both. Default both when search by meaning is on, else words; falls back to words when meaning is unavailable.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "words",
+                "meaning",
+                "both"
+              ]
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "description": "date or relevance. Default relevance when meaning is used, else date.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "date",
+                "relevance"
+              ]
             }
           },
           {
@@ -1980,7 +2007,7 @@
             "name": "cursor",
             "in": "query",
             "required": false,
-            "description": "next_cursor from the previous page.",
+            "description": "next_cursor from the previous page (a ranked cursor only on a ranked request, a date cursor only on a date request).",
             "schema": {
               "type": "string"
             }
@@ -2486,6 +2513,109 @@
                 "schema": {
                   "type": "string",
                   "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entries/{id}/related": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_entries_id_related",
+        "tags": [
+          "Entries"
+        ],
+        "summary": "Entries related in meaning",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Entries nearest in meaning to this one among those the caller can see, best first, leaving out the entry itself, its source and its shared copies (SCHEMA §11.10). An empty list when search by meaning is off. A hidden entry answers exactly like a missing one.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "1–50, default 10.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Related entries.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "entries": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": true,
+                        "description": "An entry index row."
+                      }
+                    },
+                    "search": {
+                      "type": "object",
+                      "properties": {
+                        "meaning": {
+                          "type": "string",
+                          "enum": [
+                            "on",
+                            "off"
+                          ]
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "entries",
+                    "search"
+                  ],
+                  "additionalProperties": false
                 }
               }
             }
@@ -6860,6 +6990,10 @@
               "null"
             ],
             "description": "Pass back as cursor for the next page; null on the last page."
+          },
+          "search": {
+            "$ref": "#/components/schemas/SearchInfo",
+            "description": "Present when q was given."
           }
         },
         "required": [
@@ -6888,6 +7022,28 @@
         "type": "object",
         "additionalProperties": true,
         "description": "Sign-in result: the user, and a session token for Bearer clients (browsers get the timestamp_session cookie). An npub with an open invitation and no account answers {status: \"needs_profile\", signup_ticket} instead."
+      },
+      "SearchInfo": {
+        "type": "object",
+        "description": "What a search actually used (SCHEMA §11.10). No counts or progress.",
+        "properties": {
+          "match": {
+            "type": "string",
+            "enum": [
+              "words",
+              "meaning",
+              "both"
+            ]
+          },
+          "meaning": {
+            "type": "string",
+            "enum": [
+              "on",
+              "off"
+            ]
+          }
+        },
+        "additionalProperties": false
       }
     }
   }
