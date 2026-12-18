@@ -4039,6 +4039,164 @@
         }
       }
     },
+    "/api/v1/archives/{slug}/view/days": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_view_days",
+        "tags": [
+          "View"
+        ],
+        "summary": "Entries grouped by day",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Group by day (SCHEMA §11.11): what view/entries lists with the same filters, grouped by date_sort, one page of days at a time.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "description": "family, mine or all.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "YYYY-MM-DD.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "YYYY-MM-DD.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "description": "Search.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "people",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated entity ids.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "types",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated entry types.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "required": false,
+            "description": "newest (default) or oldest.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "owners",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated usernames (SCHEMA §11.6).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Days per page, 1–50 (default 20).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            }
+          },
+          {
+            "name": "preview",
+            "in": "query",
+            "required": false,
+            "description": "Entries per day, 0–50 (default 3).",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "next_cursor from a previous days page.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of days.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "theme-api-v1.schema.json#/ops/days/result"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/api/v1/archives/{slug}/view/days/{date}": {
       "get": {
         "operationId": "get_api_v1_archives_slug_view_days_date",

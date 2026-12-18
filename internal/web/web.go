@@ -27,6 +27,8 @@ type BuiltinThemeManifest struct {
 	API     int            `json:"api"`
 	Entry   string         `json:"entry"`
 	Tokens  map[string]any `json:"tokens"`
+	// GroupByDay: the theme's pages honour the group-by-day setting (SCHEMA §11.11).
+	GroupByDay bool `json:"group_by_day"`
 }
 
 // BuiltinThemeFS returns the embedded filesystem for a built-in theme ID.

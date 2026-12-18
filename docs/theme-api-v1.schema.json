@@ -996,7 +996,8 @@
           "type": "string",
           "examples": [
             "changed",
-            "tokens"
+            "tokens",
+            "view"
           ]
         },
         "archive": {
@@ -1010,9 +1011,12 @@
             "light",
             "dark"
           ]
+        },
+        "group_by_day": {
+          "type": "boolean"
         }
       },
-      "description": "changed carries archive; tokens carries mode and tokens, sent when the set shown changes."
+      "description": "changed carries archive; tokens carries mode and tokens, sent when the set shown changes; view carries group_by_day, sent when the person switches it."
     }
   },
   "ops": {
@@ -1225,6 +1229,10 @@
                   "wall"
                 ],
                 "description": "Which page the frame is showing: the theme itself, or the wall (the built-in feed, or the theme's own wall page)."
+              },
+              "group_by_day": {
+                "type": "boolean",
+                "description": "The person's group-by-day setting (SCHEMA §11.11). A theme that honours it shows its feed as day cards; the view event says when it changes."
               }
             }
           }
@@ -1377,6 +1385,154 @@
             "items": {
               "$ref": "#/$defs/EntrySummary"
             }
+          }
+        }
+      }
+    },
+    "days": {
+      "description": "Group by day (SCHEMA §11.11): timeline's entries grouped by date.sort, one page of days at a time.",
+      "args": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "archive": {
+            "$ref": "#/$defs/ArchiveArg"
+          },
+          "scope": {
+            "enum": [
+              "all",
+              "mine",
+              "family"
+            ],
+            "default": "all"
+          },
+          "from": {
+            "$ref": "#/$defs/Day"
+          },
+          "to": {
+            "$ref": "#/$defs/Day"
+          },
+          "q": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "owners": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "maxItems": 50,
+            "description": "Usernames; an entry matches when its owner is any of them (SCHEMA §11.6)."
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "maxItems": 50
+          },
+          "types": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/EntryType"
+            }
+          },
+          "order": {
+            "enum": [
+              "newest",
+              "oldest"
+            ],
+            "default": "newest"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 20,
+            "description": "Days per page."
+          },
+          "preview": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50,
+            "default": 3,
+            "description": "How many of each day's entries to include, in timeline order."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "next_cursor from a previous days page; a timeline cursor is invalid_args."
+          }
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": [
+          "days",
+          "next_cursor"
+        ],
+        "properties": {
+          "days": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "date",
+                "count",
+                "world",
+                "entries",
+                "photos"
+              ],
+              "properties": {
+                "date": {
+                  "$ref": "#/$defs/Day"
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Matching entries that day: what timeline lists with the same filters and from = to = date."
+                },
+                "world": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/WorldItem"
+                  }
+                },
+                "entries": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/EntrySummary"
+                  },
+                  "description": "The first `preview` of that day's matching entries."
+                },
+                "photos": {
+                  "type": "array",
+                  "maxItems": 8,
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "entry_id",
+                      "media_id"
+                    ],
+                    "properties": {
+                      "entry_id": {
+                        "$ref": "#/$defs/Id"
+                      },
+                      "media_id": {
+                        "$ref": "#/$defs/Id"
+                      }
+                    }
+                  },
+                  "description": "Up to 8 of the day's photos that have thumbnails, from the matching entries (not encrypted ones), in timeline order. Fetch them with media kind thumb."
+                }
+              }
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }

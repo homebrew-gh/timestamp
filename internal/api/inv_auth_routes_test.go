@@ -209,6 +209,7 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"GET /api/v1/archives/{slug}/view/entries/{id}", "view private entry", invAuthClassPrivRead, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/view/entries/" + fx.privEntry, nil
 	}, false},
+	{"GET /api/v1/archives/{slug}/view/days", "view days (group by day)", invAuthClassRead, invAuthP(invAuthF + "/view/days"), false},
 	{"GET /api/v1/archives/{slug}/view/days/{date}", "view day", invAuthClassRead, invAuthP(invAuthF + "/view/days/2026-12-03"), false},
 	{"GET /api/v1/archives/{slug}/view/calendar/{year}", "view calendar", invAuthClassRead, invAuthP(invAuthF + "/view/calendar/2026"), false},
 	{"GET /api/v1/archives/{slug}/view/people", "view people", invAuthClassRead, invAuthP(invAuthF + "/view/people"), false},

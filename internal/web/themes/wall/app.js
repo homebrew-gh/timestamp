@@ -80,6 +80,7 @@
   let feedToken = 0;
   let nextCursor = null;
   let loading = false;
+  let byDay = false; // group by day (SCHEMA §11.11): the person's setting from the shell
 
   function personName(id) {
     const p = people.get(id);
@@ -232,9 +233,143 @@
       if (!s.isIntersecting) continue;
       const img = s.target;
       lazyImages.unobserve(img);
-      call("media", { mediaId: img.dataset.mediaId, kind: "thumb", size: 1080 }).then((blob) => { img.src = blobURL(blob); }).catch(() => { img.remove(); });
+      call("media", { mediaId: img.dataset.mediaId, kind: "thumb", size: img.dataset.size === "400" ? 400 : 1080 }).then((blob) => { img.src = blobURL(blob); }).catch(() => { img.remove(); });
     }
   }, { rootMargin: "400px" });
+
+  // ---- Day cards (group by day, SCHEMA §11.11) ----
+  // One card per day: the day's world context once, a short preview of its
+  // first entries with their photos as a strip, and "+N more" that opens the
+  // whole day in place. Counts and entries are only what this person can see.
+  const DAY_PREVIEW = 3;
+  const DAY_HEADLINES = 3;
+
+  function dayTitle(date) {
+    const m = /^(-?\d{1,4})-(\d{2})-(\d{2})$/.exec(date || "");
+    if (!m) return date || "Undated";
+    return (+m[3]) + " " + MONTHS[+m[2] - 1] + " " + m[1];
+  }
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+
+  function worldFor(items) {
+    const box = el("div", "day-world");
+    const weather = items.filter((w) => String(w.topic).toLowerCase() === "weather");
+    const news = items.filter((w) => String(w.topic).toLowerCase() !== "weather");
+    for (const w of weather) {
+      box.appendChild(el("p", "day-weather", "☀ " + (w.summary ? w.headline + ": " + w.summary : w.headline)));
+    }
+    if (news.length) {
+      const list = el("ul", "day-headlines");
+      news.forEach((w, i) => {
+        const li = el("li", "");
+        if (i >= DAY_HEADLINES) li.hidden = true;
+        if (w.source_url) {
+          li.appendChild(button(w.headline, () => call("open_link", { url: w.source_url }).catch(() => {}), "link"));
+        } else {
+          li.appendChild(el("span", "", w.headline));
+        }
+        if (w.source) li.appendChild(el("span", "muted", " · " + w.source + (w.edition ? " " + w.edition : "")));
+        list.appendChild(li);
+      });
+      box.appendChild(list);
+      if (news.length > DAY_HEADLINES) {
+        const more = button("+" + plural(news.length - DAY_HEADLINES, "more headline", "more headlines"), () => {
+          for (const li of list.children) li.hidden = false;
+          more.remove();
+        }, "small");
+        box.appendChild(more);
+      }
+    }
+    return box;
+  }
+
+  // A one-line preview of an entry; pressing it opens the full post in place.
+  function rowFor(item) {
+    const row = button("", () => row.replaceWith(postFor(item)), "day-row");
+    row.dataset.entryId = item.id;
+    row.appendChild(el("span", "avatar small", initials(item.owner && item.owner.display_name)));
+    const words = el("span", "day-row-text");
+    words.appendChild(el("strong", "", (item.owner && item.owner.display_name) || "Someone"));
+    const kind = item.media.some((m) => m.kind === "video") ? "🎬 " : item.media.some((m) => m.kind === "audio") ? "🎙 " : "";
+    const line = [item.title, item.excerpt].filter(Boolean).join(" — ");
+    words.appendChild(el("span", "", " " + kind + (line || "(untitled)")));
+    row.appendChild(words);
+    return row;
+  }
+
+  // The day's photos (any of its entries, not only the preview); pressing one
+  // opens the whole day.
+  function photoStrip(day, open) {
+    const strip = el("div", "day-strip");
+    for (const ph of day.photos || []) {
+      const img = el("img", "");
+      img.alt = "Photo";
+      img.dataset.mediaId = ph.media_id;
+      img.dataset.size = "400";
+      const b = button("", open, "day-thumb");
+      b.setAttribute("aria-label", "Open this day's photos");
+      b.appendChild(img);
+      strip.appendChild(b);
+      lazyImages.observe(img);
+    }
+    return strip;
+  }
+
+  function dayCardFor(day) {
+    const card = el("section", "post day-card");
+    card.dataset.date = day.date;
+    const head = el("div", "day-head");
+    head.appendChild(el("h2", "day-title", dayTitle(day.date)));
+    head.appendChild(el("span", "muted", plural(day.count, "post", "posts")));
+    card.appendChild(head);
+    if (day.world.length) card.appendChild(worldFor(day.world));
+
+    const body = el("div", "day-body");
+    card.appendChild(body);
+    const showPreview = () => {
+      body.replaceChildren();
+      if (day.count === 1 && day.entries.length === 1) {
+        body.appendChild(postFor(day.entries[0])); // a quiet day is just its post
+        return;
+      }
+      const strip = photoStrip(day, () => openDay(day, body, showPreview));
+      if (strip.children.length) body.appendChild(strip);
+      for (const item of day.entries) body.appendChild(rowFor(item));
+      const rest = day.count - day.entries.length;
+      if (rest > 0) body.appendChild(button("+" + rest + " more", () => openDay(day, body, showPreview), "day-more"));
+    };
+    showPreview();
+    return card;
+  }
+
+  // The whole day, with the feed's filters (timeline with from = to = date),
+  // so it agrees with the card's count.
+  async function openDay(day, body, showPreview) {
+    const token = feedToken;
+    const btn = body.querySelector(".day-more");
+    if (btn) { btn.disabled = true; btn.textContent = "Loading…"; }
+    const items = [];
+    try {
+      let cursor = null;
+      do {
+        const args = Object.assign(feedArgs(), { from: day.date, to: day.date, limit: 200 });
+        if (cursor) args.cursor = cursor;
+        const page = await call("timeline", args);
+        items.push(...page.entries);
+        cursor = page.next_cursor;
+      } while (cursor && token === feedToken);
+    } catch (err) {
+      if (btn) { btn.disabled = false; btn.textContent = "Couldn't open the day"; }
+      return;
+    }
+    if (token !== feedToken) return;
+    body.replaceChildren();
+    for (const item of items) body.appendChild(postFor(item));
+    body.appendChild(button("Show less", () => {
+      showPreview();
+      body.closest(".day-card").scrollIntoView({ block: "nearest" });
+    }, "day-more"));
+  }
 
   // ---- The feed ----
   function feedArgs() {
@@ -259,20 +394,22 @@
     const end = $("feed-end");
     end.textContent = "Loading…";
     const args = feedArgs();
+    if (byDay) Object.assign(args, { limit: 10, preview: DAY_PREVIEW });
     if (cursor) args.cursor = cursor;
     try {
-      const data = await call("timeline", args);
+      const data = await call(byDay ? "days" : "timeline", args);
       if (token !== feedToken) return;
       const feed = $("feed");
-      if (!cursor && data.entries.length === 0) {
+      const got = byDay ? data.days : data.entries;
+      if (!cursor && got.length === 0) {
         feed.appendChild(el("div", "post empty muted", $("search").value.trim() ? "Nothing matches that search." : "Nothing here yet."));
       }
-      for (const item of data.entries) feed.appendChild(postFor(item));
+      for (const item of got) feed.appendChild(byDay ? dayCardFor(item) : postFor(item));
       nextCursor = data.next_cursor || null;
       end.replaceChildren();
       if (nextCursor) {
         end.appendChild(button("Show more", () => loadPage(feedToken, nextCursor)));
-      } else if (feed.children.length > 0 && data.entries.length > 0) {
+      } else if (feed.children.length > 0 && got.length > 0) {
         end.textContent = "You're all caught up.";
       }
     } catch (err) {
@@ -303,6 +440,11 @@
   $("btn-new").addEventListener("click", () => call("action", { kind: "new" }).catch(() => {}));
   $("btn-record").addEventListener("click", () => call("action", { kind: "record" }).catch(() => {}));
   on("changed", reload);
+  // The person pressed Days in the shell's top bar.
+  on("view", (msg) => {
+    const next = msg.group_by_day === true;
+    if (next !== byDay) { byDay = next; reload(); }
+  });
 
   // ---- Start-up ----
   async function init() {
@@ -310,6 +452,7 @@
       caps = await call("capabilities");
       const sess = await call("session");
       applyTokens(sess.theme.mode, sess.theme.tokens);
+      byDay = sess.theme.group_by_day === true;
       const arch = sess.archives.find((a) => a.slug === sess.current_archive);
       $("archive-title").textContent = (arch && arch.title) || "TimeStamp";
       $("me-avatar").textContent = initials(sess.display_name);

@@ -1863,3 +1863,32 @@ Sam, 18 Dec 2026 (SEMANTIC_SEARCH_PROPOSALS.md). An optional local embedding mod
 - **Related entries:** `GET /api/v1/archives/{slug}/entries/{id}/related?limit=` (1–50, default 10; anything else `400 {"error":"invalid limit"}`), the same access as reading the entry. An entry the caller can't see answers exactly like one that doesn't exist (`404`, rule 8). The entry's passages are averaged into one vector; every other entry the caller could list (scope `all`) scores its best passage against it, leaving out the entry itself, the entry it was shared from and its shared copies. Those at or above `EMBED_MIN_SCORE` and within `EMBED_MARGIN` of the best, best first, are returned as `{"entries": [summaries], "search": {"meaning": "on" | "off"}}`. With meaning off, or no vectors yet for the entry, `entries` is `[]`.
 - **Never more than the caller may see.** Scores are computed only for candidates that passed the visibility filter; a hidden entry is never scored, ranked, counted or named. An agent key's archives and visibilities apply exactly as for a list.
 - **Test seams (§10.8):** `SetEmbedding(url, model string)` configures the service (prefixes from the model name, the default floor and margin) and `SyncEmbeddings(ctx) error` runs one sync round.
+
+### 11.11 Group by day
+
+Sam, 18 Dec 2026: a busy day (a wedding with 40 photos and clips) shouldn't flood a feed. A viewing option, off by default, compacts any feed into one card per day: the day's world context once at the top (weather, headlines, the Daily Wire), a short preview of its first entries, and "+N more" that opens the rest in place. It only changes how a feed is shown; nothing is stored differently, and a day card shows and counts only entries the viewer can see.
+
+**What a day is.** A day is an entry's `date_sort`, exactly as `GET .../view/days/{date}`, `GET .../view/calendar/{year}` and the world routes use it. How an entry's date is chosen is unchanged here.
+
+**The setting.**
+- `user_preferences.prefs_json.group_by_day`: `true` turns it on. Missing, or any other value, means off. It is each person's own, per archive, written through the existing `PUT /api/v1/archives/{slug}/preferences` like `mode`.
+- `GET /api/v1/archives/{slug}/theme` also carries:
+  - `group_by_day`: the setting, `true` or `false`.
+  - `group_by_day_pages`: `{theme, wall}`, two booleans saying whether the theme's own page and the wall page honour the setting. The built-in wall always does (`wall: true`). A theme declares that it does with `"group_by_day": true` in `theme.json`; that covers its entry page and its own `wall` page, if it has one. Without it both are `false`, except a built-in wall as above.
+- `theme.json`'s `group_by_day` is optional (`null` counts as absent); any other value than `true` or `false` is `400 {"error":"invalid theme"}` at upload, and nothing changes. An installed theme.json that can't be read counts as `false`.
+
+**The shell.** A **Days** button in the top bar (`aria-pressed` while on) shows only when the page in the frame honours the setting (`group_by_day_pages.theme` while the theme shows, `.wall` while the wall shows). Pressing it saves `group_by_day` (keeping the other keys) and sends the frame `{v: 1, event: "view", group_by_day}`. Theme API `session.theme.group_by_day` carries the setting.
+
+**The view route.** `GET /api/v1/archives/{slug}/view/days?scope&from&to&q&people&owners&types&order&limit&preview&cursor`, theme op `days`:
+- **Who and what.** As `GET .../view/entries` (§11.5, §11.6): the `read` scope, archive membership, the same filters and visibility, the same `400 {"error":"invalid filter"}` answers.
+- **Answer.** `{days: [{date, count, world: WorldItem[], entries: EntrySummary[], photos: [{entry_id, media_id}]}], next_cursor}`.
+  - `days` holds each day on which at least one entry matches, newest day first (`order=oldest`: oldest first).
+  - `count` is the number of matching entries that day: exactly what `view/entries` would list with the same filters and `from = to = date`.
+  - `entries` is the first `preview` of those, in `view/entries` order, with the same shapes.
+  - `photos` is up to 8 of the day's photos that have a thumbnail, from the matching unencrypted entries (so from any of them, not only the preview), in `view/entries` order and then media order, for a strip of thumbnails.
+  - `world` is that day's world items, as `GET .../view/days/{date}` gives them. Every listed day has an entry the caller can see, so no day with only hidden entries is ever listed, counted or given its world (rule 10).
+- **`limit`** is days per page, 1–50, default 20; **`preview`** is 0–50, default 3. Anything else is `400 {"error":"invalid limit"}`.
+- **Paging.** `next_cursor` is opaque (base64url of `day|<date>`) and `null` on the last page; it continues in the order it was made with. An entries cursor, or anything else that isn't a day cursor, is `400 {"error":"invalid cursor"}`.
+- **Opening a day.** A theme shows the rest of a day with `timeline` and the same filters plus `from = to = date`, so the expanded day agrees with the card's `count`.
+
+**The built-in wall** honours the setting: with it on, the feed is day cards (headlines once, up to three entries, photos as a strip of thumbnails, "+N more" that opens the rest in place). Search and the Everything / Shared / Mine tabs apply to both views.

@@ -393,6 +393,7 @@ var invPrivReadRouteKeys = []string{
 	"GET " + invPrivA + "/world/{date}",
 	"GET " + invPrivA + "/view/entries",
 	"GET " + invPrivA + "/view/entries/{id}",
+	"GET " + invPrivA + "/view/days",
 	"GET " + invPrivA + "/view/days/{date}",
 	"GET " + invPrivA + "/view/calendar/{year}",
 	"GET " + invPrivA + "/view/people",

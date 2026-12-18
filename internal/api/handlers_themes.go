@@ -68,6 +68,36 @@ type themePackageManifest struct {
 	Entry   string         `json:"entry"`
 	Tokens  map[string]any `json:"tokens"`
 	Wall    any            `json:"wall"` // optional: the theme's own wall page (SCHEMA §11.2, "The wall")
+	// GroupByDay is optional: true when the theme's pages honour the
+	// group-by-day setting (SCHEMA §11.11). Only a JSON boolean is valid.
+	GroupByDay any `json:"group_by_day"`
+}
+
+// themeGroupByDay reports whether a manifest's group_by_day value is valid
+// (absent, null or a boolean) and whether it is true.
+func themeGroupByDay(v any) (on bool, ok bool) {
+	switch b := v.(type) {
+	case nil:
+		return false, true
+	case bool:
+		return b, true
+	}
+	return false, false
+}
+
+// themeGroupByDayOnDisk reads an installed theme's theme.json and reports
+// whether it declares "group_by_day": true. Anything unreadable is false.
+func themeGroupByDayOnDisk(themeDir string) bool {
+	raw, err := os.ReadFile(filepath.Join(themeDir, "theme.json"))
+	if err != nil {
+		return false
+	}
+	var man themePackageManifest
+	if json.Unmarshal(raw, &man) != nil {
+		return false
+	}
+	on, _ := themeGroupByDay(man.GroupByDay)
+	return on
 }
 
 const builtinWallURL = "/themes/builtin/wall/index.html"
@@ -456,6 +486,9 @@ func validateThemeZipPackage(themeID string, zipBytes []byte) (*validatedThemeZi
 	if !ok || (wallRel != "" && files[wallRel] == nil) {
 		return nil, errInvalidTheme
 	}
+	if _, ok := themeGroupByDay(man.GroupByDay); !ok {
+		return nil, errInvalidTheme
+	}
 	return &validatedThemeZip{manifest: man, files: files}, nil
 }
 
@@ -688,6 +721,13 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 			}
 		}
 	}
+	groupByDay := false // SCHEMA §11.11: only true turns it on
+	if strings.TrimSpace(userPrefsRaw) != "" {
+		var m map[string]any
+		if json.Unmarshal([]byte(userPrefsRaw), &m) == nil {
+			groupByDay, _ = m["group_by_day"].(bool)
+		}
+	}
 	modePref := "system"
 	if strings.TrimSpace(userPrefsRaw) != "" {
 		var m map[string]any
@@ -723,6 +763,15 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 		if _, ok := res["wall"]; !ok {
 			res["wall"] = map[string]any{"url": builtinWallURL, "source": "builtin"}
 		}
+		// Which pages honour group by day (SCHEMA §11.11): the theme's when
+		// it says so, and the wall's: always the built-in one, else the theme's.
+		themeGBD, _ := res["group_by_day_pages"].(bool)
+		wallGBD := themeGBD
+		if wm, _ := res["wall"].(map[string]any); wm["source"] == "builtin" {
+			wallGBD = true
+		}
+		res["group_by_day"] = groupByDay
+		res["group_by_day_pages"] = map[string]any{"theme": themeGBD, "wall": wallGBD}
 		return res
 	}
 	// ownWall is the wall entry for a theme that names its own wall file.
@@ -747,13 +796,16 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 		var tk map[string]any
 		_ = json.Unmarshal([]byte(tokensRaw), &tk)
 		wall := ""
+		gbd := false
 		if dir, err := archive.SafeJoinInside(filepath.Join(s.cfg.ThemesDir(), "user", p.UserID), id); err == nil {
 			wall = themeWallOnDisk(dir)
+			gbd = themeGroupByDayOnDisk(dir)
 		}
 		return withTokens(ownWall(map[string]any{
-			"id":     id,
-			"source": "personal",
-			"url":    "/themes/k/" + key + "/" + entry,
+			"id":                 id,
+			"source":             "personal",
+			"url":                "/themes/k/" + key + "/" + entry,
+			"group_by_day_pages": gbd,
 		}, "/themes/k/"+key+"/", wall), tk), true
 	}
 
@@ -773,10 +825,12 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 		if json.Unmarshal(raw, &man) != nil || man.ID != id || man.API != 1 || man.Entry == "" {
 			return nil, false
 		}
+		gbd, _ := themeGroupByDay(man.GroupByDay)
 		return withTokens(ownWall(map[string]any{
-			"id":     id,
-			"source": "family",
-			"url":    "/themes/archive/" + acc.ArchiveID + "/" + id + "/" + man.Entry,
+			"id":                 id,
+			"source":             "family",
+			"url":                "/themes/archive/" + acc.ArchiveID + "/" + id + "/" + man.Entry,
+			"group_by_day_pages": gbd,
 		}, "/themes/archive/"+acc.ArchiveID+"/"+id+"/", themeWallOnDisk(archThemeDir)), man.Tokens), true
 	}
 
@@ -786,9 +840,10 @@ func (s *Server) handleGetArchiveTheme(w http.ResponseWriter, r *http.Request, p
 			return nil, false
 		}
 		return withTokens(map[string]any{
-			"id":     man.ID,
-			"source": "builtin",
-			"url":    "/themes/builtin/" + man.ID + "/" + man.Entry,
+			"id":                 man.ID,
+			"source":             "builtin",
+			"url":                "/themes/builtin/" + man.ID + "/" + man.Entry,
+			"group_by_day_pages": man.GroupByDay,
 		}, man.Tokens), true
 	}
 

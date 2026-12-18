@@ -106,3 +106,29 @@ audio, video { width: 100%; margin-top: var(--space); }
 .post-rich [data-size="large"] { font-size: 1.25em; }
 .post-rich [data-size="x-large"] { font-size: 1.6em; }
 .post-rich blockquote { border-left: 3px solid currentColor; opacity: 0.85; margin: 0.5em 0; padding-left: 10px; }
+
+/* Day cards (group by day, SCHEMA §11.11) */
+.day-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space); }
+.day-title { margin: 0; font-size: 1.15rem; }
+.day-world { margin-top: var(--space); padding: var(--space) calc(var(--space) * 1.25); border-radius: calc(var(--radius) * 0.6); background: var(--bg); font-size: 0.92em; }
+.day-weather { margin: 0 0 calc(var(--space) / 2); }
+.day-headlines { margin: 0; padding-left: 1.2em; }
+.day-headlines li { margin: 2px 0; }
+button.link { background: none; border: 0; padding: 0; color: var(--accent); text-align: left; text-decoration: underline; }
+button.small { background: none; border: 0; padding: calc(var(--space) / 2) 0 0; color: var(--muted); font-size: 0.9em; font-weight: 600; }
+.day-body { margin-top: var(--space); }
+.day-body > .post { margin: var(--space) 0 0; border-color: var(--border); }
+.day-strip { display: flex; gap: calc(var(--space) / 2); overflow-x: auto; padding-bottom: calc(var(--space) / 2); margin-bottom: calc(var(--space) / 2); }
+.day-thumb { flex: none; padding: 0; border: 0; background: none; }
+.day-strip img { display: block; flex: none; width: 96px; height: 96px; object-fit: cover; border-radius: calc(var(--radius) * 0.5); background: var(--hover); }
+.day-row {
+  display: flex; align-items: center; gap: var(--space); width: 100%; text-align: left;
+  background: none; border: 0; border-top: 1px solid var(--border); padding: var(--space) 0;
+}
+.day-row:hover { background: var(--hover); }
+.day-row-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.avatar.small { width: 2em; height: 2em; font-size: 0.8em; }
+.day-more {
+  display: block; width: 100%; margin-top: var(--space); padding: var(--space);
+  background: var(--accent-soft); border: 0; border-radius: calc(var(--radius) * 0.6); font-weight: 600;
+}

@@ -180,6 +180,10 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 		{"wall", "/view/calendar/1980"}, {"entities", "/view/people"},
 		{"entities", "/view/summary"}, {"entities", "/view/summary?people=" + privEnt}, {"entities", "/view/summary?q=quokka&from=1980-01-01&to=1980-12-31"},
 		{"vget", "/view/entries/" + samFam}, {"vget", "/view/entries/" + shareCopy}, {"vget", "/view/entries/" + cellFam},
+		// Group by day (SCHEMA §11.11) groups what view/entries lists: same hiding, counts and world days.
+		{"list", "/view/days?preview=50&limit=50"}, {"list", "/view/days?q=quokka&preview=50"},
+		{"list", "/view/days?people=" + privEnt + "&preview=50"}, {"list", "/view/days?order=oldest&limit=3&preview=50"},
+		{"list", "/view/days?types=photo,text&from=1980-01-01&to=1980-12-31&preview=50"},
 	}
 	cov := newInvPrivCoverage()
 	want := 0
@@ -276,6 +280,13 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 				if code, vd := se.js("GET", "/view/days/"+cell, c.tok, nil); code != 200 || len(invPrivList(vd, "world")) != 1 || len(invPrivList(vd, "entries")) != c.cell {
 					t.Errorf("[RULE-9] %s: /view/days/%s -> %d with %d world items and %d entries, want 1 and %d", c.name, cell, code, len(invPrivList(vd, "world")), len(invPrivList(vd, "entries")), c.cell)
 				}
+				_, vdays := se.js("GET", "/view/days?from="+cell+"&to="+cell+"&preview=50", c.tok, nil)
+				dg := invPrivList(vdays, "days")
+				if len(dg) != 1 {
+					t.Errorf("[RULE-9] %s: /view/days for %s lists %d days, want 1", c.name, cell, len(dg))
+				} else if m, _ := dg[0].(map[string]any); m["count"] != float64(c.cell) || len(invPrivList(m, "entries")) != c.cell || len(invPrivList(m, "world")) != 1 {
+					t.Errorf("[RULE-9] %s: /view/days group for %s has count %v, %d entries, %d world items; want %d, %d, 1", c.name, cell, m["count"], len(invPrivList(m, "entries")), len(invPrivList(m, "world")), c.cell, c.cell)
+				}
 				_, vc := se.js("GET", "/view/calendar/1980", c.tok, nil)
 				vcount := 0
 				for _, dd := range invPrivList(vc, "days") {
@@ -325,6 +336,8 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 		has("/view/summary", privEnt)
 		has("/view/calendar/1980", "1980-01-01")
 		has("/view/days/1980-01-01", "invpriv-wi-1980-01-01")
+		has("/view/days?preview=50&limit=50", priv)
+		has("/view/days?preview=50&limit=50", "invpriv-wi-1980-01-01")
 		has("/view/entries/"+narrowed, narrowedMedia)
 		code, g := se.js("GET", "/entries/"+priv, e.sam, nil)
 		pins := invPrivList(g, "world_pins")

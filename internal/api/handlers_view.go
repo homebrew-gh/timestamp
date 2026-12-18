@@ -7,6 +7,7 @@ package api
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1082,4 +1083,187 @@ func viewYearOf(ds string) (int, bool) {
 	}
 	y, err := strconv.Atoi(ds[:i+min(1, len(ds))])
 	return y, err == nil
+}
+
+// Group by day (SCHEMA §11.11).
+const (
+	viewDaysDefaultLimit   = 20
+	viewDaysMaxLimit       = 50
+	viewDaysDefaultPreview = 3
+	viewDaysMaxPreview     = 50
+	viewDaysCursorPrefix   = "day|"
+	viewDaysMaxPhotos      = 8
+)
+
+type viewDayPhoto struct {
+	EntryID string `json:"entry_id"`
+	MediaID string `json:"media_id"`
+}
+
+// parseViewDaysInt accepts "" (def) or a whole number in [lo, hi].
+func parseViewDaysInt(raw string, def, lo, hi int) (int, bool) {
+	if raw == "" {
+		return def, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < lo || n > hi {
+		return 0, false
+	}
+	return n, true
+}
+
+// decodeViewDaysCursor reads a day cursor: base64url of "day|<YYYY-MM-DD>".
+func decodeViewDaysCursor(raw string) (string, bool) {
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return "", false
+	}
+	date, found := strings.CutPrefix(string(b), viewDaysCursorPrefix)
+	if !found {
+		return "", false
+	}
+	if _, err := time.Parse("2006-01-02", date); err != nil {
+		return "", false
+	}
+	return date, true
+}
+
+type viewDayGroup struct {
+	Date    string             `json:"date"`
+	Count   int                `json:"count"`
+	World   []viewWorldItem    `json:"world"`
+	Entries []viewEntrySummary `json:"entries"`
+	Photos  []viewDayPhoto     `json:"photos"`
+}
+
+// handleViewDays answers GET .../view/days: what view/entries lists with the
+// same filters, grouped by date_sort, one page of days at a time.
+func (s *Server) handleViewDays(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
+	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	q := r.URL.Query()
+	limit, okL := parseViewDaysInt(q.Get("limit"), viewDaysDefaultLimit, 1, viewDaysMaxLimit)
+	preview, okP := parseViewDaysInt(q.Get("preview"), viewDaysDefaultPreview, 0, viewDaysMaxPreview)
+	rawCursor := q.Get("cursor")
+	// The shared parser knows only entries limits and cursors.
+	q.Del("limit")
+	q.Del("preview")
+	q.Del("cursor")
+	r.URL.RawQuery = q.Encode()
+	f, bad := parseViewEntryFilter(r)
+	if bad != "" {
+		s.viewError(w, bad)
+		return
+	}
+	if !okL || !okP {
+		s.viewError(w, "invalid limit")
+		return
+	}
+	after := ""
+	if rawCursor != "" {
+		d, ok := decodeViewDaysCursor(rawCursor)
+		if !ok {
+			s.viewError(w, "invalid cursor")
+			return
+		}
+		after = d
+	}
+	ctx := r.Context()
+	from, args := s.viewEntryFrom(acc, p, f)
+	cmp, dir := "<", "DESC"
+	if f.Oldest {
+		cmp, dir = ">", "ASC"
+	}
+	query := `SELECT e.date_sort, COUNT(*)` + from
+	if after != "" {
+		query += ` AND e.date_sort ` + cmp + ` ?`
+		args = append(args, after)
+	}
+	query += ` GROUP BY e.date_sort ORDER BY e.date_sort ` + dir + ` LIMIT ?`
+	args = append(args, limit+1)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	days := []viewDayGroup{}
+	for rows.Next() {
+		var g viewDayGroup
+		if err := rows.Scan(&g.Date, &g.Count); err != nil {
+			_ = rows.Close()
+			s.writeError(w, err)
+			return
+		}
+		days = append(days, g)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		s.writeError(w, err)
+		return
+	}
+	_ = rows.Close() // one connection (MaxOpenConns 1): close before the next queries
+
+	var next any
+	if len(days) > limit {
+		days = days[:limit]
+		next = base64.RawURLEncoding.EncodeToString([]byte(viewDaysCursorPrefix + days[len(days)-1].Date))
+	}
+	for i := range days {
+		g := &days[i]
+		g.Entries = []viewEntrySummary{}
+		if preview > 0 {
+			df := f
+			df.After = nil
+			df.DateEq = g.Date
+			df.Limit = preview
+			items, _, err := s.queryViewEntries(ctx, acc, p, df)
+			if err != nil {
+				s.writeError(w, err)
+				return
+			}
+			summaryMediaOnly(items)
+			g.Entries = items
+		}
+		// Up to 8 of the day's photos with thumbnails, from the matching
+		// unencrypted entries, in timeline order (SCHEMA §11.11).
+		pf := f
+		pf.After = nil
+		pf.DateEq = g.Date
+		pfrom, pargs := s.viewEntryFrom(acc, p, pf)
+		prow, err := s.db.QueryContext(ctx,
+			`SELECT m.entry_id, m.id FROM media_assets m
+			  WHERE m.entry_id IN (SELECT e.id`+pfrom+` AND e.encryption_mode = 'none')
+			    AND m.mime LIKE 'image/%' AND m.thumb_400_relpath IS NOT NULL
+			  ORDER BY m.entry_id `+dir+`, m.rowid ASC LIMIT ?`,
+			append(pargs, viewDaysMaxPhotos)...)
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+		g.Photos = []viewDayPhoto{}
+		for prow.Next() {
+			var ph viewDayPhoto
+			if err := prow.Scan(&ph.EntryID, &ph.MediaID); err != nil {
+				_ = prow.Close()
+				s.writeError(w, err)
+				return
+			}
+			g.Photos = append(g.Photos, ph)
+		}
+		err = prow.Err()
+		_ = prow.Close()
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+		// Rule 10: every listed day has an entry the caller can see.
+		if g.World, err = s.viewWorld(ctx, acc.ArchiveID, g.Date); err != nil {
+			s.writeError(w, err)
+			return
+		}
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"days": days, "next_cursor": next})
 }

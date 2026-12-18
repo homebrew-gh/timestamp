@@ -120,11 +120,12 @@ Exact argument and result shapes are in [`theme-api-v1.schema.json`](theme-api-v
 | Op | Args | Returns |
 |---|---|---|
 | `capabilities` | none | What this server offers: API version, ops, events, limits, features, and what this person may do here. |
-| `session` | none | The person (`username`, `display_name`), their archives, the current archive, and `theme`: its id, the `mode` shown now (`light` or `dark`), the `tokens` shown now, the `modes` it offers, the `palette` the person laid over it (or `null`), and `view`: `theme`, or `wall` when the wall is showing (section 7). |
+| `session` | none | The person (`username`, `display_name`), their archives, the current archive, and `theme`: its id, the `mode` shown now (`light` or `dark`), the `tokens` shown now, the `modes` it offers, the `palette` the person laid over it (or `null`), `view`: `theme`, or `wall` when the wall is showing (section 7), and `group_by_day`: whether the person wants feeds grouped by day (see "Group by day" below). |
 | `timeline` | `archive?, scope?, from?, to?, q?, people?, owners?, types?, order?, limit?, cursor?` | `{ entries: EntrySummary[], next_cursor }` |
 | `summary` | `archive?, scope?, from?, to?, q?, people?, owners?, types?` | `{ total, years: [{year, count}], people: [{id, count}], types: [{type, count}] }` for the entries `timeline` would list with the same filters. Use it for "12 of 340", a year strip or person chips without paging through everything. |
 | `entry` | `archive?, id` | `Entry`: an `EntrySummary` plus the full text, media details, transcripts, seal, revisions, world pins and that day's world. |
 | `day` | `archive?, date` | `{ date, world: WorldItem[], entries: EntrySummary[] }` |
+| `days` | `archive?`, `timeline`'s filters and `order`, `limit?, preview?, cursor?` | `{ days: [{ date, count, world: WorldItem[], entries: EntrySummary[], photos: [{ entry_id, media_id }] }], next_cursor }`: what `timeline` would list, one card per day. `limit` is days per page (1–50, default 20), `preview` is how many of each day's entries to include (0–50, default 3). See "Group by day" below. |
 | `calendar` | `archive?, year` | `{ year, days: [{ date, count }] }`, for heat maps and year walls. Days with no entries are left out. |
 | `people` | `archive?` | `{ people: Person[] }`: people, places, organizations and projects. |
 | `media` | `mediaId, kind, size?` | `kind` is `proxy`, `thumb`, `original`, `words` or `vtt`. `words` returns `Word[]`; the others return a `Blob`. `size` is `400` or `1080` for thumbnails. |
@@ -147,6 +148,18 @@ Exact argument and result shapes are in [`theme-api-v1.schema.json`](theme-api-v
 - `limit`: 1–200, default 200.
 - `cursor`: pass the `next_cursor` from the previous page. `next_cursor` is `null` when there is nothing more. Cursors are opaque strings; don't build them.
 
+### Group by day
+
+A person can ask for feeds to be grouped by day (the **Days** button in the shell's top bar, off by default, saved for them). A busy day then takes one card instead of forty posts. A theme opts in with `"group_by_day": true` in `theme.json` (section 7); the button only shows while a page that opted in is in the frame, and the built-in wall always has.
+
+- Read the setting from `session.theme.group_by_day`, and listen for the `view` event, which carries the new `group_by_day` when the person presses the button.
+- With it on, page through `days` instead of `timeline`, passing the same filters. Each day has its `count`, its `world` items (weather, headlines, the Daily Wire), the first `preview` entries, and up to 8 `photos` from the whole day for a strip of thumbnails (fetch each with `media`, kind `thumb`).
+- To open a whole day in place, call `timeline` with the same filters and `from` and `to` both set to the day's `date`. That list matches the card's `count`.
+- A day is an entry's `date.sort`, the same day `day` and `calendar` use. Days, counts and world items only ever cover entries the person can see.
+- `days` cursors and `timeline` cursors aren't interchangeable; passing one to the other is `invalid_args`.
+
+The built-in wall (`internal/web/themes/wall/app.js`) is a complete example.
+
 ### `action` kinds
 
 | `kind` | Needs | What the person sees |
@@ -167,6 +180,7 @@ Check `capabilities.can` (archive-wide) and `entry.can` (per entry) before showi
 | Event | When | What to do |
 |---|---|---|
 | `tokens` | The light or dark look changed: the person picked another mode, or their device switched under "Auto". Carries `mode` and `tokens`. | Re-apply your colours. |
+| `view` | The person switched group by day on or off in the shell. Carries `group_by_day`. Only sent to pages that opted in (section 7). | Reload your feed as day cards or as posts. |
 | `changed` | Something in the archive changed because the person finished an action. Carries `archive`. (Changes made elsewhere will also send it once the sync feed exists, ROADMAP Phase 4.) | Reload what's on screen. |
 
 ## 6. Shared shapes
@@ -341,6 +355,7 @@ my-theme/
 - Allowed file types: `.html .js .css .json .png .jpg .jpeg .webp .svg .woff2 .woff .ttf .otf .mp3 .ogg .wav .opus`. Font files load with `@font-face` from the theme folder (section 3). There is no `.txt`: put licence notices for bundled assets in a comment in your CSS or JS.
 - At most 2,000 files and 50 MiB.
 - **`wall`** is optional. Every theme gets a wall: a plain feed of posts, newest first, that the person opens with the Wall button in the shell's top bar and that wears your tokens and their palette. Leave `wall` out and the built-in one is used; that suits most themes. To bring your own, name an `.html` file in your package; it runs in the same frame under the same rules, and shares your theme's `prefs`. A `wall` that isn't such a file fails the upload. The built-in wall is `internal/web/themes/wall/` in the source: copy it as a starting point, or as an example of a complete feed (paging as you scroll, photos, audio, search).
+- **`group_by_day`** is optional: `true` says your pages (the entry page and your own `wall`, if any) honour the person's group-by-day setting (section 5, "Group by day"). Anything other than `true` or `false` fails the upload. Leave it out and the shell hides its Days button while your pages show; the built-in wall still has it.
 - **Tokens** style the built-in screens (record, edit, share, delete), so they match the theme. Every token is optional. `font.body` and `font.heading` are CSS `font-family` values; give a full stack. The built-in screens can't load the theme's font files, so only fonts on the person's device apply there. Any text and background pair below a 4.5:1 contrast ratio is replaced with the plain theme's colours, so warnings stay readable.
 - **Light and dark.** The top-level colours are the theme's `mode`. To offer the other mode too, add an object named after it (`dark` above, or `light` in a dark theme) with just its colours; fonts, `radius` and `space` are shared. Any colour it leaves out comes from the plain theme's set for that mode. Each person picks Auto, Light or Dark in the shell's top bar; a theme with one mode always shows that one. Use the colours from `session.theme.tokens` and the `tokens` event, rather than hard-coding them, and your theme follows the switch for free. The `plain` theme shows how.
 
@@ -427,6 +442,7 @@ The first shell (Phase 3, before 17 Dec 2026) passed the server's raw route outp
 | Palettes | Colours came only with a whole theme. | Colour-only palettes laid over any theme; two built-ins. |
 | Light and dark | One look per theme. | A theme may carry both; each person picks Auto, Light or Dark; `tokens` event. |
 | Wall | Missing | A built-in feed every theme can switch to, in its style; a theme may bring its own (`wall`); `session.theme.view`. |
+| Group by day | Missing | A per-person Days switch; the `days` op, `session.theme.group_by_day` and the `view` event for themes that opt in (`SCHEMA.md` §11.11). |
 | People and owners | Themes hashed ids into colours; no link from an entry's owner to a person. | `Person.color`, `EntrySummary.owner.person_id` and `author` (`SCHEMA.md` §11.6). |
 
 Not done yet: `changed` for changes made outside this browser tab (needs the Phase 4 sync feed).

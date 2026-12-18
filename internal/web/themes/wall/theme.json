@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "api": 1,
   "entry": "index.html",
+  "group_by_day": true,
   "tokens": {
     "mode": "light",
     "color.bg": "#f0f2f5",

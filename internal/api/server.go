@@ -450,6 +450,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/view/capabilities", s.withReadScope(s.handleViewCapabilities))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/view/entries", s.withReadScope(s.handleViewEntries))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/view/entries/{id}", s.withReadScope(s.handleViewEntry))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/view/days", s.withReadScope(s.handleViewDays))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/view/days/{date}", s.withReadScope(s.handleViewDay))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/view/calendar/{year}", s.withReadScope(s.handleViewCalendar))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/view/people", s.withReadScope(s.handleViewPeople))

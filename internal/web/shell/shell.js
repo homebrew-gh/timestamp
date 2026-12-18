@@ -141,7 +141,35 @@
     const url = wallShowing() ? currentTheme.wall.url : currentTheme.url;
     wallBtn.setAttribute("aria-pressed", String(wallShowing()));
     if (themeFrame.getAttribute("src") !== url) themeFrame.src = url;
+    showDaysButton();
   }
+
+  // Group by day (SCHEMA §11.11): the Days button shows only when the page in
+  // the frame honours the setting; pressing it saves the setting and tells
+  // the page with the view event.
+  const daysBtn = document.getElementById("btn-days");
+  function groupByDay() {
+    return !!(currentTheme && currentTheme.group_by_day === true);
+  }
+  function showDaysButton() {
+    const pages = (currentTheme && currentTheme.group_by_day_pages) || {};
+    const honoured = wallShowing() ? pages.wall === true : pages.theme === true;
+    daysBtn.classList.toggle("hidden", !honoured);
+    daysBtn.setAttribute("aria-pressed", String(groupByDay()));
+  }
+  daysBtn.addEventListener("click", async () => {
+    if (!currentArchive || !currentTheme) return;
+    const next = !groupByDay();
+    const path = "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/preferences";
+    currentTheme.group_by_day = next;
+    showDaysButton();
+    if (themeFrame.contentWindow) themeFrame.contentWindow.postMessage({ v: 1, event: "view", group_by_day: next }, "*");
+    try {
+      const prefs = (await api("GET", path)) || {};
+      prefs.group_by_day = next;
+      await api("PUT", path, prefs);
+    } catch (_) {} // still switched for this visit
+  });
   // Theme preferences key: the built-in wall keeps its own; a theme's wall
   // shares the theme's.
   function prefsKey() {
@@ -552,9 +580,9 @@
   });
 
   // ---- Theme API v1 (docs/THEME_API.md, SCHEMA §11.2 and §11.5) ----
-  const THEME_OPS = ["capabilities", "session", "timeline", "summary", "entry", "day", "calendar", "people", "media", "seal",
+  const THEME_OPS = ["capabilities", "session", "timeline", "summary", "entry", "day", "days", "calendar", "people", "media", "seal",
     "prefs.get", "prefs.set", "action", "open_reader", "open_link"];
-  const THEME_EVENTS = ["changed", "tokens"];
+  const THEME_EVENTS = ["changed", "tokens", "view"];
   // Links a theme may open: only ones the shell itself handed out.
   const linksGiven = new Set();
 
@@ -592,9 +620,10 @@
 
   const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
-  // The filters timeline and summary share; paging adds order, limit and
-  // cursor. summary takes no other arguments (the schema's args are closed).
-  function filterQuery(args, paging) {
+  // The filters timeline, days and summary share; paging adds order, limit
+  // and cursor (and days adds preview). summary takes no other arguments
+  // (the schema's args are closed).
+  function filterQuery(args, paging, perDay) {
     const strings = ["scope", "from", "to", "q"].concat(paging ? ["order", "cursor"] : []);
     const lists = ["people", "owners", "types"];
     if (!paging) {
@@ -619,6 +648,10 @@
       if (!Number.isInteger(args.limit)) throw new ThemeError("invalid_args", "limit must be a whole number");
       qs.set("limit", String(args.limit));
     }
+    if (perDay && args.preview !== undefined) {
+      if (!Number.isInteger(args.preview)) throw new ThemeError("invalid_args", "preview must be a whole number");
+      qs.set("preview", String(args.preview));
+    }
     return qs.toString();
   }
 
@@ -642,10 +675,16 @@
             modes: Object.keys(currentTheme.modes || {}).sort(),
             palette: currentTheme.palette ? { id: currentTheme.palette.id, name: currentTheme.palette.name } : null,
             view: wallShowing() ? "wall" : "theme",
+            group_by_day: groupByDay(),
           },
         };
       case "timeline":
         return api("GET", archiveArg(args) + "/view/entries?" + filterQuery(args, true));
+      case "days": { // SCHEMA §11.11: timeline's filters, grouped by day
+        const days = await api("GET", archiveArg(args) + "/view/days?" + filterQuery(args, true, true));
+        for (const d of days.days || []) rememberLinks(d);
+        return days;
+      }
       case "summary": // SCHEMA §11.6: timeline's filters, without paging or order
         return api("GET", archiveArg(args) + "/view/summary?" + filterQuery(args, false));
       case "entry":
@@ -733,6 +772,7 @@
       const args = msg.args && typeof msg.args === "object" ? msg.args : {};
       const result = await runThemeOp(msg.op, args);
       window.__tsThemeCalls = (window.__tsThemeCalls || 0) + 1; // read by `timestamp theme check`
+      (window.__tsThemeOps = window.__tsThemeOps || {})[msg.op] = (window.__tsThemeOps[msg.op] || 0) + 1; // read by the shell's browser tests
       reply(true, result);
     } catch (err) {
       const e = themeErrorFrom(err);
