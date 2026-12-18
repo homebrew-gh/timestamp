@@ -214,6 +214,7 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"GET /api/v1/archives/{slug}/view/calendar/{year}", "view calendar", invAuthClassRead, invAuthP(invAuthF + "/view/calendar/2026"), false},
 	{"GET /api/v1/archives/{slug}/view/people", "view people", invAuthClassRead, invAuthP(invAuthF + "/view/people"), false},
 	{"GET /api/v1/archives/{slug}/view/summary", "view summary", invAuthClassRead, invAuthP(invAuthF + "/view/summary"), false},
+	{"GET /api/v1/archives/{slug}/changes", "sync feed (SCHEMA §12.2)", invAuthClassRead, invAuthP(invAuthF + "/changes"), false},
 	{"GET /api/v1/archives/{slug}/entries/{id}/proof", "family entry proof", invAuthClassRead, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/entries/" + fx.famEntry + "/proof", nil
 	}, false},

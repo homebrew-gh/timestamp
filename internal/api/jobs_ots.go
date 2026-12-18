@@ -225,6 +225,10 @@ func (s *Server) commitOTSState(
 		rollbackDisk()
 		return jobs.Transient(err)
 	}
+	if err := archive.BumpEntryChangeTx(ctx, tx, entryID); err != nil { // the seal shows in the feed (SCHEMA §12.2)
+		rollbackDisk()
+		return jobs.Transient(err)
+	}
 	if status == "pending" {
 		nowStr := s.now().UTC().Format(time.RFC3339)
 		_, _ = tx.ExecContext(ctx,

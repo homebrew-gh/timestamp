@@ -181,7 +181,7 @@ Check `capabilities.can` (archive-wide) and `entry.can` (per entry) before showi
 |---|---|---|
 | `tokens` | The light or dark look changed: the person picked another mode, or their device switched under "Auto". Carries `mode` and `tokens`. | Re-apply your colours. |
 | `view` | The person switched group by day on or off in the shell. Carries `group_by_day`. Only sent to pages that opted in (section 7). | Reload your feed as day cards or as posts. |
-| `changed` | Something in the archive changed because the person finished an action. Carries `archive`. (Changes made elsewhere will also send it once the sync feed exists, ROADMAP Phase 4.) | Reload what's on screen. |
+| `changed` | Something in the archive changed because the person finished an action. Carries `archive`. (Changes made elsewhere don't send it yet: the server's sync feed exists now, `SCHEMA.md` §12.2, and the shell will follow it in a later step.) | Reload what's on screen. |
 
 ## 6. Shared shapes
 
@@ -445,4 +445,4 @@ The first shell (Phase 3, before 17 Dec 2026) passed the server's raw route outp
 | Group by day | Missing | A per-person Days switch; the `days` op, `session.theme.group_by_day` and the `view` event for themes that opt in (`SCHEMA.md` §11.11). |
 | People and owners | Themes hashed ids into colours; no link from an entry's owner to a person. | `Person.color`, `EntrySummary.owner.person_id` and `author` (`SCHEMA.md` §11.6). |
 
-Not done yet: `changed` for changes made outside this browser tab (needs the Phase 4 sync feed).
+Not done yet: `changed` for changes made outside this browser tab. The sync feed it needs is built (`GET .../changes`, `SCHEMA.md` §12.2); the shell doesn't follow it yet.

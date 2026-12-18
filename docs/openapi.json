@@ -2803,6 +2803,197 @@
         }
       }
     },
+    "/api/v1/archives/{slug}/changes": {
+      "get": {
+        "operationId": "get_api_v1_archives_slug_changes",
+        "tags": [
+          "Entries"
+        ],
+        "summary": "Sync feed: what changed since a cursor",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "Entries the caller can see that changed after the cursor, and removals of entries the caller could see and no longer can, merged in order and numbered by pos (SCHEMA §12.2). Without a cursor, a full listing of what the entries list shows. Cursors are opaque and sealed; keep next_cursor for the next call. A cursor from before a reindex, for other access (an edited key), another archive or person, or past what this database holds answers 410 {\"error\":\"resync\"}: drop the copy and list again. Nothing here reveals an entry, or that something changed, that the caller can't see.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "next_cursor from the previous call; leave out for a full listing.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Items per page, changes and removals together: 1–1000, default 500.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of changes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "changed": {
+                      "type": "array",
+                      "items": {
+                        "oneOf": [
+                          {
+                            "allOf": [
+                              {
+                                "$ref": "theme-api-v1.schema.json#/$defs/EntrySummary"
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "ref": {
+                                    "type": "string"
+                                  },
+                                  "pos": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  },
+                                  "deleted": {
+                                    "const": false
+                                  }
+                                },
+                                "required": [
+                                  "ref",
+                                  "pos",
+                                  "deleted"
+                                ]
+                              }
+                            ]
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "ref": {
+                                "type": "string"
+                              },
+                              "id": {
+                                "type": "string"
+                              },
+                              "pos": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "deleted": {
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "ref",
+                              "id",
+                              "pos",
+                              "deleted"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ]
+                      }
+                    },
+                    "removed": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "ref": {
+                            "type": "string"
+                          },
+                          "id": {
+                            "type": "string"
+                          },
+                          "pos": {
+                            "type": "integer",
+                            "minimum": 1
+                          }
+                        },
+                        "required": [
+                          "ref",
+                          "id",
+                          "pos"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "next_cursor": {
+                      "type": "string"
+                    },
+                    "more": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "changed",
+                    "removed",
+                    "next_cursor",
+                    "more"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "The cursor can't be used: list again without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "const": "resync"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/api/v1/archives/{slug}/export/folder": {
       "post": {
         "operationId": "post_api_v1_archives_slug_export_folder",
@@ -6808,7 +6999,7 @@
         "x-timestamp-access": {
           "credential": "mcp_key"
         },
-        "description": "Only an mcp-kind key: no key or an unknown key is 401; a session or another kind of key is 403. Tools are listed in SCHEMA §11.4.",
+        "description": "Only an mcp-kind key: no key or an unknown key is 401; a session or another kind of key is 403. Tools are listed in SCHEMA §11.4 and §12.3.",
         "security": [
           {
             "bearer": []

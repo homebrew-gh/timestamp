@@ -63,6 +63,57 @@ func (s *Server) RunSchedulerOnce(ctx context.Context) error {
 			return err
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return s.announceUnlocks(ctx, nowStr)
+}
+
+// announceUnlocks gives a fresh change number to every undeleted entry whose
+// unlock time passed since the last pass, so the sync feed delivers it to
+// people who synced while it was locked (SCHEMA §12.2).
+func (s *Server) announceUnlocks(ctx context.Context, nowStr string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var since string
+	err = tx.QueryRowContext(ctx, `SELECT value FROM server_meta WHERE key = 'unlocks_announced_utc'`).Scan(&since)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT id FROM entries WHERE deleted_utc IS NULL AND unlock_at_utc IS NOT NULL
+			    AND unlock_at_utc > ? AND unlock_at_utc <= ? ORDER BY unlock_at_utc, id`, since, nowStr)
+		if err != nil {
+			return err
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if err := archive.BumpEntryChangeTx(ctx, tx, id); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO server_meta (key, value) VALUES ('unlocks_announced_utc', ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`, nowStr); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

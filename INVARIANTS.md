@@ -153,6 +153,14 @@ A failure message starts with the finding it guards, e.g. `[R3-N1]`. Look that I
     - The vector cache lives outside the database and `archives/`: live == rebuilt holds without it, `reindex` keeps it, and a hard delete removes the entry's vectors.
     - With no service configured, or the service down, search answers with words, never an error.
 
+## 7. The sync feed (Phase 4)
+
+30. **The sync feed mirrors the list and reveals nothing hidden** (SCHEMA §12.2).
+    - A copy kept by following the feed always equals what the same caller can list now, through any mix of changes, narrowing, unlocking, soft and hard deletes, at any page size, and paging never skips or repeats an entry.
+    - Nothing in an answer or a cursor reveals an entry, or that something changed, that the caller couldn't see: hidden activity leaves the feed an empty page, removals go only to people who could see the entry, and a first full listing never names entries deleted before it.
+    - A cursor is opaque, and one made before a reindex, for other access, another archive or person, or past what the database holds answers `410`, never a wrong page.
+    - Every write that changes what a client shows for an entry takes a fresh change number.
+
 ## Which tests enforce which rule
 
 Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting with `TestDrill` or `TestInvAuthDrill` need `-tags drills`.
@@ -188,3 +196,4 @@ Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting
 | 27 | `TestInvP2UpProtocolExactCodes`, `TestInvP2UpWhoMayTouchAnUpload`, `TestInvP2UpOneWriterPerUpload`, `TestInvP2UpQuota`, `TestInvP2UpAttachOnceByRename`, `TestInvP2MediaOwnerHeadersAndRange`, `TestInvP2MediaHiddenEqualsMissing`, `TestInvP2MediaTypeFromBytes`, `TestInvP2MediaEncryptedOriginalOnly` |
 | 28 | `TestInvP2MailResetAlwaysSame202AndCapsSends`, `TestInvP2MailResetConfirmRevokesEverything` |
 | 29 | `TestInvSemSearchNeverRanksHidden`, `TestInvSemRelatedHiddenEqualsMissing`, `TestInvSemOnlyEligibleTextIsSent`, `TestInvSemCacheOutsideRebuild`, `TestInvSemHardDeleteForgetsVectors`, `TestInvSemFallsBackToWords`, `TestInvSemFindsByMeaning`, `TestInvSemStemming` |
+| 30 | `TestInvP4SyncCopyMatchesTheList`, `TestInvP4ChangesRevealNothingHidden`, `TestInvP4ChangesCursors`, `TestInvP4ChangesUnlocking`, `TestInvP4EntryWritesTakeChangeNumbers`, `TestInvP4EveryEntryWriteTakesANumber`, `TestInvPrivReadPathsNeverRevealHidden`, `TestInvP4MCPLookupToolsFollowTheKey` |

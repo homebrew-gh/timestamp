@@ -702,7 +702,7 @@ func (s *Server) handleAddPin(w http.ResponseWriter, r *http.Request, p *auth.Pr
 		return
 	}
 
-	if _, err := s.db.ExecContext(r.Context(),
+	if err := s.execEntryChange(r.Context(), entryID,
 		`INSERT OR IGNORE INTO entry_world_pins (entry_id, world_item_id, pinned_by_user_id, created_utc) VALUES (?, ?, ?, ?)`,
 		entryID, req.WorldItemID, p.UserID, nowStr,
 	); err != nil {
@@ -790,7 +790,7 @@ func (s *Server) handleDeletePin(w http.ResponseWriter, r *http.Request, p *auth
 		s.writeError(w, err)
 		return
 	}
-	if _, err := s.db.ExecContext(r.Context(), `DELETE FROM entry_world_pins WHERE entry_id = ? AND world_item_id = ?`, entryID, worldItemID); err != nil {
+	if err := s.execEntryChange(r.Context(), entryID, `DELETE FROM entry_world_pins WHERE entry_id = ? AND world_item_id = ?`, entryID, worldItemID); err != nil {
 		snap.Rollback(entryDir, entryDir)
 		s.writeError(w, err)
 		return
@@ -838,4 +838,21 @@ func (s *Server) loadWorldItemsForDate(ctx context.Context, archiveID, dateStr s
 		items = append(items, it)
 	}
 	return items, rows.Err()
+}
+
+// execEntryChange runs one statement and gives the entry a fresh change
+// number in the same transaction (SCHEMA §12.2).
+func (s *Server) execEntryChange(ctx context.Context, entryID, query string, args ...any) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return err
+	}
+	if err := archive.BumpEntryChangeTx(ctx, tx, entryID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

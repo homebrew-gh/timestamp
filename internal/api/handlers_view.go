@@ -217,14 +217,7 @@ func parseViewEntryFilter(r *http.Request) (viewEntryFilter, string) {
 // and the cursor for the next page ("" when there is none).
 func (s *Server) queryViewEntries(ctx context.Context, acc archiveAccess, p *auth.Principal, f viewEntryFilter) ([]viewEntrySummary, string, error) {
 	var sb strings.Builder
-	sb.WriteString(`SELECT e.id, e.owner_user_id, COALESCE(u.username, ''), COALESCE(u.display_name, u.username, ''),
-	                       e.entry_type, e.visibility, e.encryption_mode, e.read_only,
-	                       e.date_sort, e.date_start, e.date_end, e.date_precision, e.date_display_label,
-	                       e.recorded_utc, e.title, e.body, e.caption, e.location_label, e.location_lat, e.location_lon,
-	                       e.tags_json, e.sources_json, e.shared_event_id, e.ots_status, e.ots_btc_block, e.ots_verified_utc,
-	                       e.manifest_relpath,
-	                       (SELECT r.drafted_by FROM entry_revisions r WHERE r.entry_id = e.id ORDER BY r.version ASC LIMIT 1),
-	                       e.author_entity_id, e.body_format`)
+	sb.WriteString(viewEntrySelect)
 	from, args := s.viewEntryFrom(acc, p, f)
 	sb.WriteString(from)
 	cmp, dir := "<", "DESC"
@@ -243,6 +236,16 @@ func (s *Server) queryViewEntries(ctx context.Context, acc archiveAccess, p *aut
 	args = append(args, limit+1)
 	return s.scanViewEntries(ctx, acc, p, sb.String(), args, limit)
 }
+
+// viewEntrySelect is the column list scanViewEntries reads; follow it with viewEntryFrom.
+const viewEntrySelect = `SELECT e.id, e.owner_user_id, COALESCE(u.username, ''), COALESCE(u.display_name, u.username, ''),
+	                       e.entry_type, e.visibility, e.encryption_mode, e.read_only,
+	                       e.date_sort, e.date_start, e.date_end, e.date_precision, e.date_display_label,
+	                       e.recorded_utc, e.title, e.body, e.caption, e.location_label, e.location_lat, e.location_lon,
+	                       e.tags_json, e.sources_json, e.shared_event_id, e.ots_status, e.ots_btc_block, e.ots_verified_utc,
+	                       e.manifest_relpath,
+	                       (SELECT r.drafted_by FROM entry_revisions r WHERE r.entry_id = e.id ORDER BY r.version ASC LIMIT 1),
+	                       e.author_entity_id, e.body_format`
 
 // viewEntryFrom is the FROM and WHERE shared by the entries list and the
 // summary: the caller's visible entries matching f, without paging.

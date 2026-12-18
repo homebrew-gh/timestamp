@@ -398,6 +398,7 @@ var invPrivReadRouteKeys = []string{
 	"GET " + invPrivA + "/view/calendar/{year}",
 	"GET " + invPrivA + "/view/people",
 	"GET " + invPrivA + "/view/summary",
+	"GET " + invPrivA + "/changes", // SCHEMA §12.2
 }
 
 // invPrivSpecRoutesPending: routes SCHEMA §8 specifies that the sweep already

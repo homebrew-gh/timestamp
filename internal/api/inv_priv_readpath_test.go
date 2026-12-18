@@ -184,6 +184,8 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 		{"list", "/view/days?preview=50&limit=50"}, {"list", "/view/days?q=quokka&preview=50"},
 		{"list", "/view/days?people=" + privEnt + "&preview=50"}, {"list", "/view/days?order=oldest&limit=3&preview=50"},
 		{"list", "/view/days?types=photo,text&from=1980-01-01&to=1980-12-31&preview=50"},
+		// The sync feed (SCHEMA §12.2): a full listing shows exactly what the lists show.
+		{"list", "/changes?limit=1000"}, {"list", "/changes?limit=1"},
 	}
 	cov := newInvPrivCoverage()
 	want := 0

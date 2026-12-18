@@ -409,6 +409,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries/{id}", s.withReadScope(s.handleGetEntry))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries/{id}/proof", s.withReadScope(s.handleGetEntryProof))
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries/{id}/related", s.withReadScope(s.handleRelatedEntries))
+	s.mux.HandleFunc("GET /api/v1/archives/{slug}/changes", s.withReadScope(s.handleChanges))
 	s.mux.Handle("POST /mcp", s.mcpHandler())
 	s.mux.HandleFunc("PATCH /api/v1/archives/{slug}/entries/{id}", s.withWriteScope(s.handlePatchEntry))
 	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/entries/{id}", s.withWriteScope(s.handleDeleteEntry))

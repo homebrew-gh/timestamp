@@ -250,6 +250,10 @@ func (s *Server) handleJobWhisper(ctx context.Context, j jobs.Job) error {
 		rollbackDisk()
 		return jobs.Transient(err)
 	}
+	if err := archive.BumpEntryChangeTx(ctx, tx, p.EntryID); err != nil { // SCHEMA §12.2
+		rollbackDisk()
+		return jobs.Transient(err)
+	}
 
 	if err := s.worker.FinishFencedDoneTx(ctx, tx, j.ID); err != nil {
 		rollbackDisk()
@@ -508,6 +512,9 @@ func (s *Server) finishWhisperDecisionTx(ctx context.Context, tx *sql.Tx, jobID,
 		`UPDATE media_assets SET transcript_status = ? WHERE id = ? AND entry_id = ?`,
 		newStatus, mediaID, entryID,
 	); err != nil {
+		return jobs.Transient(err)
+	}
+	if err := archive.BumpEntryChangeTx(ctx, tx, entryID); err != nil { // SCHEMA §12.2
 		return jobs.Transient(err)
 	}
 	return s.worker.FinishFencedDoneTx(ctx, tx, jobID)

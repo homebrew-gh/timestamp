@@ -398,6 +398,11 @@ func (s *Server) handlePutMediaTranscript(w http.ResponseWriter, r *http.Request
 		s.writeError(w, err)
 		return
 	}
+	if err := archive.BumpEntryChangeTx(r.Context(), tx, entryID); err != nil { // SCHEMA §12.2
+		rollbackDisk()
+		s.writeError(w, err)
+		return
+	}
 
 	if _, err := tx.ExecContext(r.Context(),
 		`UPDATE jobs

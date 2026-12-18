@@ -153,6 +153,95 @@ type draftIn struct {
 	Note       string         `json:"note" jsonschema:"one-line reason, shown to the person"`
 }
 
+type searchIn struct {
+	Archive string `json:"archive" jsonschema:"archive slug"`
+	Q       string `json:"q,omitempty" jsonschema:"required: what to look for: words, or a description of what the entry is about"`
+	Match   string `json:"match,omitempty" jsonschema:"words, meaning or both (default both when search by meaning is on)"`
+	Sort    string `json:"sort,omitempty" jsonschema:"relevance or date"`
+	Scope   string `json:"scope,omitempty" jsonschema:"all (default), family or mine"`
+	Type    string `json:"type,omitempty" jsonschema:"entry type: text, audio, video or photo"`
+	Entity  string `json:"entity,omitempty" jsonschema:"only entries mentioning this entity id (a person, place, ...)"`
+	From    string `json:"from,omitempty" jsonschema:"earliest date YYYY-MM-DD"`
+	To      string `json:"to,omitempty" jsonschema:"latest date YYYY-MM-DD"`
+	Limit   int    `json:"limit,omitempty" jsonschema:"page size, 1-200"`
+	Cursor  string `json:"cursor,omitempty" jsonschema:"cursor from the previous page"`
+}
+
+type relatedIn struct {
+	Archive string `json:"archive" jsonschema:"archive slug"`
+	ID      string `json:"id" jsonschema:"entry id"`
+	Limit   int    `json:"limit,omitempty" jsonschema:"how many, 1-50 (default 10)"`
+}
+
+type changesIn struct {
+	Archive string `json:"archive" jsonschema:"archive slug"`
+	Cursor  string `json:"cursor,omitempty" jsonschema:"next_cursor from the last call; leave out for a full listing"`
+	Limit   int    `json:"limit,omitempty" jsonschema:"items per page, 1-1000 (default 500)"`
+}
+
+// getQuery calls GET path with the non-empty values of q.
+func getQuery(ctx context.Context, api *API, path string, q url.Values) (*mcp.CallToolResult, any, error) {
+	for k, v := range q {
+		if len(v) == 0 || v[0] == "" {
+			delete(q, k)
+		}
+	}
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	r, err := api.json(ctx, "GET", path, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return rawResult(r), nil, nil
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return ""
+	}
+	return strconv.Itoa(n)
+}
+
+// addLookupTools adds SCHEMA §12.3's tools.
+func addLookupTools(s *mcp.Server, api *API) {
+	mcp.AddTool(s, &mcp.Tool{Name: "search", Description: "Search the entries this key may see, by words and (when the server has it on) by meaning. Filters: scope, type, entity, from, to. Results are ranked by relevance unless sort is date."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in searchIn) (*mcp.CallToolResult, any, error) {
+			if strings.TrimSpace(in.Q) == "" {
+				return toolError("q is required"), nil, nil
+			}
+			return getQuery(ctx, api, "/api/v1/archives/"+seg(in.Archive)+"/entries", url.Values{
+				"q": {in.Q}, "match": {in.Match}, "sort": {in.Sort}, "scope": {in.Scope}, "type": {in.Type},
+				"entity": {in.Entity}, "from": {in.From}, "to": {in.To}, "limit": {itoa(in.Limit)}, "cursor": {in.Cursor},
+			})
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "get_related", Description: "Entries closest in meaning to one entry, best first (empty when search by meaning is off)."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in relatedIn) (*mcp.CallToolResult, any, error) {
+			return getQuery(ctx, api, "/api/v1/archives/"+seg(in.Archive)+"/entries/"+seg(in.ID)+"/related", url.Values{"limit": {itoa(in.Limit)}})
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "recent_changes", Description: "What changed in an archive since your last call: changed entries (summaries, or deleted markers) and removed ones, in order (apply by pos). Keep next_cursor and pass it next time; without a cursor you get a full listing. An answer of 410 resync means: drop what you kept and list again without a cursor."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in changesIn) (*mcp.CallToolResult, any, error) {
+			return getQuery(ctx, api, "/api/v1/archives/"+seg(in.Archive)+"/changes", url.Values{"cursor": {in.Cursor}, "limit": {itoa(in.Limit)}})
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "list_entities", Description: "People, places, organizations and projects in an archive, with their vague birth and death dates. Use an id with search's entity filter to find their entries."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in archiveIn) (*mcp.CallToolResult, any, error) {
+			return getQuery(ctx, api, "/api/v1/archives/"+seg(in.Archive)+"/entities", url.Values{})
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "list_entity_links", Description: "How people and other entities are related (parent_of, married_to, ...), with dates."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in archiveIn) (*mcp.CallToolResult, any, error) {
+			return getQuery(ctx, api, "/api/v1/archives/"+seg(in.Archive)+"/entity-links", url.Values{})
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "list_shared_events", Description: "Shared events in an archive (a wedding, a move, a remodel) that entries can belong to."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in archiveIn) (*mcp.CallToolResult, any, error) {
+			return getQuery(ctx, api, "/api/v1/archives/"+seg(in.Archive)+"/shared-events", url.Values{})
+		})
+}
+
 // New returns an MCP server whose tools call api.
 func New(api *API, version string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "timestamp", Version: version}, nil)
@@ -317,6 +406,7 @@ func New(api *API, version string) *mcp.Server {
 			return rawResult(r), nil, nil
 		})
 
+	addLookupTools(s, api)
 	return s
 }
 

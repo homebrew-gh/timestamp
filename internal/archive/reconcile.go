@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/homebrew-gh/timestamp/internal/db"
 )
 
 // ReconcileReport summarizes Rule 4 startup reconciliation work.
@@ -1089,6 +1088,10 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 		}
 	}
 
+	var beforeUnlock, beforeDeleted string
+	if exists {
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(unlock_at_utc, ''), COALESCE(deleted_utc, '') FROM entries WHERE id = ?`, m.ID).Scan(&beforeUnlock, &beforeDeleted)
+	}
 	if err := IndexEntryInTx(ctx, tx, IndexEntryOptions{
 		DataDir:             dataDir,
 		ArchiveID:           archiveID,
@@ -1107,19 +1110,20 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 		return err
 	}
 
-	if exists && (dbVis == "family" || dbVis == "public") && (parsed.EffectiveVisibility == "private" || parsed.EffectiveVisibility == "after_death") {
-		remSeq, err := db.NextChangeSeq(ctx, tx)
-		if err != nil {
+	// Narrowed on disk (SCHEMA §12.2): visible to others before and not after.
+	if exists {
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		var afterVis, afterUnlock, afterDeleted string
+		if err := tx.QueryRowContext(ctx, `SELECT visibility, COALESCE(unlock_at_utc, ''), COALESCE(deleted_utc, '') FROM entries WHERE id = ?`, m.ID).Scan(&afterVis, &afterUnlock, &afterDeleted); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO entry_removals (change_seq, entry_id, archive_id, owner_user_id, was_visibility, reason, removed_utc)
-			 VALUES (?, ?, ?, ?, ?, 'narrowed', ?)`,
-			remSeq, m.ID, archiveID, ownerUID, dbVis, time.Now().UTC().Format(time.RFC3339),
-		); err != nil {
-			return err
+		if OthersCouldSee(dbVis, beforeUnlock, beforeDeleted, nowStr) && !OthersCouldSee(afterVis, afterUnlock, afterDeleted, nowStr) {
+			owner := ownerUID
+			if err := RecordRemovalTx(ctx, tx, m.ID, archiveID, &owner, dbVis, "narrowed", false, nowStr); err != nil {
+				return err
+			}
+			rep.NarrowedRemovalsCreated++
 		}
-		rep.NarrowedRemovalsCreated++
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1137,7 +1141,8 @@ func reconcileFailClosedSafeguard(ctx context.Context, archiveID string, parsed 
 	var dbVis string
 	var dbRO int
 	var dbOwner string
-	if err := sqlDB.QueryRowContext(ctx, `SELECT visibility, read_only, COALESCE(owner_user_id, '') FROM entries WHERE id = ?`, m.ID).Scan(&dbVis, &dbRO, &dbOwner); err != nil {
+	var dbUnlock, dbDeleted string
+	if err := sqlDB.QueryRowContext(ctx, `SELECT visibility, read_only, COALESCE(owner_user_id, ''), COALESCE(unlock_at_utc, ''), COALESCE(deleted_utc, '') FROM entries WHERE id = ?`, m.ID).Scan(&dbVis, &dbRO, &dbOwner, &dbUnlock, &dbDeleted); err != nil {
 		return
 	}
 	if !parsed.AccessFailClosed && !parsed.ReadOnly && dbVis == parsed.EffectiveVisibility {
@@ -1153,16 +1158,20 @@ func reconcileFailClosedSafeguard(ctx context.Context, archiveID string, parsed 
 		_, _ = tx.ExecContext(ctx, `UPDATE entries SET title = NULL, body = NULL, caption = NULL, location_label = NULL, location_lat = NULL, location_lon = NULL WHERE id = ?`, m.ID)
 		_, _ = tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE entry_id = ?`, m.ID)
 	}
-	if (dbVis == "family" || dbVis == "public") && (parsed.EffectiveVisibility == "private" || parsed.EffectiveVisibility == "after_death" || isDeleted) {
-		if seq, sErr := db.NextChangeSeq(ctx, tx); sErr == nil {
-			var ownerPtr *string
-			if dbOwner != "" {
-				ownerPtr = &dbOwner
-			}
-			_, _ = tx.ExecContext(ctx,
-				`INSERT INTO entry_removals (change_seq, entry_id, archive_id, owner_user_id, was_visibility, reason, removed_utc) VALUES (?, ?, ?, ?, ?, 'narrowed', ?)`,
-				seq, m.ID, archiveID, ownerPtr, dbVis, time.Now().UTC().Format(time.RFC3339),
-			)
+	// The owner's copy changes (read-only, maybe fields cleared); others lose it if they could see it (SCHEMA §12.2).
+	if err := BumpEntryChangeTx(ctx, tx, m.ID); err != nil {
+		return
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	before := dbDeleted == "" && OthersCouldSee(dbVis, dbUnlock, "", nowStr)
+	after := !isDeleted && OthersCouldSee(parsed.EffectiveVisibility, dbUnlock, "", nowStr)
+	if before && !after {
+		var ownerPtr *string
+		if dbOwner != "" {
+			ownerPtr = &dbOwner
+		}
+		if err := RecordRemovalTx(ctx, tx, m.ID, archiveID, ownerPtr, dbVis, "narrowed", false, nowStr); err != nil {
+			return
 		}
 	}
 	if tx.Commit() == nil {

@@ -1019,16 +1019,12 @@ func (s *Server) reviseEntryCore(
 		return archive.EntryManifest{}, err
 	}
 
-	narrowedFromWider := false
 	if next.Visibility != meta.Visibility {
 		movedDir, err := archive.MoveEntryForVisibility(archDir, entryDir, next.Visibility, next.OwnerUsername)
 		if err != nil {
 			return archive.EntryManifest{}, err
 		}
 		entryDir = movedDir
-		if (meta.Visibility == "family" || meta.Visibility == "public") && (next.Visibility == "private" || next.Visibility == "after_death") {
-			narrowedFromWider = true
-		}
 	}
 
 	rawNew, err := os.ReadFile(filepath.Join(entryDir, "entry.json"))
@@ -1057,16 +1053,18 @@ func (s *Server) reviseEntryCore(
 	if err := s.enqueueWorldPromoteForEntryInTx(ctx, tx, acc.ArchiveID, acc.Slug, next, st, s.now().UTC()); err != nil {
 		return archive.EntryManifest{}, err
 	}
-	if narrowedFromWider {
-		remSeq, err := db.NextChangeSeq(ctx, tx)
-		if err != nil {
-			return archive.EntryManifest{}, err
-		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO entry_removals (change_seq, entry_id, archive_id, owner_user_id, was_visibility, reason, removed_utc)
-			 VALUES (?, ?, ?, ?, ?, 'narrowed', ?)`,
-			remSeq, entryID, acc.ArchiveID, meta.OwnerUID, meta.Visibility, nowStr,
-		); err != nil {
+	// Narrowed (SCHEMA §12.2): visible to others just before this write and not after it,
+	// whether by a visibility move or a new time lock.
+	var afterVis, afterUnlock, afterDeleted string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT visibility, COALESCE(unlock_at_utc, ''), COALESCE(deleted_utc, '') FROM entries WHERE id = ?`, entryID,
+	).Scan(&afterVis, &afterUnlock, &afterDeleted); err != nil {
+		return archive.EntryManifest{}, err
+	}
+	if archive.OthersCouldSee(meta.Visibility, meta.UnlockAtUTC, meta.DeletedUTC, nowStr) &&
+		!archive.OthersCouldSee(afterVis, afterUnlock, afterDeleted, nowStr) {
+		owner := meta.OwnerUID
+		if err := archive.RecordRemovalTx(ctx, tx, entryID, acc.ArchiveID, &owner, meta.Visibility, "narrowed", false, nowStr); err != nil {
 			return archive.EntryManifest{}, err
 		}
 	}
@@ -1185,16 +1183,10 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request, p *au
 			s.writeError(w, err)
 			return
 		}
-		remSeq, err := db.NextChangeSeq(r.Context(), tx)
-		if err != nil {
-			s.writeError(w, err)
-			return
-		}
-		if _, err := tx.ExecContext(r.Context(),
-			`INSERT INTO entry_removals (change_seq, entry_id, archive_id, owner_user_id, was_visibility, reason, removed_utc)
-			 VALUES (?, ?, ?, ?, ?, 'hard_delete', ?)`,
-			remSeq, entryID, acc.ArchiveID, meta.OwnerUID, meta.Visibility, nowStr,
-		); err != nil {
+		owner := meta.OwnerUID
+		wasLocked := (meta.Visibility == "family" || meta.Visibility == "public") &&
+			!archive.OthersCouldSee(meta.Visibility, meta.UnlockAtUTC, meta.DeletedUTC, nowStr)
+		if err := archive.RecordRemovalTx(r.Context(), tx, entryID, acc.ArchiveID, &owner, meta.Visibility, "hard_delete", wasLocked, nowStr); err != nil {
 			s.writeError(w, err)
 			return
 		}

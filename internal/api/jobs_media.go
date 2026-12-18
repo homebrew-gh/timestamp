@@ -396,6 +396,10 @@ func (s *Server) commitDerivedMedia(
 		rollbackDisk()
 		return jobs.Transient(err)
 	}
+	if err := archive.BumpEntryChangeTx(ctx, tx, entryID); err != nil { // SCHEMA §12.2
+		rollbackDisk()
+		return jobs.Transient(err)
+	}
 
 	// Step 3: Fenced job completion check.
 	if err := s.worker.FinishFencedDoneTx(ctx, tx, jobID); err != nil {
