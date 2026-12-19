@@ -594,3 +594,89 @@ func EntityFieldOnDisk(archiveDir, visibility, ownerUsername, entityID, field st
 	}
 	return nil, false, fmt.Errorf("%w: entity %s", ErrNotFound, entityID)
 }
+
+// CatalogRecordOnDisk returns one record of list ("entities" or
+// "shared_events") from its entities.json exactly as written, numbers kept as
+// json.Number. Callers hold LockArchive.
+func CatalogRecordOnDisk(archiveDir, visibility, ownerUsername, list, id string) (map[string]any, error) {
+	_, raw, err := readEntitiesFileWithRaw(entitiesFilePath(archiveDir, visibility, ownerUsername))
+	if err != nil {
+		return nil, err
+	}
+	arr, _ := raw[list].([]any)
+	for _, it := range arr {
+		if m, ok := it.(map[string]any); ok && m["id"] == id {
+			return m, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: %s %s", ErrNotFound, list, id)
+}
+
+// SetCatalogFieldsOnDisk sets top-level fields of one record of list
+// ("entities" or "shared_events") in its entities.json, leaving every other
+// byte of meaning in the file as it was, unknown fields at every depth
+// included (rule 4). A nil value writes JSON null. Values are written as their
+// JSON encoding. It returns an undo that puts each field back exactly as it
+// was, absent included, for the caller to run if its index update fails, so a
+// rollback touches only this request's change. Callers already holding
+// LockArchive pass a nil locker.
+func SetCatalogFieldsOnDisk(locker *EntryLocker, archiveDir, visibility, ownerUsername, list, id string, fields map[string]any) (undo func() error, err error) {
+	if locker != nil {
+		defer locker.LockArchive(archiveDir)()
+	}
+	if list != "entities" && list != "shared_events" {
+		return nil, fmt.Errorf("%w: unknown catalog list %q", ErrInvalid, list)
+	}
+	generic := make(map[string]any, len(fields))
+	for k, v := range fields {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		var g any
+		if err := DecodeJSONUseNumber(b, &g); err != nil {
+			return nil, err
+		}
+		generic[k] = g
+	}
+	path := entitiesFilePath(archiveDir, visibility, ownerUsername)
+	set := func(apply func(m map[string]any)) error {
+		_, curRaw, err := readEntitiesFileWithRaw(path)
+		if err != nil {
+			return err
+		}
+		arr, _ := curRaw[list].([]any)
+		for _, it := range arr {
+			if m, ok := it.(map[string]any); ok && m["id"] == id {
+				apply(m)
+				out, err := MarshalCanonical(curRaw)
+				if err != nil {
+					return err
+				}
+				return WriteFileAtomic(path, out, 0o644)
+			}
+		}
+		return fmt.Errorf("%w: %s %s", ErrNotFound, list, id)
+	}
+	old := map[string]any{}
+	had := map[string]bool{}
+	if err := set(func(m map[string]any) {
+		for k, v := range generic {
+			old[k], had[k] = m[k]
+			m[k] = v
+		}
+	}); err != nil {
+		return nil, err
+	}
+	return func() error {
+		return set(func(m map[string]any) {
+			for k := range generic {
+				if had[k] {
+					m[k] = old[k]
+				} else {
+					delete(m, k)
+				}
+			}
+		})
+	}, nil
+}

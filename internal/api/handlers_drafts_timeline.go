@@ -73,20 +73,17 @@ func draftTokenScope(p *auth.Principal) string {
 	return p.TokenID
 }
 
-// draftRecordTypeOK is what Approve can write today (SCHEMA §12.1): entries,
-// and new entities and shared events. Edits to those two and links wait for
-// their own routes.
+// draftRecordTypeOK is what Approve can write (SCHEMA §12.1, §12.4):
+// entries, new entities and shared events and edits to them, and links.
 func draftRecordTypeOK(recordType string, targetID *string) error {
 	switch recordType {
-	case "entry":
-		return nil
-	case "entity", "shared_event":
-		if targetID != nil {
-			return fmt.Errorf("%w: a draft that edits an existing %s is not yet supported", auth.ErrValidation, recordType)
-		}
+	case "entry", "entity", "shared_event":
 		return nil
 	case "link":
-		return fmt.Errorf("%w: link drafts are not yet supported", auth.ErrValidation)
+		if targetID != nil {
+			return fmt.Errorf("%w: a link draft has no target_id", auth.ErrValidation)
+		}
+		return nil
 	default:
 		return fmt.Errorf("%w: unknown record_type %q", auth.ErrValidation, recordType)
 	}
@@ -100,7 +97,7 @@ func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request, p *aut
 	}
 	query := `SELECT d.id, d.record_type, d.target_id, d.base_revision, d.content_json, d.content_encrypted, d.drafted_by, d.note, d.created_utc, d.updated_utc, e.visibility
 	            FROM drafts d
-	            LEFT JOIN entries e ON e.id = d.target_id
+	            LEFT JOIN entries e ON e.id = d.target_id AND d.record_type = 'entry'
 	           WHERE d.user_id = ? AND d.archive_id = ?`
 	scope := draftTokenScope(p)
 	query += ` AND (? = '' OR d.drafted_by_token_id = ?)`
@@ -134,21 +131,31 @@ func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request, p *aut
 		CreatedUTC       string          `json:"created_utc"`
 		UpdatedUTC       string          `json:"updated_utc"`
 	}
-	out := []draftView{}
+	type draftRow struct {
+		dv                            draftView
+		targetID, draftedBy, note, tv sql.NullString
+		baseRev                       sql.NullInt64
+		content                       string
+		enc                           int
+	}
+	var all []draftRow
 	for rows.Next() {
-		var dv draftView
-		var targetID, draftedBy, note, targetVis sql.NullString
-		var baseRev sql.NullInt64
-		var contentStr string
-		var encInt int
-		if err := rows.Scan(&dv.ID, &dv.RecordType, &targetID, &baseRev, &contentStr, &encInt, &draftedBy, &note, &dv.CreatedUTC, &dv.UpdatedUTC, &targetVis); err != nil {
+		var d draftRow
+		if err := rows.Scan(&d.dv.ID, &d.dv.RecordType, &d.targetID, &d.baseRev, &d.content, &d.enc, &d.draftedBy, &d.note, &d.dv.CreatedUTC, &d.dv.UpdatedUTC, &d.tv); err != nil {
+			_ = rows.Close()
 			s.writeError(w, err)
 			return
 		}
-		if targetVis.Valid && !p.AllowsVisibility(targetVis.String) {
+		all = append(all, d)
+	}
+	_ = rows.Close()
+	out := []draftView{}
+	for _, d := range all {
+		dv, targetID, draftedBy, note, targetVis, baseRev, contentStr, encInt := d.dv, d.targetID, d.draftedBy, d.note, d.tv, d.baseRev, d.content, d.enc
+		if d.dv.RecordType == "entry" && targetVis.Valid && !p.AllowsVisibility(targetVis.String) {
 			continue
 		}
-		if !p.AllowsVisibility(draftEffectiveVisibility(contentStr, targetVis)) {
+		if !p.AllowsVisibility(s.draftAudience(r.Context(), acc.ArchiveID, d.dv.RecordType, targetID, contentStr, targetVis)) {
 			continue
 		}
 		if targetID.Valid {
@@ -206,6 +213,18 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request, p *au
 		req.Content = json.RawMessage("{}")
 	}
 	var targetVis sql.NullString
+	switch {
+	case (req.RecordType == "entity" || req.RecordType == "shared_event") && req.TargetID != nil:
+		if err := s.checkEditDraft(r.Context(), acc, p, req.RecordType, *req.TargetID, req.Content); err != nil {
+			s.writeError(w, err)
+			return
+		}
+	case req.RecordType == "link":
+		if _, _, _, err := s.checkLinkDraft(r.Context(), acc, p, req.Content); err != nil {
+			s.writeError(w, err)
+			return
+		}
+	}
 	if req.RecordType == "entry" && req.TargetID != nil {
 		meta, err := s.loadVisibleEntry(r.Context(), acc.ArchiveID, *req.TargetID, p, false)
 		if err != nil {
@@ -221,7 +240,11 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request, p *au
 			req.BaseRevision = &meta.CurrentRev
 		}
 	}
-	if !p.AllowsVisibility(draftEffectiveVisibility(string(req.Content), targetVis)) {
+	var tid sql.NullString
+	if req.TargetID != nil {
+		tid = sql.NullString{String: *req.TargetID, Valid: true}
+	}
+	if !p.AllowsVisibility(s.draftAudience(r.Context(), acc.ArchiveID, req.RecordType, tid, string(req.Content), targetVis)) {
 		s.writeError(w, auth.ErrForbidden)
 		return
 	}
@@ -283,15 +306,15 @@ func (s *Server) handleUpdateDraft(w http.ResponseWriter, r *http.Request, p *au
 		return
 	}
 	draftID := r.PathValue("id")
-	var oldContent string
-	var targetVis sql.NullString
+	var oldContent, recType string
+	var targetVis, targetID sql.NullString
 	err = s.db.QueryRowContext(r.Context(),
-		`SELECT d.content_json, e.visibility
+		`SELECT d.content_json, d.record_type, d.target_id, e.visibility
 		   FROM drafts d
-		   LEFT JOIN entries e ON e.id = d.target_id
+		   LEFT JOIN entries e ON e.id = d.target_id AND d.record_type = 'entry'
 		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ? AND (? = '' OR d.drafted_by_token_id = ?)`,
 		draftID, p.UserID, acc.ArchiveID, draftTokenScope(p), draftTokenScope(p),
-	).Scan(&oldContent, &targetVis)
+	).Scan(&oldContent, &recType, &targetID, &targetVis)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, auth.ErrNotFound)
 		return
@@ -300,11 +323,23 @@ func (s *Server) handleUpdateDraft(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, err)
 		return
 	}
-	if (targetVis.Valid && !p.AllowsVisibility(targetVis.String)) || !p.AllowsVisibility(draftEffectiveVisibility(oldContent, targetVis)) {
+	if (targetVis.Valid && !p.AllowsVisibility(targetVis.String)) || !p.AllowsVisibility(s.draftAudience(r.Context(), acc.ArchiveID, recType, targetID, oldContent, targetVis)) {
 		s.writeError(w, auth.ErrNotFound)
 		return
 	}
-	if !p.AllowsVisibility(draftEffectiveVisibility(string(req.Content), targetVis)) {
+	switch {
+	case (recType == "entity" || recType == "shared_event") && targetID.Valid:
+		if err := s.checkEditDraft(r.Context(), acc, p, recType, targetID.String, req.Content); err != nil {
+			s.writeError(w, err)
+			return
+		}
+	case recType == "link":
+		if _, _, _, err := s.checkLinkDraft(r.Context(), acc, p, req.Content); err != nil {
+			s.writeError(w, err)
+			return
+		}
+	}
+	if !p.AllowsVisibility(s.draftAudience(r.Context(), acc.ArchiveID, recType, targetID, string(req.Content), targetVis)) {
 		s.writeError(w, auth.ErrForbidden)
 		return
 	}
@@ -338,15 +373,15 @@ func (s *Server) handleDeleteDraft(w http.ResponseWriter, r *http.Request, p *au
 		return
 	}
 	draftID := r.PathValue("id")
-	var oldContent string
-	var targetVis sql.NullString
+	var oldContent, recType string
+	var targetVis, targetID sql.NullString
 	err = s.db.QueryRowContext(r.Context(),
-		`SELECT d.content_json, e.visibility
+		`SELECT d.content_json, d.record_type, d.target_id, e.visibility
 		   FROM drafts d
-		   LEFT JOIN entries e ON e.id = d.target_id
+		   LEFT JOIN entries e ON e.id = d.target_id AND d.record_type = 'entry'
 		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ? AND (? = '' OR d.drafted_by_token_id = ?)`,
 		draftID, p.UserID, acc.ArchiveID, draftTokenScope(p), draftTokenScope(p),
-	).Scan(&oldContent, &targetVis)
+	).Scan(&oldContent, &recType, &targetID, &targetVis)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, auth.ErrNotFound)
 		return
@@ -355,7 +390,7 @@ func (s *Server) handleDeleteDraft(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, err)
 		return
 	}
-	if (targetVis.Valid && !p.AllowsVisibility(targetVis.String)) || !p.AllowsVisibility(draftEffectiveVisibility(oldContent, targetVis)) {
+	if (targetVis.Valid && !p.AllowsVisibility(targetVis.String)) || !p.AllowsVisibility(s.draftAudience(r.Context(), acc.ArchiveID, recType, targetID, oldContent, targetVis)) {
 		s.writeError(w, auth.ErrNotFound)
 		return
 	}
@@ -393,7 +428,7 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 	err = s.db.QueryRowContext(r.Context(),
 		`SELECT d.record_type, d.target_id, d.base_revision, d.content_json, d.content_encrypted, d.drafted_by, e.visibility, e.read_only
 		   FROM drafts d
-		   LEFT JOIN entries e ON e.id = d.target_id
+		   LEFT JOIN entries e ON e.id = d.target_id AND d.record_type = 'entry'
 		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ?`,
 		draftID, p.UserID, acc.ArchiveID,
 	).Scan(&recType, &targetID, &baseRev, &contentJSON, &contentEnc, &draftedBy, &targetVis, &targetRO)
@@ -405,7 +440,7 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 		s.writeError(w, err)
 		return
 	}
-	if (targetVis.Valid && !p.AllowsVisibility(targetVis.String)) || !p.AllowsVisibility(draftEffectiveVisibility(contentJSON, targetVis)) {
+	if (targetVis.Valid && !p.AllowsVisibility(targetVis.String)) || !p.AllowsVisibility(s.draftAudience(r.Context(), acc.ArchiveID, recType, targetID, contentJSON, targetVis)) {
 		s.writeError(w, auth.ErrNotFound)
 		return
 	}
@@ -413,8 +448,8 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 		s.writeError(w, archive.ErrReadOnlyEntry)
 		return
 	}
-	if contentEnc == 1 || (recType != "entry" && (targetID.Valid || (recType != "entity" && recType != "shared_event"))) {
-		s.writeError(w, fmt.Errorf("%w: Done supports unencrypted entry drafts and new entity and shared event drafts", auth.ErrValidation))
+	if contentEnc == 1 || draftRecordTypeOK(recType, nil) != nil {
+		s.writeError(w, fmt.Errorf("%w: Done supports unencrypted entry, entity, shared event and link drafts", auth.ErrValidation))
 		return
 	}
 
@@ -425,6 +460,33 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 		draftedPtr = serverDraftedBy(p)
 	}
 
+	if recType == "link" {
+		code, out, err := s.approveLinkDraft(r.Context(), acc, p, draftID, []byte(contentJSON), draftedPtr)
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+		s.writeJSON(w, code, out)
+		return
+	}
+	if (recType == "entity" || recType == "shared_event") && targetID.Valid {
+		// SCHEMA §12.4: Approve runs the edit with every check PATCH runs.
+		patch := s.patchEntityCore
+		if recType == "shared_event" {
+			patch = s.patchEventCore
+		}
+		out, err := patch(r.Context(), acc, p, targetID.String, []byte(contentJSON))
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+		if err := s.deleteDraft(r.Context(), draftID, p.UserID); err != nil {
+			s.writeError(w, err)
+			return
+		}
+		s.writeJSON(w, http.StatusOK, out)
+		return
+	}
 	if recType == "entity" || recType == "shared_event" {
 		// SCHEMA §12.1: Approve creates the proposed record exactly as its own
 		// route would, recording the proposer, then deletes the draft.

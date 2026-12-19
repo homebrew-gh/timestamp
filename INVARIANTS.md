@@ -161,6 +161,14 @@ A failure message starts with the finding it guards, e.g. `[R3-N1]`. Look that I
     - A cursor is opaque, and one made before a reindex, for other access, another archive or person, or past what the database holds answers `410`, never a wrong page.
     - Every write that changes what a client shows for an entry takes a fresh change number.
 
+## 8. Links and cards (Phase 4)
+
+31. **Cards and links reveal nothing hidden, and agents only propose them** (SCHEMA §12.4).
+    - A card or link answer for a ref the caller can't see is byte-identical to one for a ref that doesn't exist, and a batch of cards leaves both out alike.
+    - A link list never names a record the caller can't see, in either direction, and a card's counts include only entries the caller can see.
+    - A link from a record to one narrower than its audience is refused exactly like a link to a missing record, through the link routes, entry revisions and approved proposals alike.
+    - A key with only `draft` changes no link, person or event: its proposals change nothing until the person approves them, and Approve runs every check the direct route runs.
+
 ## Which tests enforce which rule
 
 Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting with `TestDrill` or `TestInvAuthDrill` need `-tags drills`.
@@ -196,4 +204,5 @@ Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting
 | 27 | `TestInvP2UpProtocolExactCodes`, `TestInvP2UpWhoMayTouchAnUpload`, `TestInvP2UpOneWriterPerUpload`, `TestInvP2UpQuota`, `TestInvP2UpAttachOnceByRename`, `TestInvP2MediaOwnerHeadersAndRange`, `TestInvP2MediaHiddenEqualsMissing`, `TestInvP2MediaTypeFromBytes`, `TestInvP2MediaEncryptedOriginalOnly` |
 | 28 | `TestInvP2MailResetAlwaysSame202AndCapsSends`, `TestInvP2MailResetConfirmRevokesEverything` |
 | 29 | `TestInvSemSearchNeverRanksHidden`, `TestInvSemRelatedHiddenEqualsMissing`, `TestInvSemOnlyEligibleTextIsSent`, `TestInvSemCacheOutsideRebuild`, `TestInvSemHardDeleteForgetsVectors`, `TestInvSemFallsBackToWords`, `TestInvSemFindsByMeaning`, `TestInvSemStemming` |
-| 30 | `TestInvP4SyncCopyMatchesTheList`, `TestInvP4ChangesRevealNothingHidden`, `TestInvP4ChangesCursors`, `TestInvP4ChangesUnlocking`, `TestInvP4EntryWritesTakeChangeNumbers`, `TestInvP4EveryEntryWriteTakesANumber`, `TestInvPrivReadPathsNeverRevealHidden`, `TestInvP4MCPLookupToolsFollowTheKey` |
+| 30 | `TestInvP4SyncCopyMatchesTheList`, `TestInvP4ChangesRevealNothingHidden`, `TestInvP4ChangesCursors`, `TestInvP4ChangesUnlocking`, `TestInvP4ChangesStartNow`, `TestInvP4EntryWritesTakeChangeNumbers`, `TestInvP4EveryEntryWriteTakesANumber`, `TestInvPrivReadPathsNeverRevealHidden`, `TestInvP4MCPLookupToolsFollowTheKey` |
+| 31 | `TestInvP4CardsHiddenEqualsMissing`, `TestInvP4CardContents`, `TestInvP4LinksNeverNameHidden`, `TestInvP4LinkAudienceRule`, `TestInvP4ProposalsChangeNothingUntilApproved`, `TestInvP4MCPCardAndLinkTools`, `TestInvPrivSweepCoversEveryRoute` |

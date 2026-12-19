@@ -402,6 +402,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/shared-events", s.withReadScope(s.handleListSharedEvents))
 	s.mux.HandleFunc("POST /api/v1/archives/{slug}/shared-events", s.withWriteScope(s.handleCreateSharedEvent))
 	s.mux.HandleFunc("POST /api/v1/archives/{slug}/shared-events/{id}/make-archive-wide", s.withWriteScope(s.handleMakeEventArchiveWide))
+	s.mux.HandleFunc("PATCH /api/v1/archives/{slug}/shared-events/{id}", s.withWriteScope(s.handlePatchSharedEvent))
+
+	// Links and cards (SCHEMA §12.4)
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/entities/{id}/links", s.withWriteScope(s.handleRecordLink(entityKind, false)))
+	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/entities/{id}/links", s.withWriteScope(s.handleRecordLink(entityKind, true)))
+	s.mux.HandleFunc("POST /api/v1/archives/{slug}/shared-events/{id}/links", s.withWriteScope(s.handleRecordLink(eventKind, false)))
+	s.mux.HandleFunc("DELETE /api/v1/archives/{slug}/shared-events/{id}/links", s.withWriteScope(s.handleRecordLink(eventKind, true)))
+	s.mux.HandleFunc("GET /api/v1/cards/{ref}", s.withReadScope(s.handleGetCard))
+	s.mux.HandleFunc("POST /api/v1/cards", s.withReadScope(s.handlePostCards))
+	s.mux.HandleFunc("GET /api/v1/links", s.withReadScope(s.handleGetLinks))
 
 	// Entries, drafts, sharing, timelines, world snapshots, pins
 	s.mux.HandleFunc("GET /api/v1/archives/{slug}/entries", s.withReadScope(s.handleListEntries))

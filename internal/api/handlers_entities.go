@@ -962,66 +962,22 @@ func parseEntityColorArg(raw json.RawMessage) (*string, error) {
 	return &hex, nil
 }
 
-// handlePatchEntity changes an entity's colour, the one field it may change
-// today (SCHEMA §11.6). Validation happens before disk; the file write and the
-// index update are one request's change, undone together if the index fails.
+// handlePatchEntity changes a person's (or other entity's) fields
+// (SCHEMA §11.6 colour, §12.4 edits). Validation happens before disk; the file
+// write and the index update are one request's change, undone together if the
+// index fails.
 func (s *Server) handlePatchEntity(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte) {
 	acc, err := s.requireArchiveAccess(r.Context(), p, r.PathValue("slug"))
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
-	entityID := r.PathValue("id")
-	vis, ownerUID, err := s.loadVisibleEntity(r.Context(), acc.ArchiveID, entityID, p)
+	out, err := s.patchEntityCore(r.Context(), acc, p, r.PathValue("id"), body)
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
-	if !p.HasScope("write") || acc.Role == "reader" {
-		s.writeError(w, auth.ErrForbidden)
-		return
-	}
-	if vis == "private" && ownerUID != p.UserID {
-		s.writeError(w, auth.ErrNotFound)
-		return
-	}
-	var fields map[string]json.RawMessage
-	if err := decodeJSON(body, &fields); err != nil {
-		s.writeError(w, err)
-		return
-	}
-	rawColor, ok := fields["color"]
-	if !ok || len(fields) != 1 {
-		s.writeError(w, fmt.Errorf("%w: only color can be changed", auth.ErrValidation))
-		return
-	}
-	color, err := parseEntityColorArg(rawColor)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-	ownerName := ""
-	if vis == "private" {
-		ownerName = p.Username
-	}
-	var newVal any
-	if color != nil {
-		newVal = *color
-	}
-
-	archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
-	unlock := s.locker.LockArchive(archDir)
-	defer unlock()
-	undo, err := archive.SetEntityFieldOnDisk(nil, archDir, vis, ownerName, entityID, "color", newVal)
-	if err != nil {
-		s.writeError(w, err)
-		return
-	}
-	if _, err := s.db.ExecContext(r.Context(), `UPDATE entities SET color = ? WHERE id = ? AND archive_id = ?`, color, entityID, acc.ArchiveID); err != nil {
-		s.writeError(w, errors.Join(err, undo()))
-		return
-	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"id": entityID, "color": color})
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 // handleClaimEntity is "this is me" (SCHEMA §11.6): it links the caller, and

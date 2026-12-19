@@ -122,9 +122,11 @@ func TestP36PersonColour(t *testing.T) {
 			t.Errorf("[§11.6] PATCH color %v -> %d %s, want 400", bad, code, body)
 		}
 	}
-	for _, other := range []map[string]any{{"name": "Renamed"}, {"color": "#112233", "notes": "x"}, {}} {
+	// SCHEMA §12.4 widened PATCH to name, short_name, birth, death and notes;
+	// anything else, or nothing, is still refused before disk.
+	for _, other := range []map[string]any{{"external_id": "x:1"}, {"color": "#112233", "kind": "place"}, {}} {
 		if code, _, body := p36Send(e, sam, "PATCH", "/entities/"+plain, other); code != 400 {
-			t.Errorf("[§11.6] PATCH %v -> %d %s, want 400 (only color can change)", other, code, body)
+			t.Errorf("[§11.6][§12.4] PATCH %v -> %d %s, want 400", other, code, body)
 		}
 	}
 	if after, _ := os.ReadFile(archFile); !bytes.Equal(before, after) {

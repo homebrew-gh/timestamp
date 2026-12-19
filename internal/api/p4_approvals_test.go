@@ -189,23 +189,20 @@ func TestP4ApproveWritesProposedPeopleAndEvents(t *testing.T) {
 	}
 }
 
-// Drafts Approve can't write yet are refused when made, so nothing waits in
-// the list that could never be approved.
+// Drafts Approve could never write are refused when made, so nothing waits
+// in the list that could never be approved. Edits to people and events and
+// links are approvable since SCHEMA §12.4 (inv_p4_links_test.go).
 func TestP4UnapprovableDraftsAreRefused(t *testing.T) {
 	r := invStoreNewRig(t)
 	hermes := p4AgentToken(t, r, "Hermes")
 	code, ent := r.do("POST", "/entities", map[string]any{"kind": "person", "name": "Grandpa Arthur"})
 	r.mustOK("entity", code, ent, 201)
-	code, ev := r.do("POST", "/shared-events", map[string]any{"title": "Landing night", "date_sort": "1969-07-20"})
-	r.mustOK("event", code, ev, 201)
 
 	cases := []struct {
 		name string
 		body map[string]any
 	}{
-		{"edit an entity", map[string]any{"record_type": "entity", "target_id": ent["id"], "content": map[string]any{"name": "Arthur"}}},
-		{"edit a shared event", map[string]any{"record_type": "shared_event", "target_id": ev["id"], "content": map[string]any{"title": "x"}}},
-		{"a link", map[string]any{"record_type": "link", "content": map[string]any{"from_ref": "timestamp:entity:" + ent["id"].(string), "to_ref": "cypherlog:project:1", "relation": "about"}}},
+		{"a link with a target_id", map[string]any{"record_type": "link", "target_id": ent["id"], "content": map[string]any{"from_ref": "timestamp:entity:" + ent["id"].(string), "to_ref": "cypherlog:project:1", "relation": "about"}}},
 		{"an unknown kind", map[string]any{"record_type": "invoice", "content": map[string]any{}}},
 	}
 	for _, c := range cases {

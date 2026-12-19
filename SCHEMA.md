@@ -1246,7 +1246,7 @@ Phone, TV and agent clients, and bolt-on apps, keep a local copy of the timeline
 
 ### Interop
 
-Built in ROADMAP Phase 4. Phase 1 already writes and preserves the `links` and `revision.drafted_by` fields, so stamped files need no format change when these endpoints arrive.
+Built in ROADMAP Phase 4. Phase 1 already writes and preserves the `links` and `revision.drafted_by` fields, so stamped files need no format change when these endpoints arrive. §12.4 makes cards and links exact and wins where it differs from this list.
 
 TimeStamp is the reference implementation of the suite's interop contract (homebrew-suite `PLAN.md`): other apps, rebuilt or new, link to TimeStamp records and show them as cards, and TimeStamp does the same for theirs. Every call follows the caller's own permissions; a record the caller can't see answers exactly like one that doesn't exist (`404`), so a link never leaks anything.
 
@@ -1907,7 +1907,7 @@ Sam, 18 Dec 2026: a busy day (a wedding with 40 photos and clips) shouldn't floo
 
 Sam chose on 18 Dec 2026 (PHASE4_PROPOSALS.md P4-3, option a) to keep both ways agents write. A `capture` key files **new** entries directly, tagged agent-filed, only where the person explicitly granted it (§11.3). Everything else an agent or importer wants to change is a **draft** that waits in the person's approval list until the person approves it. The Phase 4 agent test ("writes nothing unapproved") runs with a `draft`-only key.
 
-- **What can be proposed.** A new entry, a revision of an entry the person owns, a new entity, or a new shared event. A draft that edits an existing entity or shared event, and a `link` draft, are refused at creation (`400 {"error":"validation failed: … not yet supported"}`, nothing stored) until edits to those records and the interop links (§8, Interop) exist, so nothing waits in the list that Approve can't write. This holds for a person's own drafts too.
+- **What can be proposed.** A new entry, a revision of an entry the person owns, a new entity, or a new shared event; and, since §12.4, an edit to an entity or shared event and a link. A draft of an unknown `record_type` is refused at creation (`400`, nothing stored), so nothing waits in the list that Approve can't write. This holds for a person's own drafts too.
 - **The reason.** `note` is the proposer's one-line reason (MCP `create_draft` always sends one). The server stores it as given; a proposal without one shows "No reason given" on its card, so the person sees that too.
 - **A token sees only its own proposals.** Drafts belong to the person (`user_id`), and a person's unfinished writing is theirs alone (§2). So with a token, `GET .../drafts` lists only drafts that token made (`drafted_by_token_id`), and `PUT`/`DELETE .../drafts/{id}` on any other draft answers `404` exactly as a missing one. A session sees and handles all the person's drafts.
 - **The list.** `GET .../drafts?drafted_by=agent` (or `importer`) lists proposals, newest change first, each with `drafted_by`, `note`, `record_type`, `target_id`, `content` and its times. `?drafted_by=any` lists both kinds together.
@@ -1967,4 +1967,64 @@ Sam, 18 Dec 2026: agents can file and propose, so they also need to look things 
 
 - `search` needs a non-empty `q`; without one it is a tool error `{"status": 400, "error": "q is required"}` and no route is called (`list_entries` lists without a query). Words and meaning are blended as the route does; `search` in the result says what was used.
 - Empty optional inputs are left out of the route's query, so the route's defaults apply.
-- The tool list is now §11.4's plus these six. `get_card`, `list_links`, `verify_ots` and `trigger_export` (§9) still wait for their routes.
+- The tool list is now §11.4's plus these six, and §12.4 adds `get_card` and `list_links`. `verify_ots` and `trigger_export` (§9) still wait for their routes.
+
+### 12.4 Links and cards
+
+Sam, 18 Dec 2026 (ROADMAP Phase 4, interop). This section makes §8 Interop exact for links and cards between TimeStamp's own records (entries, people and other entities, shared events), and lets agents propose links, and edits to people and events, through the approval list (§12.1). Where it differs from §8, this section wins. Backlink notices from other apps (`POST /api/v1/backlinks`, `record_backlinks`) and `GET /api/v1/peer-cards` wait for the suite test, when another app exists to send and confirm them.
+
+**Refs.** `timestamp:<type>:<id>` with type `entry`, `entity`, `event` or `media` (§2). A ref is malformed when it is longer than 300 bytes, contains whitespace or a control character, or doesn't have three non-empty `:`-separated parts. Record IDs are unique across the server, so a well-formed ref names at most one record in one archive.
+
+**Who sees a record by ref.** The caller sees the record a ref names when they are a member of its archive, their token allows that archive, and:
+- an entry: by the entries-list rule (§8 rule 10, with the token's visibilities and time locks; not soft-deleted);
+- an entity or shared event: it is archive-wide, or it is private, owned by the caller, and the token allows `private`;
+- media: its entry is visible to the caller and isn't encrypted.
+
+Every other ref (missing, hidden, in an archive the caller or token can't use, another app's) is *not visible*, and every route in this section answers for it exactly as for a ref that doesn't exist.
+
+**Cards.**
+- `GET /api/v1/cards/{ref}` needs `read`. Visible: `200` with the card. Malformed: `400 {"error":"invalid ref"}`. Anything else: `404 {"error":"not found"}`, byte-identical whether the record is missing or hidden.
+- `POST /api/v1/cards` with `{"refs": [...]}` needs `read`. 1–100 refs, else `400 {"error":"invalid refs"}`. Answers `200 {"cards": [...]}`: one card per visible ref, in the order asked, each ref once. Malformed, missing and hidden refs are all left out alike.
+- A card is exactly:
+
+  ```json
+  { "ref": "timestamp:entry:…", "archive": "<slug>", "type": "entry", "title": "…", "summary": "…",
+    "icon": "audio", "date": "1969-07-20", "figures": [], "url": "…", "updated_utc": "…" }
+  ```
+
+  - **Entry:** `title` is the title, else the date label, else `date_sort`. `summary` is the caption, else the plain text of the body, cut to 140 characters, or `null`. `icon` is the entry type, `date` its `date_sort`, `figures` `[]`, `url` the plain reader page (`<public URL>/read/<slug>/<id>`), `updated_utc` the time its current version was written. An encrypted entry's card shows only the plaintext envelope (§5): `title` is the date label or `date_sort`, `summary` is `null`.
+  - **Entity:** `title` is the name; `summary` is the kind, then the life dates when known, each as its display label else its `date_sort`: `"person · 1931 – 2004"`, `"person · born 1931"`, `"person · died 2004"`, or just `"person"`; `icon` the kind; `date` the birth `date_sort` or `null`; `figures` `[{"label":"Entries","value":"<n>"}]`, where `n` counts the entries mentioning it that the caller can see; `url` `null`; `updated_utc` `null`.
+  - **Shared event:** `title`; `summary` is its date (`date_sort`, or `date_start – date_end` when they differ), then `" · 1 entry"` or `" · <n> entries"` counting entries in the event the caller can see; `icon` `"event"`; `date` its `date_sort`; `figures` Entries as above, counting visible entries in the event; `url` and `updated_utc` `null`.
+  - **Media:** `title` is its entry's card title; `summary` the media kind (`audio`, `video`, `photo`, `file`) and, for audio and video, the duration (`"audio · 0:38"`); `icon` the media kind; `date` the entry's `date_sort`; `figures` `[]`; `url` the entry's reader page; `updated_utc` `null`.
+  - Card text is record content: over MCP it carries the data notice (§9 invariant 6).
+
+**Links on records.**
+- Stored as before: an entry's in its `entry.json` `links`, an entity's or shared event's in its `entities.json` record's `links`, all indexed in `record_links`. Each is `{ref, relation}`. A link added through the routes or a proposal below has its `relation` trimmed, defaulted to `related`, and limited to 64 characters with no control characters, else `400`.
+- **A link must make sense to everyone who can see the record it is on.** A `timestamp:` link target must be an `entry`, `entity` or `event` in the same archive. On an archive-wide entity or event, or on a `family` or `public` entry, the target must be visible archive-wide (a `family` or `public` entry that isn't time-locked or deleted, or an archive-wide entity or event); on a private record, the caller must see the target. Anything else, a `media` target, or a link from an entity or event to itself, is `400 {"error":"validation error: unknown record reference"}`, the same answer a missing target gets. Links to other apps are stored as given.
+- `POST /api/v1/archives/{slug}/entities/{id}/links` and `.../shared-events/{id}/links` with `{"ref", "relation"?}` need `write` and a member who isn't a `reader`; a private entity or event is only the owner's (anyone else gets the `404` a missing one gets). The answer is `201 {"ref", "relation"}` when added, and `200` with the same body when that (ref, relation) was already there.
+- `DELETE /api/v1/archives/{slug}/entities/{id}/links?ref=<ref>&relation=<relation>` (and `.../shared-events/{id}/links?…`; `relation` defaults to `related`) answers `204`, or `404` when that link isn't there.
+- Both rewrite only that record in its `entities.json`, keeping unknown fields at every depth (rule 4), then update the index in the same request; if the index fails, the file change is undone. No revision (§2).
+- An entry's links still change only through a revision: `PATCH .../entries/{id}` with `links`, or an approved draft.
+
+**Listing links.** `GET /api/v1/links?ref=<ref>` needs `read`. A ref that isn't visible answers as above (`404`, or `400` when malformed). Otherwise `200`:
+
+```json
+{ "ref": "timestamp:event:…", "links": [{"ref": "…", "relation": "about"}], "linked_from": [{"ref": "…", "relation": "about"}] }
+```
+
+- `links`: the record's own links (an entry's current version), ordered by ref then relation, leaving out `timestamp:` targets the caller can't see now (a target may have narrowed since the link was made). Media has none.
+- `linked_from`: TimeStamp records in the same archive that the caller can see whose links point at this ref, ordered by ref then relation.
+- Backlink notices from other apps join this answer when peer cards are built.
+
+**Edits to people and events.**
+- `PATCH .../entities/{id}` accepts any of `name`, `short_name`, `birth`, `death`, `notes` and `color` (§11.6), checked as on create (a name can't be blank; `null` clears an optional field). Any other field is `400 {"error":"validation error: … can't be changed"}`. Who may: as for colour (`write`, a member who isn't a `reader`, a private one only by its owner). Answers `200` with `{id, kind, visibility, name, short_name, birth, death, notes, color}`.
+- `PATCH .../shared-events/{id}` accepts any of `title`, `date_sort`, `date_start`, `date_end`, `date_precision` and `summary`, checked as on create after merging with the current values (`date_start <= date_sort <= date_end`). Same who-may rule. Answers `200` with `{id, visibility, title, date_sort, date_start, date_end, date_precision, summary}`.
+- Each rewrites only that record in its `entities.json`, keeping unknown fields, then updates the index; an index failure undoes the file change. There is no revision history for entities or events (§2).
+
+**Proposals (extends §12.1).** A draft may now also be:
+- **An edit to an entity or shared event:** `record_type` `entity` or `shared_event` with `target_id`, and `content` the PATCH body. At creation the target must be one the caller sees (else `404`, as a missing one), and every content field must be one PATCH accepts (else `400`). Approve runs the PATCH with all its checks.
+- **A link:** `record_type` `link`, no `target_id`, `content` `{"from_ref", "to_ref", "relation"?, "remove"?}`. `from_ref` is a `timestamp:entry|entity|event` ref in this archive that the caller sees (an entry only if the caller owns it); `to_ref` follows the link rule above for the `from` record's audience. At creation, anything else is `400 {"error":"validation error: unknown record reference"}`, the same for a missing record. A token may propose a link only from a record whose visibility its key allows (an archive-wide entity or event counts as `family`).
+- Approve of a link: on an entity or event, the link route's add or remove; on an entry, the entry's next revision with the link added or removed, based on its current version and recording `revision.drafted_by`. Adding a link that is already there, or removing one that isn't, writes nothing, answers `200`, and deletes the draft. Any failed check keeps the draft and writes nothing.
+- The approval card shows a link as `Link: <from title> → <to title> (<relation>)`, titles from the caller's own cards (a ref without one shows as the ref), and an edit as `Change to <name or title>:` with the fields that change.
+
+**MCP.** `get_card` (`{refs}`, `POST /api/v1/cards`, `read`) and `list_links` (`{ref}`, `GET /api/v1/links`, `read`) join §12.3's tools, built the same way. `create_draft` gains an optional `target_id`, so an agent can propose an edit to a person or event.

@@ -339,6 +339,56 @@ func invPrivSweepRoutes() []invPrivRoute {
 				return e.rawIn(c.slug, "DELETE", "/entities/"+p+"/claim", c.tok, nil)
 			}},
 
+		// ---- links and edits on people and events (SCHEMA §12.4, rule 31) ----
+		{name: "POST entities/{id}/links", keys: []string{"POST " + invPrivA + "/entities/{id}/links"}, kinds: entity, finding: invPrivFixed("RULE-31"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "POST", "/entities/"+p+"/links", c.tok, map[string]any{"ref": "cypherlog:project:1"})
+			}},
+		{name: "DELETE entities/{id}/links", keys: []string{"DELETE " + invPrivA + "/entities/{id}/links"}, kinds: entity, finding: invPrivFixed("RULE-31"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "DELETE", "/entities/"+p+"/links?ref=cypherlog%3Aproject%3A1", c.tok, nil)
+			}},
+		{name: "POST entities/{id}/links to timestamp:entity ref", keys: []string{"POST " + invPrivA + "/entities/{id}/links"}, kinds: entity, finding: invPrivFixed("RULE-31"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "POST", "/entities/"+fx.archEntID+"/links", c.tok, map[string]any{"ref": "timestamp:entity:" + p})
+			}},
+		{name: "POST entities/{id}/links to timestamp:entry ref", keys: []string{"POST " + invPrivA + "/entities/{id}/links"}, kinds: entry, finding: invPrivFixed("RULE-31"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "POST", "/entities/"+fx.archEntID+"/links", c.tok, map[string]any{"ref": "timestamp:entry:" + p})
+			}},
+		{name: "POST drafts entity edit target_id", keys: []string{"POST " + invPrivA + "/drafts"}, kinds: entity, finding: invPrivFixed("RULE-31"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "POST", "/drafts", c.tok, map[string]any{"record_type": "entity", "target_id": p, "content": map[string]any{"notes": "x"}})
+			}},
+		{name: "POST drafts link from entity", keys: []string{"POST " + invPrivA + "/drafts"}, kinds: entity, finding: invPrivFixed("RULE-31"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "POST", "/drafts", c.tok, map[string]any{"record_type": "link", "content": map[string]any{"from_ref": "timestamp:entity:" + p, "to_ref": "cypherlog:project:1"}})
+			}},
+		{name: "POST drafts link from entry", keys: []string{"POST " + invPrivA + "/drafts"}, kinds: entry, finding: invPrivFixed("RULE-31"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "POST", "/drafts", c.tok, map[string]any{"record_type": "link", "content": map[string]any{"from_ref": "timestamp:entry:" + p, "to_ref": "cypherlog:project:1"}})
+			}},
+		{name: "POST drafts link to entry", keys: []string{"POST " + invPrivA + "/drafts"}, kinds: entry, finding: invPrivFixed("RULE-31"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "POST", "/drafts", c.tok, map[string]any{"record_type": "link", "content": map[string]any{"from_ref": "timestamp:entity:" + fx.archEntID, "to_ref": "timestamp:entry:" + p}})
+			}},
+		{name: "PATCH shared-events/{id}", keys: []string{"PATCH " + invPrivA + "/shared-events/{id}"}, kinds: event, finding: invPrivFixed("RULE-31"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "PATCH", "/shared-events/"+p, c.tok, map[string]any{"summary": "probe"})
+			}},
+		{name: "POST shared-events/{id}/links", keys: []string{"POST " + invPrivA + "/shared-events/{id}/links"}, kinds: event, finding: invPrivFixed("RULE-31"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "POST", "/shared-events/"+p+"/links", c.tok, map[string]any{"ref": "cypherlog:project:1"})
+			}},
+		{name: "DELETE shared-events/{id}/links", keys: []string{"DELETE " + invPrivA + "/shared-events/{id}/links"}, kinds: event, finding: invPrivFixed("RULE-31"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "DELETE", "/shared-events/"+p+"/links?ref=cypherlog%3Aproject%3A1", c.tok, nil)
+			}},
+		{name: "POST drafts shared_event edit target_id", keys: []string{"POST " + invPrivA + "/drafts"}, kinds: event, finding: invPrivFixed("RULE-31"),
+			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
+				return e.rawIn(c.slug, "POST", "/drafts", c.tok, map[string]any{"record_type": "shared_event", "target_id": p, "content": map[string]any{"summary": "x"}})
+			}},
+
 		// ---- entity links (rule 11: promotion moves only the record promoted) ----
 		{name: "POST entity-links/{id}/make-archive-wide", keys: []string{"POST " + invPrivA + "/entity-links/{id}/make-archive-wide"}, kinds: link, finding: invPrivFixed("R4-P3"),
 			run: func(e *invPrivEnv, fx *invPrivSweepFixture, c invPrivCaller, p string) (int, string) {
@@ -410,6 +460,9 @@ var invPrivSpecRoutesPending = map[string]string{}
 // needs a reason; account/credential routes are guarded by the auth suites.
 var invPrivExcludedRoutes = map[string]string{
 	"GET /api/v1/health":                               "no data",
+	"GET /api/v1/cards/{ref}":                          "not archive-scoped; hidden==missing in TestInvP4CardsHiddenEqualsMissing (rule 31)",
+	"POST /api/v1/cards":                               "not archive-scoped; hidden==missing in TestInvP4CardsHiddenEqualsMissing (rule 31)",
+	"GET /api/v1/links":                                "not archive-scoped; hidden==missing in TestInvP4CardsHiddenEqualsMissing and TestInvP4LinksNeverNameHidden (rule 31)",
 	"GET /api/v1/archives/{slug}/view/capabilities":    "archive-level flags and limits, no records (SCHEMA §11.5)",
 	"POST /api/v1/auth/nostr/challenge":                "sign-in (auth suite)",
 	"POST /api/v1/auth/nostr/verify":                   "sign-in (auth suite)",

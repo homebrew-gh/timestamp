@@ -11,7 +11,7 @@
 - **Test first:** write a failing test before implementing a fix or feature, then verify it passes. Test the whole class of bug and sibling code paths (not only one reproducer), include coverage guards so tests cannot pass vacuously, and keep regression tests in the repo.
 - Checks are tiered, so small changes iterate quickly (Sam, 18 Dec 2026). Report exact pass/fail results honestly at every tier:
   - **While working**, after each change: `gofmt -l internal/ cmd/` (no output), `go vet ./...`, and `go test -count=1` for the packages you touched (for example `go test -count=1 ./internal/themekit`), with `-run` to narrow it while iterating.
-  - **Once before each commit:** `go vet -tags drills ./...`, the full suite `go test -count=1 ./...`, and the race run `go test -race -count=1 -timeout 20m ./...` (the race detector slows the api package to about 10.5 minutes, over Go's 10-minute default).
+  - **Once before each commit:** `go vet -tags drills ./...`, the full suite `go test -count=1 ./...`, and the race run `go test -race -count=1 -timeout 30m ./...` (the race detector slows the api package to about 20 minutes, over Go's 10-minute default; raised from 20m by Sam, 19 Dec 2026).
   - **Drills** only when a change touches storage, auth, backups, migrations or invariants: `go test -tags drills ./internal/drills ./internal/api -timeout 60m`, once before that commit.
 
 ## Core Storage, Concurrency & Migration Invariants

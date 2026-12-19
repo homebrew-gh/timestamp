@@ -63,6 +63,10 @@
     },
     {
       "name": "View"
+    },
+    {
+      "name": "Links and cards",
+      "description": "Cards and links between entries, people and shared events (SCHEMA §12.4)."
     }
   ],
   "paths": {
@@ -1362,7 +1366,7 @@
             "write"
           ]
         },
-        "description": "Change an entity.",
+        "description": "Change any of name, short_name, birth, death, notes and color, checked as on create (SCHEMA §11.6, §12.4). A private entity is only its owner's; anyone else gets the 404 a missing one gets.",
         "security": [
           {
             "session": []
@@ -7031,6 +7035,643 @@
               "text/event-stream": {
                 "schema": {
                   "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/shared-events/{id}": {
+      "patch": {
+        "operationId": "patch_api_v1_archives_slug_shared_events_id",
+        "tags": [
+          "People and events"
+        ],
+        "summary": "Change a shared event",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Change any of title, date_sort, date_start, date_end, date_precision and summary, checked as on create (SCHEMA §12.4). A private event is only its owner's; anyone else gets the 404 a missing one gets.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "The fields to change."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "Shared event."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/entities/{id}/links": {
+      "post": {
+        "operationId": "post_api_v1_archives_slug_entities_id_links",
+        "tags": [
+          "Links and cards"
+        ],
+        "summary": "Add a link to a entity",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Add a link from this entity to another TimeStamp record or another app's record (SCHEMA §12.4). A TimeStamp target must make sense to everyone who sees the entity; anything else is the 400 a missing target gets. 201 when added, 200 when already there.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "ref"
+                ],
+                "properties": {
+                  "ref": {
+                    "type": "string",
+                    "description": "<app>:<type>:<id>"
+                  },
+                  "relation": {
+                    "type": "string",
+                    "description": "Free text, default related, at most 64 characters."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Added.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{ref, relation}"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Already there.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{ref, relation}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v1_archives_slug_entities_id_links",
+        "tags": [
+          "Links and cards"
+        ],
+        "summary": "Remove a link from a entity",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Remove one link (SCHEMA §12.4). 404 when that link isn't there.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ref",
+            "in": "query",
+            "required": true,
+            "description": "The link's ref.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "relation",
+            "in": "query",
+            "required": false,
+            "description": "The link's relation (default related).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/archives/{slug}/shared-events/{id}/links": {
+      "post": {
+        "operationId": "post_api_v1_archives_slug_shared_events_id_links",
+        "tags": [
+          "Links and cards"
+        ],
+        "summary": "Add a link to a shared event",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Add a link from this shared event to another TimeStamp record or another app's record (SCHEMA §12.4). A TimeStamp target must make sense to everyone who sees the shared event; anything else is the 400 a missing target gets. 201 when added, 200 when already there.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "ref"
+                ],
+                "properties": {
+                  "ref": {
+                    "type": "string",
+                    "description": "<app>:<type>:<id>"
+                  },
+                  "relation": {
+                    "type": "string",
+                    "description": "Free text, default related, at most 64 characters."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Added.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{ref, relation}"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Already there.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "{ref, relation}"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v1_archives_slug_shared_events_id_links",
+        "tags": [
+          "Links and cards"
+        ],
+        "summary": "Remove a link from a shared event",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "write"
+          ]
+        },
+        "description": "Remove one link (SCHEMA §12.4). 404 when that link isn't there.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Record id.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ref",
+            "in": "query",
+            "required": true,
+            "description": "The link's ref.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "relation",
+            "in": "query",
+            "required": false,
+            "description": "The link's relation (default related).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/cards/{ref}": {
+      "get": {
+        "operationId": "get_api_v1_cards_ref",
+        "tags": [
+          "Links and cards"
+        ],
+        "summary": "A record's card",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "The small card for a TimeStamp record the caller sees (SCHEMA §12.4). A malformed ref is 400 invalid ref; anything the caller can't see answers exactly like a record that doesn't exist (404).",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "required": true,
+            "description": "timestamp:<entry|entity|event|media>:<id>",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The card.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "A card (SCHEMA §12.4): ref, archive, type, title, summary, icon, date, figures, url, updated_utc.",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/cards": {
+      "post": {
+        "operationId": "post_api_v1_cards",
+        "tags": [
+          "Links and cards"
+        ],
+        "summary": "Cards for many refs",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "One card per visible ref, in the order asked, each once (SCHEMA §12.4). Malformed, missing and hidden refs are left out alike. 1-100 refs.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "refs"
+                ],
+                "properties": {
+                  "refs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "maxItems": 100
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The cards.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "cards": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "description": "A card (SCHEMA §12.4): ref, archive, type, title, summary, icon, date, figures, url, updated_utc.",
+                        "additionalProperties": true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/links": {
+      "get": {
+        "operationId": "get_api_v1_links",
+        "tags": [
+          "Links and cards"
+        ],
+        "summary": "A record's links",
+        "x-timestamp-access": {
+          "credential": "scoped",
+          "scopes": [
+            "read"
+          ]
+        },
+        "description": "The record's own links and the TimeStamp records the caller sees that link to it (linked_from), each ordered by ref then relation (SCHEMA §12.4). Links to records the caller can't see are left out; a record the caller can't see answers like a missing one (404).",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "nostr": []
+          },
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "query",
+            "required": true,
+            "description": "timestamp:<entry|entity|event|media>:<id>",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The links.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ref": {
+                      "type": "string"
+                    },
+                    "links": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": true,
+                        "description": "{ref, relation}"
+                      }
+                    },
+                    "linked_from": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": true,
+                        "description": "{ref, relation}"
+                      }
+                    }
+                  }
                 }
               }
             }

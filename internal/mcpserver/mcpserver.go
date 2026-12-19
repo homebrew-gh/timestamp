@@ -149,8 +149,17 @@ type uploadIn struct {
 type draftIn struct {
 	Archive    string         `json:"archive" jsonschema:"archive slug"`
 	RecordType string         `json:"record_type" jsonschema:"entry, entity, shared_event or link"`
-	Content    map[string]any `json:"content" jsonschema:"the proposed record"`
+	TargetID   string         `json:"target_id,omitempty" jsonschema:"to propose a change to an existing entry, entity or shared event: its id (leave out for something new or a link)"`
+	Content    map[string]any `json:"content" jsonschema:"the proposed record; for a change, only the fields that change; for a link {from_ref, to_ref, relation?, remove?}"`
 	Note       string         `json:"note" jsonschema:"one-line reason, shown to the person"`
+}
+
+type cardsIn struct {
+	Refs []string `json:"refs" jsonschema:"refs such as timestamp:entry:<id>, timestamp:entity:<id>, timestamp:event:<id> (1-100)"`
+}
+
+type refIn struct {
+	Ref string `json:"ref" jsonschema:"a ref such as timestamp:entity:<id>"`
 }
 
 type searchIn struct {
@@ -234,6 +243,20 @@ func addLookupTools(s *mcp.Server, api *API) {
 	mcp.AddTool(s, &mcp.Tool{Name: "list_entity_links", Description: "How people and other entities are related (parent_of, married_to, ...), with dates."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in archiveIn) (*mcp.CallToolResult, any, error) {
 			return getQuery(ctx, api, "/api/v1/archives/"+seg(in.Archive)+"/entity-links", url.Values{})
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "get_card", Description: "Small cards (title, summary, date, counts) for up to 100 refs at once, to look over records cheaply before fetching them. Refs this key can't see are left out."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in cardsIn) (*mcp.CallToolResult, any, error) {
+			r, err := api.json(ctx, "POST", "/api/v1/cards", map[string]any{"refs": in.Refs})
+			if err != nil {
+				return nil, nil, err
+			}
+			return rawResult(r), nil, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "list_links", Description: "A record's links (to other records and other apps) and the records that link to it (linked_from), by ref."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in refIn) (*mcp.CallToolResult, any, error) {
+			return getQuery(ctx, api, "/api/v1/links", url.Values{"ref": {in.Ref}})
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "list_shared_events", Description: "Shared events in an archive (a wedding, a move, a remodel) that entries can belong to."},
@@ -395,11 +418,13 @@ func New(api *API, version string) *mcp.Server {
 			return rawResult(r), nil, nil
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "create_draft", Description: "Propose a new entry, entity, shared event or link with a one-line reason; it waits for the person to approve."},
+	mcp.AddTool(s, &mcp.Tool{Name: "create_draft", Description: "Propose a new entry, entity or shared event, a change to one (target_id), or a link between records, with a one-line reason; it waits for the person to approve."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in draftIn) (*mcp.CallToolResult, any, error) {
-			r, err := api.json(ctx, "POST", "/api/v1/archives/"+seg(in.Archive)+"/drafts", map[string]any{
-				"record_type": in.RecordType, "content": in.Content, "note": in.Note,
-			})
+			body := map[string]any{"record_type": in.RecordType, "content": in.Content, "note": in.Note}
+			if in.TargetID != "" {
+				body["target_id"] = in.TargetID
+			}
+			r, err := api.json(ctx, "POST", "/api/v1/archives/"+seg(in.Archive)+"/drafts", body)
 			if err != nil {
 				return nil, nil, err
 			}

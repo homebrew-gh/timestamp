@@ -23,7 +23,7 @@ type invStoreR4Op struct {
 	do            func(r *invStoreRig, b invStoreR4Base, alexTok string) (int, map[string]any)
 }
 
-var invStoreR4InjectTables = []string{"entries", "entry_revisions", "entities", "shared_events", "entity_links", "entry_world_pins", "world_adapters"}
+var invStoreR4InjectTables = []string{"entries", "entry_revisions", "entities", "shared_events", "entity_links", "entry_world_pins", "world_adapters", "record_links"}
 
 func invStoreR4Ops() []invStoreR4Op {
 	ent := []string{"entries", "entry_revisions"}
@@ -107,6 +107,25 @@ func invStoreR4Ops() []invStoreR4Op {
 		{name: "shared-event-promote", must: []string{"shared_events"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
 			return r.do("POST", "/shared-events/"+b.evPriv+"/make-archive-wide", nil)
 		}},
+		// SCHEMA §12.4: links on people and events, and edits to them.
+		{name: "entity-edit", must: []string{"entities"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
+			return r.do("PATCH", "/entities/"+b.grandpa, map[string]any{"name": "Grandpa Arthur", "notes": "Worked at the mill"})
+		}},
+		{name: "shared-event-edit", must: []string{"shared_events"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
+			return r.do("PATCH", "/shared-events/"+b.evPub, map[string]any{"title": "Renamed", "summary": "s"})
+		}},
+		{name: "entity-ref-link-add", must: []string{"record_links"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
+			return r.do("POST", "/entities/"+b.grandpa+"/links", map[string]any{"ref": "cypherlog:project:9", "relation": "about"})
+		}},
+		{name: "entity-ref-link-remove", must: []string{"record_links"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
+			return r.do("DELETE", "/entities/"+b.grandpa+"/links?ref=cypherlog%3Aproject%3A1", nil)
+		}},
+		{name: "event-ref-link-add", must: []string{"record_links"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
+			return r.do("POST", "/shared-events/"+b.evPub+"/links", map[string]any{"ref": "timestamp:entity:" + b.grandpa, "relation": "about"})
+		}},
+		{name: "event-ref-link-remove", must: []string{"record_links"}, do: func(r *invStoreRig, b invStoreR4Base, _ string) (int, map[string]any) {
+			return r.do("DELETE", "/shared-events/"+b.evPub+"/links?ref=fiatlife%3Abudget%3A1", nil)
+		}},
 		{name: "world-adapters-put", must: []string{"world_adapters"}, do: func(r *invStoreRig, _ invStoreR4Base, _ string) (int, map[string]any) {
 			return r.do("PUT", "/world/adapters", map[string]any{"adapters": []any{
 				map[string]any{"adapter": "rss", "enabled": true, "config": map[string]any{"url": "https://example.com/feed.xml"}},
@@ -125,11 +144,18 @@ func invStoreR4BuildTemplate(t *testing.T) (*invStoreR4Template, invStoreR4Base)
 	if code, res := r.do("POST", "/entities/"+b.grandma+"/claim", nil); code != 200 {
 		t.Fatalf("template: claim grandma -> %d %v", code, res)
 	}
+	// Links on a person and an event (SCHEMA §12.4), so the remove ops have one each.
+	if code, res := r.do("POST", "/entities/"+b.grandpa+"/links", map[string]any{"ref": "cypherlog:project:1"}); code != 201 {
+		t.Fatalf("template: link grandpa -> %d %v", code, res)
+	}
+	if code, res := r.do("POST", "/shared-events/"+b.evPub+"/links", map[string]any{"ref": "fiatlife:budget:1"}); code != 201 {
+		t.Fatalf("template: link event -> %d %v", code, res)
+	}
 	if n := r.assertLiveEqualsRebuilt("RULE-2"); n > 0 {
 		t.Fatalf("[RULE-2] the failure-injection template is not live == rebuilt before any injection (%d rows)", n)
 	}
 	invStoreR4MinRows(t, r, "failure-injection template", map[string]int{
-		"entries": 8, "entry_revisions": 9, "entities": 3, "shared_events": 2, "entry_world_pins": 1, "media_assets": 3, "entry_entities": 3,
+		"entries": 8, "entry_revisions": 9, "entities": 3, "shared_events": 2, "entry_world_pins": 1, "media_assets": 3, "entry_entities": 3, "record_links": 2,
 	})
 	return invStoreR4Capture(t, r, alexTok), b
 }
@@ -243,6 +269,11 @@ func TestInvStoreFailureInjectionCoversEveryWritePath(t *testing.T) {
 		"POST /api/v1/archives/{slug}/shared-events":                        true,
 		"POST /api/v1/archives/{slug}/shared-events/{id}/make-archive-wide": true,
 		"PUT /api/v1/archives/{slug}/world/adapters":                        true,
+		"PATCH /api/v1/archives/{slug}/shared-events/{id}":                  true,
+		"POST /api/v1/archives/{slug}/entities/{id}/links":                  true,
+		"DELETE /api/v1/archives/{slug}/entities/{id}/links":                true,
+		"POST /api/v1/archives/{slug}/shared-events/{id}/links":             true,
+		"DELETE /api/v1/archives/{slug}/shared-events/{id}/links":           true,
 	}
 	// Write routes that never touch archives/ (DB-only state, auth, exports
 	// into exports/), so a DB failure cannot leave disk half-written. A route

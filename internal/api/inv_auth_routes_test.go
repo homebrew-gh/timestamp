@@ -266,6 +266,30 @@ var invAuthRouteTable = []invAuthRouteRow{
 	{"POST /api/v1/archives/{slug}/entity-links/{id}/make-archive-wide", "promote private entity link", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/entity-links/" + fx.privLink + "/make-archive-wide", nil
 	}, false},
+	{"PATCH /api/v1/archives/{slug}/shared-events/{id}", "edit private event (SCHEMA §12.4)", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/shared-events/" + fx.privEvent, map[string]any{"summary": "s-" + fx.tag}
+	}, false},
+	{"POST /api/v1/archives/{slug}/entities/{id}/links", "link private entity (SCHEMA §12.4)", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entities/" + fx.privEntity + "/links", map[string]any{"ref": "cypherlog:project:" + fx.tag}
+	}, false},
+	{"DELETE /api/v1/archives/{slug}/entities/{id}/links", "unlink private entity (SCHEMA §12.4)", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/entities/" + fx.privEntity + "/links?ref=cypherlog%3Aproject%3Anone", nil
+	}, true},
+	{"POST /api/v1/archives/{slug}/shared-events/{id}/links", "link private event (SCHEMA §12.4)", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/shared-events/" + fx.privEvent + "/links", map[string]any{"ref": "cypherlog:project:" + fx.tag}
+	}, false},
+	{"DELETE /api/v1/archives/{slug}/shared-events/{id}/links", "unlink private event (SCHEMA §12.4)", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
+		return invAuthF + "/shared-events/" + fx.privEvent + "/links?ref=cypherlog%3Aproject%3Anone", nil
+	}, true},
+	{"GET /api/v1/cards/{ref}", "card of a private entry (SCHEMA §12.4)", invAuthClassPrivRead, func(fx *invAuthFixture) (string, any) {
+		return "/api/v1/cards/timestamp:entry:" + fx.privEntry, nil
+	}, false},
+	{"POST /api/v1/cards", "cards (SCHEMA §12.4)", invAuthClassRead, func(fx *invAuthFixture) (string, any) {
+		return "/api/v1/cards", map[string]any{"refs": []string{"timestamp:entry:" + fx.famEntry}}
+	}, false},
+	{"GET /api/v1/links", "links of a private entry (SCHEMA §12.4)", invAuthClassPrivRead, func(fx *invAuthFixture) (string, any) {
+		return "/api/v1/links?ref=timestamp%3Aentry%3A" + fx.privEntry, nil
+	}, false},
 	{"POST /api/v1/archives/{slug}/shared-events/{id}/make-archive-wide", "promote private event", invAuthClassPrivWrite, func(fx *invAuthFixture) (string, any) {
 		return invAuthF + "/shared-events/" + fx.privEvent + "/make-archive-wide", nil
 	}, false},
@@ -416,11 +440,24 @@ func (sp invAuthSpec) has(scope string) bool { return sp.session || slices.Conta
 func (sp invAuthSpec) hasVis(v string) bool  { return sp.session || slices.Contains(sp.vis, v) }
 
 // invAuthExpectAllowed returns whether spec must get past the gate of row.
+// invAuthRefScopedRoutes name their record by a ref (SCHEMA §12.4), not by an
+// archive slug in the path, so the record's archive scopes them just the same:
+// a token limited to another archive must find the record missing.
+var invAuthRefScopedRoutes = map[string]bool{
+	"GET /api/v1/cards/{ref}": true,
+	"GET /api/v1/links":       true,
+}
+
+// invAuthArchiveScoped reports whether a row's record lives in the fixture's archive.
+func invAuthArchiveScoped(row invAuthRouteRow) bool {
+	return strings.Contains(row.pattern, "{slug}") || invAuthRefScopedRoutes[row.pattern]
+}
+
 func invAuthExpectAllowed(sp invAuthSpec, row invAuthRouteRow) bool {
 	if sp.anonymous {
 		return row.class == invAuthClassPublic
 	}
-	if sp.otherOnly && strings.Contains(row.pattern, "{slug}") {
+	if sp.otherOnly && invAuthArchiveScoped(row) {
 		return false
 	}
 	switch row.class {
@@ -619,7 +656,7 @@ func TestInvAuthRouteClassSweep(t *testing.T) {
 					continue
 				}
 				hidden404 := code == 404 && (row.class == invAuthClassPrivRead || row.class == invAuthClassPrivWrite ||
-					(sp.otherOnly && strings.Contains(row.pattern, "{slug}")))
+					(sp.otherOnly && invAuthArchiveScoped(row)))
 				denied := code == 401 || code == 403 || hidden404
 				if row.class == invAuthClassAccept {
 					denied = code >= 400

@@ -1026,9 +1026,39 @@
     const a = c && c.times && c.times.date_about;
     return a ? (a.display_label || a.date_sort || "") : "";
   }
-  function describeProposal(d) {
+  // The refs a proposal names, so their titles come from the person's own
+  // cards (SCHEMA §12.4); a ref without a card shows as the ref.
+  function proposalRefs(d) {
+    const c = d.content || {};
+    if (d.record_type === "link") return [c.from_ref, c.to_ref].filter((r) => typeof r === "string" && r);
+    if (d.target_id && d.record_type === "entity") return ["timestamp:entity:" + d.target_id];
+    if (d.target_id && d.record_type === "shared_event") return ["timestamp:event:" + d.target_id];
+    return [];
+  }
+  async function loadCardTitles(proposals) {
+    const refs = [...new Set(proposals.flatMap(proposalRefs))].slice(0, 100);
+    if (!refs.length) return {};
+    try {
+      const res = await api("POST", "/api/v1/cards", { refs });
+      const out = {};
+      for (const c of (res && res.cards) || []) out[c.ref] = plainText(c.title);
+      return out;
+    } catch (_) { return {}; }
+  }
+  function describeProposal(d, titles) {
     const c = d.content || {};
     const join = (parts) => parts.filter(Boolean).join(" · ");
+    const named = (ref) => (titles && titles[ref]) || String(ref || "");
+    if (d.record_type === "link") {
+      const rel = plainText(c.relation) || "related";
+      return (c.remove ? "Remove link: " : "Link: ") + named(c.from_ref) + " → " + named(c.to_ref) + " (" + rel + ")";
+    }
+    if ((d.record_type === "entity" || d.record_type === "shared_event") && d.target_id) {
+      const ref = proposalRefs(d)[0];
+      const fields = Object.keys(c);
+      return "Change to " + named(ref) + ": " + (fields.length ? fields.join(", ") : "nothing") +
+        (c.name ? " · name “" + c.name + "”" : "") + (c.title ? " · title “" + c.title + "”" : "");
+    }
     if (d.record_type === "entry" && !d.target_id) {
       const words = plainText(c.body || c.caption);
       return join(["New entry: " + (c.title || "(untitled)"), aboutDay(c), words.length > 160 ? words.slice(0, 160) + "…" : words]);
@@ -1049,13 +1079,14 @@
 
   approvalsBtn.addEventListener("click", async () => {
     const proposals = await loadProposals().catch(() => []);
+    const titles = await loadCardTitles(proposals);
     openModal("Approvals", () => {
       const list = el("ul", { className: "approval-list" });
       const emptyNote = () => { if (!list.querySelector(".approval-card")) list.appendChild(el("li", {}, "Nothing waiting.")); };
       for (const d of proposals) {
         const li = el("li", { className: "approval-card" });
         li.appendChild(el("div", { className: "approval-who" }, proposer(d.drafted_by) + " proposed:"));
-        li.appendChild(el("div", { className: "approval-what" }, describeProposal(d)));
+        li.appendChild(el("div", { className: "approval-what" }, describeProposal(d, titles)));
         li.appendChild(el("div", { className: "approval-why" }, "Reason: " + ((d.note || "").trim() || "No reason given")));
         const err = el("div", { className: "error-msg" });
         const row = el("div", { className: "approval-actions" });
