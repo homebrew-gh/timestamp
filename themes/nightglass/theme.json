@@ -1,10 +1,10 @@
 {
   "id": "nightglass",
   "name": "Nightglass",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api": 1,
   "entry": "index.html",
-  "description": "Neon-noir memories on a rain-streaked street. Flip through them like a wall of album sleeves; turn one over to read, listen and see the world that night.",
+  "description": "Cypherpunk memories on a cryptographic terminal grid. Flip through them like sealed archive sleeves; turn one over to read, listen and see the world that night.",
   "tokens": {
     "mode": "dark",
     "color.bg": "#07080d",

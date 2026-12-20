@@ -1,4 +1,4 @@
-// Nightglass: a neon-noir cover flow for a TimeStamp archive.
+// Nightglass: a cypherpunk terminal cover flow for a TimeStamp archive.
 // Built only from docs/THEME_API.md and theme-api-v1.schema.json.
 (function () {
 "use strict";
@@ -117,7 +117,7 @@ let entries = [];
 let nextCursor = null;
 let loadToken = 0;
 let filters = { q: "", type: "", person: "" };
-let prefs = { sfx: false, lastId: null };
+let prefs = { lastId: null };
 let pos = 0;       // where the flow is drawn (float)
 let target = 0;    // where it is heading (int)
 let centerIdx = -1;
@@ -139,22 +139,6 @@ function applyTokens(mode, tokens) {
   document.documentElement.dataset.mode = mode;
 }
 on("tokens", (m) => applyTokens(m.mode, m.tokens || {}));
-
-// ---------- sound (synthesised, no files, off by default) ----------
-let actx = null;
-function tick(pitch = 1) {
-  if (!prefs.sfx) return;
-  try {
-    actx ||= new AudioContext();
-    const t = actx.currentTime;
-    const o = actx.createOscillator(), g = actx.createGain(), f = actx.createBiquadFilter();
-    o.type = "square"; o.frequency.setValueAtTime(1800 * pitch, t); o.frequency.exponentialRampToValueAtTime(600 * pitch, t + 0.04);
-    f.type = "bandpass"; f.frequency.value = 2200;
-    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.05, t + 0.004); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.06);
-    o.connect(f).connect(g).connect(actx.destination);
-    o.start(t); o.stop(t + 0.07);
-  } catch (_) {}
-}
 
 // ---------- prefs ----------
 let prefsTimer = 0;
@@ -217,7 +201,7 @@ function showEmpty(kind, err) {
   if (!kind) { box.hidden = true; return; }
   box.hidden = false;
   const msg = {
-    empty: ["NO MEMORIES YET", "The street is quiet. Record the first one."],
+    empty: ["NO MEMORIES YET", "The node is quiet. Record the first memory."],
     nomatch: ["NOTHING MATCHES", "Try another search or clear the filters."],
     offline: ["SIGNAL LOST", "The archive can't be reached right now."],
     error: ["SOMETHING BROKE", err ? err.message : ""],
@@ -401,7 +385,6 @@ function updateReadout(blank) {
 }
 let centerTimer = 0;
 function onCenter() {
-  tick(1 + (centerIdx % 5) * 0.04);
   clearTimeout(centerTimer);
   centerTimer = setTimeout(() => {
     updateReadout();
@@ -546,12 +529,6 @@ async function doAction(args) {
 }
 $("btn-record").addEventListener("click", () => doAction({ kind: "record" }));
 $("btn-new").addEventListener("click", () => doAction({ kind: "new" }));
-$("btn-sfx").addEventListener("click", () => {
-  prefs.sfx = !prefs.sfx;
-  $("btn-sfx").textContent = "sfx:" + (prefs.sfx ? "on" : "off");
-  savePrefs();
-  tick(1.3);
-});
 
 // ---------- the back of the sleeve ----------
 let detailURLs = [];
@@ -571,7 +548,6 @@ async function openDetail(summary) {
   body.appendChild(el("div", "mutedsmall", "Decrypting…"));
   box.hidden = false;
   box.classList.remove("closing"); box.classList.add("opening");
-  tick(0.7);
   $("d-close").focus();
 
   let ent;
@@ -738,30 +714,226 @@ function closeDetail(instant) {
 $("d-close").addEventListener("click", () => closeDetail());
 $("detail").addEventListener("click", (ev) => { if (ev.target === $("detail")) closeDetail(); });
 
-// ---------- rain ----------
-function startRain() {
-  if (reduceMotion) return;
-  const cv = $("rain"), ctx = cv.getContext("2d");
-  let drops = [], w = 0, h = 0;
-  const resize = () => {
-    const dpr = Math.min(2, devicePixelRatio || 1);
-    w = cv.clientWidth; h = cv.clientHeight;
-    cv.width = w * dpr; cv.height = h * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drops = Array.from({ length: Math.round(w / 9) }, () => ({ x: Math.random() * w, y: Math.random() * h, l: 8 + Math.random() * 22, s: 6 + Math.random() * 10, a: 0.08 + Math.random() * 0.25 }));
+// ---------- cypherpunk terminal & perspective grid backdrop ----------
+function startBackdrop() {
+  const cv = $("backdrop"), ctx = cv.getContext("2d");
+  if (!ctx) return;
+  let w = 0, h = 0, cols = [], nodes = [];
+  let bg = "#07080d", accent = "#ff3d8b", neon2 = "#19e3ff", muted = "#8f99b0", text = "#e4eefc", mono = "ui-monospace, Menlo, monospace";
+
+  const HEX_TOKENS = [
+    "sha256", "sig:ok", "ots", "blk", "key", "mac", "0x", "aes", "age", "hash", "node", "v1"
+  ];
+  const makeToken = (i) => {
+    if (i % 5 === 0) return HEX_TOKENS[(i * 7 + ((Math.random() * 12) | 0)) % HEX_TOKENS.length];
+    return ((Math.random() * 0xffff) | 0).toString(16).padStart(4, "0");
   };
-  resize(); addEventListener("resize", resize);
-  const color = () => getComputedStyle(document.documentElement).getPropertyValue("--text").trim() || "#cfe";
-  let c = color(); on("tokens", () => { c = color(); });
-  const step = () => {
-    if (!document.hidden) {
-      ctx.clearRect(0, 0, w, h);
-      ctx.strokeStyle = c; ctx.lineWidth = 1;
-      for (const d of drops) {
-        ctx.globalAlpha = d.a;
-        ctx.beginPath(); ctx.moveTo(d.x, d.y); ctx.lineTo(d.x - d.l * 0.18, d.y + d.l); ctx.stroke();
-        d.y += d.s; d.x -= d.s * 0.18;
-        if (d.y > h) { d.y = -d.l; d.x = Math.random() * (w + 40); }
+
+  const readColors = () => {
+    const cs = getComputedStyle(document.documentElement);
+    bg = cs.getPropertyValue("--bg").trim() || bg;
+    accent = cs.getPropertyValue("--accent").trim() || accent;
+    neon2 = cs.getPropertyValue("--neon2").trim() || neon2;
+    muted = cs.getPropertyValue("--muted").trim() || muted;
+    text = cs.getPropertyValue("--text").trim() || text;
+    mono = cs.getPropertyValue("--font-mono").trim() || mono;
+  };
+
+  const buildScene = () => {
+    const dpr = Math.min(2, devicePixelRatio || 1);
+    w = cv.clientWidth || innerWidth;
+    h = cv.clientHeight || innerHeight;
+    cv.width = Math.max(1, Math.round(w * dpr));
+    cv.height = Math.max(1, Math.round(h * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const cell = w < 640 ? 64 : 84;
+    const colCount = Math.max(6, Math.floor(w / (w < 640 ? 58 : 74)));
+    cols = Array.from({ length: colCount }, (_, i) => {
+      const x = ((i + 0.5) / colCount) * w;
+      const distCenter = Math.abs(x - w * 0.5) / (w * 0.5); // 0 center .. 1 edge
+      const len = 7 + (i % 5) * 2;
+      const items = Array.from({ length: len }, (_, j) => makeToken(i * 13 + j));
+      return {
+        x,
+        y: Math.random() * h * 0.55,
+        speed: 0.14 + (i % 4) * 0.06 + Math.random() * 0.08,
+        alpha: 0.065 + distCenter * 0.11,
+        items,
+        accent: i % 6 === 0,
+        stepY: 16,
+      };
+    });
+
+    nodes = [];
+    const hy = h * 0.54;
+    for (let gx = cell; gx < w; gx += cell) {
+      for (let gy = cell; gy < hy - 16; gy += cell) {
+        if (Math.random() < 0.22) {
+          nodes.push({ x: gx, y: gy, phase: Math.random() * Math.PI * 2, accent: Math.random() < 0.35 });
+        }
       }
+    }
+  };
+
+  let tScroll = 0;
+  let tPhase = 0;
+  const draw = () => {
+    const hy = h * 0.54;
+    const cx = w * 0.5;
+    const cell = w < 640 ? 64 : 84;
+
+    ctx.clearRect(0, 0, w, h);
+
+    // 1. Upper terminal coordinate grid + quiet crosshairs.
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = neon2;
+    ctx.globalAlpha = 0.055;
+    ctx.beginPath();
+    for (let x = cell; x < w; x += cell) {
+      ctx.moveTo(x + 0.5, 0);
+      ctx.lineTo(x + 0.5, hy);
+    }
+    for (let y = cell; y < hy; y += cell) {
+      ctx.moveTo(0, y + 0.5);
+      ctx.lineTo(w, y + 0.5);
+    }
+    ctx.stroke();
+
+    ctx.globalAlpha = 0.13;
+    ctx.beginPath();
+    for (let x = cell; x < w; x += cell) {
+      for (let y = cell; y < hy; y += cell) {
+        ctx.moveTo(x - 3, y + 0.5); ctx.lineTo(x + 4, y + 0.5);
+        ctx.moveTo(x + 0.5, y - 3); ctx.lineTo(x + 0.5, y + 4);
+      }
+    }
+    ctx.stroke();
+
+    // Subtle pulsing node highlights at selected grid intersections.
+    for (const nd of nodes) {
+      const pulse = reduceMotion ? 0.55 : 0.3 + 0.7 * (0.5 + 0.5 * Math.sin(tPhase * 1.1 + nd.phase));
+      ctx.fillStyle = nd.accent ? accent : neon2;
+      ctx.globalAlpha = 0.18 * pulse;
+      ctx.fillRect(nd.x - 1.5, nd.y - 1.5, 3, 3);
+    }
+
+    // 2. Faint drifting SHA-256 / hex & signature telemetry streams in upper field.
+    ctx.font = `10px ${mono}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (const col of cols) {
+      const totalH = col.items.length * col.stepY;
+      for (let j = 0; j < col.items.length; j++) {
+        let yy = (col.y + j * col.stepY) % (hy + totalH);
+        yy -= totalH * 0.4;
+        if (yy < 36 || yy > hy - 8) continue;
+        const fadeBottom = Math.min(1, (hy - yy) / 90);
+        const fadeTop = Math.min(1, (yy - 28) / 56);
+        const head = j === col.items.length - 1;
+        ctx.fillStyle = head ? (col.accent ? accent : neon2) : muted;
+        ctx.globalAlpha = col.alpha * fadeTop * fadeBottom * (head ? 1.65 : 1);
+        ctx.fillText(col.items[j], col.x, yy);
+      }
+    }
+
+    // 3. Lower perspective wireframe grid from horizon to bottom edge.
+    const floorH = h - hy;
+    const rays = w < 640 ? 12 : 20;
+    ctx.lineWidth = 1;
+    for (let i = -rays; i <= rays; i++) {
+      const f = i / rays;
+      const bx = cx + f * w * 1.45;
+      const edgeFade = 1 - Math.abs(f) * 0.52;
+      const grad = ctx.createLinearGradient(cx, hy, bx, h);
+      grad.addColorStop(0, "transparent");
+      grad.addColorStop(0.18, i % 4 === 0 ? accent : neon2);
+      grad.addColorStop(1, i % 4 === 0 ? accent : neon2);
+      ctx.strokeStyle = grad;
+      ctx.globalAlpha = (i % 4 === 0 ? 0.24 : 0.14) * edgeFade;
+      ctx.beginPath();
+      ctx.moveTo(cx + f * 30, hy);
+      ctx.lineTo(bx, h);
+      ctx.stroke();
+    }
+
+    const lines = 14;
+    for (let i = 0; i < lines; i++) {
+      const u = (i + tScroll) / lines;
+      const p = Math.pow(u, 2.25);
+      const y = hy + p * floorH;
+      const accentRow = i % 4 === 0;
+      ctx.strokeStyle = accentRow ? accent : neon2;
+      ctx.globalAlpha = (accentRow ? 0.22 : 0.15) * (0.15 + 0.85 * p);
+      ctx.beginPath();
+      ctx.moveTo(0, y + 0.5);
+      ctx.lineTo(w, y + 0.5);
+      ctx.stroke();
+    }
+
+    // Soft horizon fog gradient so perspective lines emerge smoothly out of the terminal haze.
+    ctx.globalAlpha = 1;
+    const fog = ctx.createLinearGradient(0, hy, 0, hy + Math.min(90, floorH * 0.34));
+    fog.addColorStop(0, bg);
+    fog.addColorStop(1, "transparent");
+    ctx.fillStyle = fog;
+    ctx.fillRect(0, hy, w, Math.min(90, floorH * 0.34));
+
+    // 4. Crisp phosphor horizon hairline with calibration ticks.
+    const hGrad = ctx.createLinearGradient(0, hy, w, hy);
+    hGrad.addColorStop(0, "transparent");
+    hGrad.addColorStop(0.18, neon2);
+    hGrad.addColorStop(0.5, text);
+    hGrad.addColorStop(0.82, neon2);
+    hGrad.addColorStop(1, "transparent");
+    ctx.strokeStyle = hGrad;
+    ctx.globalAlpha = 0.42;
+    ctx.beginPath();
+    ctx.moveTo(0, hy + 0.5);
+    ctx.lineTo(w, hy + 0.5);
+    ctx.stroke();
+
+    const tickStep = w < 640 ? 48 : 64;
+    ctx.strokeStyle = neon2;
+    ctx.globalAlpha = 0.28;
+    ctx.beginPath();
+    for (let x = cx % tickStep; x < w; x += tickStep) {
+      const dist = Math.abs(x - cx) / cx;
+      if (dist > 0.92) continue;
+      const th = Math.abs(x - cx) < 1 ? 6 : 3;
+      ctx.moveTo(x + 0.5, hy - th);
+      ctx.lineTo(x + 0.5, hy + th);
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  };
+
+  readColors();
+  buildScene();
+  draw();
+
+  addEventListener("resize", () => { buildScene(); draw(); });
+  on("tokens", () => { readColors(); draw(); });
+
+  if (reduceMotion) return;
+  let last = performance.now();
+  const step = (now) => {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (!document.hidden) {
+      tScroll = (tScroll + dt * 0.32) % 1;
+      tPhase += dt;
+      const hy = h * 0.54;
+      for (let i = 0; i < cols.length; i++) {
+        const col = cols[i];
+        col.y += col.speed * dt * 60;
+        const limit = hy + col.items.length * col.stepY;
+        if (col.y > limit) {
+          col.y -= limit;
+          col.items[col.items.length - 1] = makeToken(i + ((now / 100) | 0));
+        }
+      }
+      draw();
     }
     requestAnimationFrame(step);
   };
@@ -800,8 +972,7 @@ async function init() {
       if (v && typeof v === "object") prefs = { ...prefs, ...v };
     }
   } catch (_) {}
-  $("btn-sfx").textContent = "sfx:" + (prefs.sfx ? "on" : "off");
-  startRain();
+  startBackdrop();
   await reload(prefs.lastId);
 }
 init();
