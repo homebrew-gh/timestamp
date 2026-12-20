@@ -8,6 +8,7 @@ import (
 
 	"github.com/homebrew-gh/timestamp/internal/archive"
 	"github.com/homebrew-gh/timestamp/internal/auth"
+	"github.com/homebrew-gh/timestamp/internal/world"
 )
 
 func (s *Server) handleListWorldAdapters(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
@@ -82,6 +83,16 @@ func (s *Server) handlePutWorldAdapters(w http.ResponseWriter, r *http.Request, 
 		req.Adapters[i].Adapter = name
 		if req.Adapters[i].ConfigJSON == nil {
 			req.Adapters[i].ConfigJSON = map[string]any{}
+		}
+		if !world.IsUserConfiguredAdapter(name) {
+			if uVal, hasURL := req.Adapters[i].ConfigJSON["url"]; hasURL && uVal != nil {
+				if uStr, ok := uVal.(string); !ok || strings.TrimSpace(uStr) != "" {
+					if p.Role != "admin" {
+						s.writeError(w, auth.ErrForbidden)
+						return
+					}
+				}
+			}
 		}
 	}
 

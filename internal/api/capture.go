@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/homebrew-gh/timestamp/internal/auth"
@@ -36,8 +37,22 @@ func validateCaptureBody(body []byte, req createEntryPayload) error {
 			return fmt.Errorf("%w: capture cannot file encrypted entries", auth.ErrValidation)
 		}
 	}
+	if rawUnlock, ok := raw["unlock"]; ok && strings.TrimSpace(string(rawUnlock)) != "null" {
+		var uMap map[string]any
+		if err := json.Unmarshal(rawUnlock, &uMap); err != nil || len(uMap) > 0 {
+			return fmt.Errorf("%w: capture cannot file time-locked entries", auth.ErrValidation)
+		}
+	}
 	if req.Unlock.AtUTC != nil {
 		return fmt.Errorf("%w: capture cannot file time-locked entries", auth.ErrValidation)
+	}
+	for _, med := range req.Media {
+		if med.UploadID == nil || strings.TrimSpace(*med.UploadID) == "" {
+			return fmt.Errorf("%w: capture media must be attached by upload_id", auth.ErrValidation)
+		}
+		if (med.Origin != "" && med.Origin != "local") || med.OriginalRelpath != nil || med.ExternalRef != nil {
+			return fmt.Errorf("%w: capture media must be attached by upload_id", auth.ErrValidation)
+		}
 	}
 	if req.Visibility == "after_death" {
 		return auth.ErrForbidden

@@ -41,6 +41,12 @@ func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
 
 	var userID *string
 	if req.Purpose == "add_key" || req.Purpose == "step_up" {
+		if s.isCookieAuthRequest(r) {
+			if err := s.verifyCookieCSRF(r, body); err != nil {
+				s.writeError(w, err)
+				return
+			}
+		}
 		p, err := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), body)
 		if err != nil {
 			s.writeError(w, err)
@@ -441,7 +447,7 @@ func (s *Server) handlePatchProfile(w http.ResponseWriter, r *http.Request, p *a
 		s.writeError(w, err)
 		return
 	}
-	if u.PendingEmail != nil && *u.PendingEmail != "" {
+	if patch.Email != nil && u.PendingEmail != nil && *u.PendingEmail != "" {
 		_ = s.sendEmailVerificationLink(r.Context(), u.ID, *u.PendingEmail)
 	}
 	s.writeJSON(w, http.StatusOK, u)

@@ -604,3 +604,42 @@ func TestInvP2OTSRevisionReSealsCleanly(t *testing.T) {
 		t.Errorf("mismatched proof wrongly changed ots_status to %q, want pending", st)
 	}
 }
+
+// TestInvP2WorldNonAdminCannotSetCitadelWireURL verifies that a non-admin
+// archive owner cannot configure a custom URL on an admin-client adapter
+// (citadelwire), preventing SSRF into OUTBOUND_ALLOWED_HOSTS.
+func TestInvP2WorldNonAdminCannotSetCitadelWireURL(t *testing.T) {
+	r := invStoreNewRig(t)
+	_, alex := r.inviteMember("alex")
+	if alex == "" {
+		t.Fatal("setup: invite alex failed")
+	}
+	code, res := r.doRoot(alex, "POST", "/api/v1/archives", map[string]any{
+		"slug": "alexarch", "title": "Alex Archive", "kind": "personal",
+	})
+	r.mustOK("alex creates archive", code, res, 201)
+
+	// Non-admin archive owner trying to set custom citadelwire URL -> 403.
+	code, res = r.doRoot(alex, "PUT", "/api/v1/archives/alexarch/world/adapters", map[string]any{
+		"adapters": []any{map[string]any{
+			"adapter": "citadelwire", "enabled": true, "config": map[string]any{"url": "http://127.0.0.1:12345/feed"},
+		}},
+	})
+	if code != 403 {
+		t.Errorf("[RULE-26][§10.4] non-admin archive owner set custom citadelwire URL -> %d %v, want 403", code, res)
+	}
+	// Non-admin enabling citadelwire with no custom URL still succeeds.
+	code, res = r.doRoot(alex, "PUT", "/api/v1/archives/alexarch/world/adapters", map[string]any{
+		"adapters": []any{map[string]any{
+			"adapter": "citadelwire", "enabled": true, "config": map[string]any{},
+		}},
+	})
+	r.mustOK("non-admin enables citadelwire without custom url", code, res, 200)
+	// Server admin CAN set custom citadelwire URL.
+	code, res = r.doRoot(r.tok, "PUT", "/api/v1/archives/family/world/adapters", map[string]any{
+		"adapters": []any{map[string]any{
+			"adapter": "citadelwire", "enabled": true, "config": map[string]any{"url": "http://127.0.0.1:12345/feed"},
+		}},
+	})
+	r.mustOK("admin sets custom citadelwire url", code, res, 200)
+}

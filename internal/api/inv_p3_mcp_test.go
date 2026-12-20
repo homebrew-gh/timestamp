@@ -361,3 +361,29 @@ func TestInvP3MCPStdio(t *testing.T) {
 		t.Errorf("%s timestamp mcp wrote %d files into its working folder; it must not touch any data folder", tag, len(left))
 	}
 }
+
+// TestInvP3MCPBodySizeLimit verifies POST /mcp enforces a maximum body size.
+func TestInvP3MCPBodySizeLimit(t *testing.T) {
+	e := invP2UpSetup(t)
+	key := e.mintMCP(e.r.tok, "limit", map[string]any{"scopes": []string{"read"}, "allowed_visibilities": []string{"family"}})
+	orig := maxMCPBodyBytes
+	maxMCPBodyBytes = 1024
+	t.Cleanup(func() { maxMCPBodyBytes = orig })
+
+	big := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":"` + strings.Repeat("a", 4096) + `"}}`)
+	req, err := http.NewRequest("POST", e.r.ts.URL+"/mcp", big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := e.r.ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 400 {
+		t.Errorf("POST /mcp accepted oversized body (%d), want 4xx", resp.StatusCode)
+	}
+}

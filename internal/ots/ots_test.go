@@ -161,3 +161,61 @@ func TestOTSMultiCalendarPrefixOpsAndErrorDistinction(t *testing.T) {
 		t.Fatalf("Inspect upgraded: %+v err=%v", upInfo, err)
 	}
 }
+
+func TestOTSParserRejectsHexlifyAmplificationAndDeepForks(t *testing.T) {
+	var dig [32]byte
+	// 30 consecutive opHexlify would turn 32 bytes into 32 GiB without a cap.
+	hexOps := append(bytes.Repeat([]byte{opHexlify}, 30), BuildTestBitcoinAttestation(100)...)
+	p := &Proof{Digest: dig, Ops: hexOps}
+	if _, err := p.Inspect(); !errors.Is(err, ErrInvalidOTS) {
+		t.Errorf("30x opHexlify Inspect err = %v, want ErrInvalidOTS", err)
+	}
+
+	// Deep opFork chain exceeding maxOTSDepth.
+	forkOps := append(bytes.Repeat([]byte{opFork}, 200), BuildTestBitcoinAttestation(100)...)
+	p2 := &Proof{Digest: dig, Ops: forkOps}
+	if _, err := p2.Inspect(); !errors.Is(err, ErrInvalidOTS) {
+		t.Errorf("200x opFork Inspect err = %v, want ErrInvalidOTS", err)
+	}
+	if _, err := mergeOpTrees([][]byte{forkOps, BuildTestBitcoinAttestation(100)}); !errors.Is(err, ErrInvalidOTS) {
+		t.Errorf("200x opFork mergeOpTrees err = %v, want ErrInvalidOTS", err)
+	}
+
+	// opAppend pushing curMsg over cap.
+	var big bytes.Buffer
+	big.WriteByte(opAppend)
+	writeVarBytes(&big, bytes.Repeat([]byte{'x'}, 5000))
+	big.Write(BuildTestBitcoinAttestation(100))
+	p3 := &Proof{Digest: dig, Ops: big.Bytes()}
+	if _, err := p3.Inspect(); !errors.Is(err, ErrInvalidOTS) {
+		t.Errorf("oversized opAppend Inspect err = %v, want ErrInvalidOTS", err)
+	}
+}
+
+func TestOTSUpgradeRejectsMalformedCalendarURL(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var dig [32]byte
+	badURLs := []string{
+		srv.URL + "/internal?foo=bar",
+		strings.Replace(srv.URL, "http://", "http://user@", 1),
+		srv.URL + "/a/../b",
+		"file:///etc/passwd",
+		srv.URL + "#frag",
+	}
+	for _, u := range badURLs {
+		raw := BuildTestPendingProof(dig, u)
+		_, _, _, err := Upgrade(context.Background(), srv.Client(), raw)
+		if !errors.Is(err, ErrInvalidOTS) {
+			t.Errorf("Upgrade(%q) err = %v, want ErrInvalidOTS", u, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Errorf("Upgrade contacted malformed calendar URL %d times, want 0", hits.Load())
+	}
+}

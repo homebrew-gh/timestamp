@@ -543,3 +543,31 @@ func invP2OutLastErrors(v any) string {
 	walk(v)
 	return strings.Join(out, " | ")
 }
+
+// TestInvP2OutNotifyRejectsPlaintextHTTPCredentials verifies SCHEMA §10.4:
+// notification channels carrying credentials refuse plaintext http://.
+func TestInvP2OutNotifyRejectsPlaintextHTTPCredentials(t *testing.T) {
+	r := invStoreNewRig(t)
+	bad := []map[string]any{
+		{"kind": "shoutrrr", "label": "gotify-http-q", "url": "gotify://notify.example.com/?token=secret123&scheme=http"},
+		{"kind": "shoutrrr", "label": "gotify-http-p", "url": "gotify://notify.example.com/secret123?scheme=http"},
+		{"kind": "shoutrrr", "label": "matrix-http", "url": "matrix://user:secret123@matrix.example.com/room?scheme=http"},
+		{"kind": "webhook", "label": "hook-http-user", "url": "http://user:secret123@hooks.example.com/cb"},
+	}
+	for _, b := range bad {
+		code, body := invStoreHTTP(t, r.ts.Client(), "POST", r.ts.URL+"/api/v1/me/notifications/channels", r.tok, b)
+		if code != 400 {
+			t.Errorf("[§10.4] POST %s -> %d %v, want 400 (credentials over plaintext http)", b["label"], code, body)
+		}
+	}
+	good := []map[string]any{
+		{"kind": "shoutrrr", "label": "gotify-https", "url": "gotify://notify.example.com/?token=secret123"},
+		{"kind": "shoutrrr", "label": "matrix-https", "url": "matrix://user:secret123@matrix.example.com/room"},
+	}
+	for _, g := range good {
+		code, body := invStoreHTTP(t, r.ts.Client(), "POST", r.ts.URL+"/api/v1/me/notifications/channels", r.tok, g)
+		if code != 201 {
+			t.Errorf("[§10.4] valid https channel %s -> %d %v, want 201", g["label"], code, body)
+		}
+	}
+}

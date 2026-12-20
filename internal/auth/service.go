@@ -70,9 +70,17 @@ func (p *Principal) AllowsVisibility(vis string) bool {
 
 // Service handles user identity, passwords, Nostr NIP-98 auth, tokens, and invitations.
 type Service struct {
-	db     *sql.DB
-	replay *ReplayCache
-	now    func() time.Time
+	db              *sql.DB
+	replay          *ReplayCache
+	now             func() time.Time
+	nostrDMDisabler func(ctx context.Context, tx *sql.Tx, userID, pubkeyHex, npub string) error
+}
+
+// SetNostrDMChannelDisabler registers a hook invoked inside removeNostrKey's
+// transaction so encrypted nostr_dm notification channels targeting a removed
+// key can be decrypted and disabled (SCHEMA §7).
+func (s *Service) SetNostrDMChannelDisabler(fn func(ctx context.Context, tx *sql.Tx, userID, pubkeyHex, npub string) error) {
+	s.nostrDMDisabler = fn
 }
 
 // NewService constructs an auth Service using sqlDB.
@@ -907,8 +915,21 @@ func (s *Service) removeNostrKey(ctx context.Context, userID, pubkeyOrNpub strin
 		`UPDATE notification_channels
 		    SET enabled = 0
 		  WHERE user_id = ? AND kind = 'nostr_dm'
-		    AND (config_json LIKE ? OR (? != '' AND config_json LIKE ?) OR NOT EXISTS (SELECT 1 FROM user_nostr_keys k WHERE k.user_id = ?))`,
-		userID, "%"+pubkey+"%", npubStr, "%"+npubStr+"%", userID,
+		    AND NOT EXISTS (SELECT 1 FROM user_nostr_keys k WHERE k.user_id = ?)`,
+		userID, userID,
+	); err != nil {
+		return err
+	}
+	if s.nostrDMDisabler != nil {
+		if err := s.nostrDMDisabler(ctx, tx, userID, pubkey, npubStr); err != nil {
+			return err
+		}
+	} else if _, err := tx.ExecContext(ctx,
+		`UPDATE notification_channels
+		    SET enabled = 0
+		  WHERE user_id = ? AND kind = 'nostr_dm'
+		    AND (config_json LIKE ? OR (? != '' AND config_json LIKE ?))`,
+		userID, "%"+pubkey+"%", npubStr, "%"+npubStr+"%",
 	); err != nil {
 		return err
 	}
@@ -1371,9 +1392,21 @@ func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID, tok
 		}
 	}
 	if p.Email != nil {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM auth_challenges WHERE user_id = ? AND purpose = 'email_verify' AND used_utc IS NULL`,
+			userID,
+		); err != nil {
+			return nil, err
+		}
 		le := strings.ToLower(strings.TrimSpace(*p.Email))
 		if le == "" {
 			if _, err := tx.ExecContext(ctx, `UPDATE users SET email = NULL, email_verified_utc = NULL, pending_email = NULL WHERE id = ?`, userID); err != nil {
+				return nil, err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM auth_challenges WHERE user_id = ? AND purpose = 'password_reset' AND used_utc IS NULL`,
+				userID,
+			); err != nil {
 				return nil, err
 			}
 		} else {
@@ -1413,6 +1446,14 @@ func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID, tok
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET email_reset_allowed = ? WHERE id = ?`, v, userID); err != nil {
 			return nil, err
+		}
+		if !*p.EmailResetAllowed {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM auth_challenges WHERE user_id = ? AND purpose = 'password_reset' AND used_utc IS NULL`,
+				userID,
+			); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -1954,8 +1995,13 @@ func (s *Service) RevokeToken(ctx context.Context, userID, tokenID string) error
 // against expectedURL (which must be derived from the configured server PublicURL, never Host).
 func (s *Service) AuthenticateRequest(ctx context.Context, r *http.Request, expectedURL string, bodyBytes []byte) (*Principal, error) {
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
-	if strings.HasPrefix(authz, "Nostr ") {
-		return s.authenticateNIP98Request(ctx, r, expectedURL, strings.TrimSpace(strings.TrimPrefix(authz, "Nostr ")), bodyBytes)
+	if authz != "" {
+		if strings.HasPrefix(authz, "Nostr ") {
+			return s.authenticateNIP98Request(ctx, r, expectedURL, strings.TrimSpace(strings.TrimPrefix(authz, "Nostr ")), bodyBytes)
+		}
+		if !strings.HasPrefix(authz, "Bearer ") {
+			return nil, ErrUnauthorized
+		}
 	}
 
 	rawToken := ""
@@ -2418,6 +2464,33 @@ func (s *Service) CreateEmailChallenge(ctx context.Context, userID, purpose stri
 	return tok, nil
 }
 
+// CreateEmailVerifyChallenge generates a single-use email_verify token bound
+// to the normalized pendingEmail address (stored as sha256(token):sha256(email)).
+func (s *Service) CreateEmailVerifyChallenge(ctx context.Context, userID, pendingEmail string, ttl time.Duration) (string, error) {
+	normEmail := strings.ToLower(strings.TrimSpace(pendingEmail))
+	if userID == "" || normEmail == "" {
+		return "", fmt.Errorf("%w: user_id and pending email required", ErrValidation)
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	tok := base64.RawURLEncoding.EncodeToString(raw[:])
+	tSum := sha256.Sum256([]byte(tok))
+	eSum := sha256.Sum256([]byte(normEmail))
+	challenge := hex.EncodeToString(tSum[:]) + ":" + hex.EncodeToString(eSum[:])
+
+	exp := s.now().UTC().Add(ttl).Format(time.RFC3339)
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO auth_challenges (challenge, purpose, user_id, expires_utc)
+		 VALUES (?, 'email_verify', ?, ?)`,
+		challenge, userID, exp,
+	); err != nil {
+		return "", err
+	}
+	return tok, nil
+}
+
 // ConfirmPasswordReset validates a single-use password_reset token, sets newPassword,
 // and revokes all sessions, minted tokens, and trusted devices for the user in one tx (rule 15).
 func (s *Service) ConfirmPasswordReset(ctx context.Context, rawToken, newPassword string) error {
@@ -2425,13 +2498,30 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, rawToken, newPasswor
 	if tok == "" {
 		return fmt.Errorf("%w: reset token is invalid or expired", ErrValidation)
 	}
+	sum := sha256.Sum256([]byte(tok))
+	tokHash := hex.EncodeToString(sum[:])
+	nowStr := s.now().UTC().Format(time.RFC3339)
+
+	// Pre-check token existence/expiry before spending Argon2id budget.
+	var preUID, preExp string
+	var preUsed sql.NullString
+	err := s.db.QueryRowContext(ctx,
+		`SELECT user_id, expires_utc, used_utc
+		   FROM auth_challenges
+		  WHERE challenge = ? AND purpose = 'password_reset'`,
+		tokHash,
+	).Scan(&preUID, &preExp, &preUsed)
+	if errors.Is(err, sql.ErrNoRows) || preUsed.Valid || preExp <= nowStr || preUID == "" {
+		return fmt.Errorf("%w: reset token is invalid or expired", ErrValidation)
+	}
+	if err != nil {
+		return err
+	}
+
 	newHash, err := HashPassword(newPassword)
 	if err != nil {
 		return err
 	}
-	sum := sha256.Sum256([]byte(tok))
-	tokHash := hex.EncodeToString(sum[:])
-	nowStr := s.now().UTC().Format(time.RFC3339)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -2467,7 +2557,7 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, rawToken, newPasswor
 	}
 
 	res, err = tx.ExecContext(ctx,
-		`UPDATE users SET password_hash = ? WHERE id = ? AND status = 'active'`,
+		`UPDATE users SET password_hash = ? WHERE id = ? AND status = 'active' AND email_reset_allowed = 1 AND email_verified_utc IS NOT NULL`,
 		newHash, userID,
 	)
 	if err != nil {
@@ -2487,7 +2577,8 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, rawToken, newPasswor
 }
 
 // ConfirmEmailVerification validates an email_verify token and promotes users.pending_email
-// to users.email with email_verified_utc set.
+// to users.email with email_verified_utc set. Tokens are bound to the pending_email
+// they were issued for and only work for active accounts.
 func (s *Service) ConfirmEmailVerification(ctx context.Context, rawToken string) error {
 	tok := strings.TrimSpace(rawToken)
 	if tok == "" {
@@ -2503,25 +2594,44 @@ func (s *Service) ConfirmEmailVerification(ctx context.Context, rawToken string)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var userID, expStr string
+	var storedChallenge, userID, expStr string
 	var usedStr sql.NullString
 	err = tx.QueryRowContext(ctx,
-		`SELECT user_id, expires_utc, used_utc
+		`SELECT challenge, user_id, expires_utc, used_utc
 		   FROM auth_challenges
-		  WHERE challenge = ? AND purpose = 'email_verify'`,
-		tokHash,
-	).Scan(&userID, &expStr, &usedStr)
+		  WHERE challenge >= ? AND challenge < ? AND purpose = 'email_verify'
+		  LIMIT 1`,
+		tokHash+":", tokHash+";",
+	).Scan(&storedChallenge, &userID, &expStr, &usedStr)
 	if errors.Is(err, sql.ErrNoRows) || usedStr.Valid || expStr <= nowStr || userID == "" {
 		return fmt.Errorf("%w: verification token is invalid or expired", ErrValidation)
 	}
 	if err != nil {
 		return err
 	}
+	_, wantEmailHash, hasBound := strings.Cut(storedChallenge, ":")
+	if !hasBound || wantEmailHash == "" {
+		return fmt.Errorf("%w: verification token is invalid or expired", ErrValidation)
+	}
+
+	var pending sql.NullString
+	var status string
+	if err := tx.QueryRowContext(ctx, `SELECT pending_email, status FROM users WHERE id = ?`, userID).Scan(&pending, &status); err != nil {
+		return err
+	}
+	if status != "active" || !pending.Valid || strings.TrimSpace(pending.String) == "" {
+		return fmt.Errorf("%w: verification token is invalid or expired", ErrValidation)
+	}
+	normPending := strings.ToLower(strings.TrimSpace(pending.String))
+	pSum := sha256.Sum256([]byte(normPending))
+	if hex.EncodeToString(pSum[:]) != wantEmailHash {
+		return fmt.Errorf("%w: verification token is invalid or expired", ErrValidation)
+	}
 
 	res, err := tx.ExecContext(ctx,
 		`UPDATE auth_challenges SET used_utc = ?
 		  WHERE challenge = ? AND purpose = 'email_verify' AND used_utc IS NULL AND expires_utc > ?`,
-		nowStr, tokHash, nowStr,
+		nowStr, storedChallenge, nowStr,
 	)
 	if err != nil {
 		return err
@@ -2530,16 +2640,8 @@ func (s *Service) ConfirmEmailVerification(ctx context.Context, rawToken string)
 		return fmt.Errorf("%w: verification token is invalid or expired", ErrValidation)
 	}
 
-	var pending sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT pending_email FROM users WHERE id = ?`, userID).Scan(&pending); err != nil {
-		return err
-	}
-	if !pending.Valid || strings.TrimSpace(pending.String) == "" {
-		return fmt.Errorf("%w: no pending email to verify", ErrValidation)
-	}
-
 	var taken int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE email = ? AND id != ?`, pending.String, userID).Scan(&taken); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE email = ? AND id != ?`, normPending, userID).Scan(&taken); err != nil {
 		return err
 	}
 	if taken > 0 {
@@ -2548,7 +2650,7 @@ func (s *Service) ConfirmEmailVerification(ctx context.Context, rawToken string)
 
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE users SET email = ?, pending_email = NULL, email_verified_utc = ? WHERE id = ?`,
-		pending.String, nowStr, userID,
+		normPending, nowStr, userID,
 	); err != nil {
 		return err
 	}

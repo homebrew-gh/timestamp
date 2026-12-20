@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/homebrew-gh/timestamp/internal/outbound"
@@ -38,6 +39,9 @@ const (
 	opRIPEMD  = byte(0x03)
 	opSHA256  = byte(0x08)
 	opKeccak  = byte(0x67)
+
+	maxOTSDepth    = 64
+	maxOTSMsgBytes = 4096
 )
 
 // Proof represents a minimal pure-Go OpenTimestamps timestamp file.
@@ -107,7 +111,7 @@ func (p *Proof) Inspect() (AttestationInfo, error) {
 		return info, ErrInvalidOTS
 	}
 	pos := 0
-	if err := walkOpsSlice(p.Ops, &pos, false, append([]byte(nil), p.Digest[:]...), &info); err != nil {
+	if err := walkOpsSlice(p.Ops, &pos, false, 0, append([]byte(nil), p.Digest[:]...), &info); err != nil {
 		return info, err
 	}
 	if pos != len(p.Ops) {
@@ -121,7 +125,7 @@ func (p *Proof) Inspect() (AttestationInfo, error) {
 	return info, nil
 }
 
-func walkOpsSlice(ops []byte, pos *int, inForkHead bool, curMsg []byte, info *AttestationInfo) error {
+func walkOpsSlice(ops []byte, pos *int, inForkHead bool, depth int, curMsg []byte, info *AttestationInfo) error {
 	for {
 		if *pos >= len(ops) {
 			return fmt.Errorf("%w: unexpected EOF in ops", ErrInvalidOTS)
@@ -131,8 +135,11 @@ func walkOpsSlice(ops []byte, pos *int, inForkHead bool, curMsg []byte, info *At
 		*pos++
 		switch tag {
 		case opFork:
+			if depth >= maxOTSDepth {
+				return fmt.Errorf("%w: fork depth exceeded", ErrInvalidOTS)
+			}
 			msgCopy := append([]byte(nil), curMsg...)
-			if err := walkOpsSlice(ops, pos, true, msgCopy, info); err != nil {
+			if err := walkOpsSlice(ops, pos, true, depth+1, msgCopy, info); err != nil {
 				return err
 			}
 			// Continue loop on the remaining branch with curMsg (not a fork head).
@@ -188,12 +195,18 @@ func walkOpsSlice(ops []byte, pos *int, inForkHead bool, curMsg []byte, info *At
 			if err != nil {
 				return err
 			}
+			if len(curMsg)+len(arg) > maxOTSMsgBytes {
+				return fmt.Errorf("%w: op message too large", ErrInvalidOTS)
+			}
 			curMsg = append(append([]byte(nil), curMsg...), arg...)
 			inForkHead = false
 		case opPrepend:
 			arg, err := readVarBytesAt(ops, pos)
 			if err != nil {
 				return err
+			}
+			if len(curMsg)+len(arg) > maxOTSMsgBytes {
+				return fmt.Errorf("%w: op message too large", ErrInvalidOTS)
 			}
 			curMsg = append(append([]byte(nil), arg...), curMsg...)
 			inForkHead = false
@@ -203,6 +216,9 @@ func walkOpsSlice(ops []byte, pos *int, inForkHead bool, curMsg []byte, info *At
 			}
 			inForkHead = false
 		case opHexlify:
+			if len(curMsg)*2 > maxOTSMsgBytes {
+				return fmt.Errorf("%w: op message too large", ErrInvalidOTS)
+			}
 			curMsg = []byte(hex.EncodeToString(curMsg))
 			inForkHead = false
 		case opSHA256:
@@ -304,8 +320,13 @@ func Upgrade(ctx context.Context, client *http.Client, rawOTS []byte) ([]byte, *
 	gotNotYet := false
 	var lastErr error
 	for _, loc := range info.PendingLocs {
+		base, err := cleanCalendarBaseURL(loc.Calendar)
+		if err != nil {
+			lastErr = err
+			continue
+		}
 		commitHex := hex.EncodeToString(loc.Msg)
-		u := strings.TrimRight(loc.Calendar, "/") + "/timestamp/" + commitHex
+		u := base + "/timestamp/" + commitHex
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			lastErr = err
@@ -413,6 +434,23 @@ func mergeOpTrees(trees [][]byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func cleanCalendarBaseURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid calendar url", ErrInvalidOTS)
+	}
+	sc := strings.ToLower(u.Scheme)
+	if (sc != "http" && sc != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("%w: invalid calendar url", ErrInvalidOTS)
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("%w: invalid calendar url", ErrInvalidOTS)
+		}
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
 func splitRootBranches(ops []byte) ([][]byte, error) {
 	if len(ops) == 0 {
 		return nil, ErrInvalidOTS
@@ -422,7 +460,7 @@ func splitRootBranches(ops []byte) ([][]byte, error) {
 	for pos < len(ops) && ops[pos] == opFork {
 		pos++
 		bStart := pos
-		if err := skipOneBranch(ops, &pos); err != nil {
+		if err := skipOneBranch(ops, &pos, 1); err != nil {
 			return nil, err
 		}
 		branches = append(branches, ops[bStart:pos])
@@ -431,7 +469,7 @@ func splitRootBranches(ops []byte) ([][]byte, error) {
 		return nil, ErrInvalidOTS
 	}
 	bStart := pos
-	if err := skipOneBranch(ops, &pos); err != nil {
+	if err := skipOneBranch(ops, &pos, 0); err != nil {
 		return nil, err
 	}
 	branches = append(branches, ops[bStart:pos])
@@ -441,7 +479,7 @@ func splitRootBranches(ops []byte) ([][]byte, error) {
 	return branches, nil
 }
 
-func skipOneBranch(ops []byte, pos *int) error {
+func skipOneBranch(ops []byte, pos *int, depth int) error {
 	for {
 		if *pos >= len(ops) {
 			return fmt.Errorf("%w: unexpected EOF in ops", ErrInvalidOTS)
@@ -450,7 +488,10 @@ func skipOneBranch(ops []byte, pos *int) error {
 		*pos++
 		switch tag {
 		case opFork:
-			if err := skipOneBranch(ops, pos); err != nil {
+			if depth >= maxOTSDepth {
+				return fmt.Errorf("%w: fork depth exceeded", ErrInvalidOTS)
+			}
+			if err := skipOneBranch(ops, pos, depth+1); err != nil {
 				return err
 			}
 		case opAttest:

@@ -194,3 +194,74 @@ func TestInvAuthLogoutAndExpiry(t *testing.T) {
 		}
 	})
 }
+
+// TestInvAuthCookieCSRFChallengeMailAndAuthzFallback verifies Rule 18 and
+// consistent Authorization header parsing (no silent fallback to cookies).
+func TestInvAuthCookieCSRFChallengeMailAndAuthzFallback(t *testing.T) {
+	r := invAuthNewRig(t, nil)
+	ck := invAuthSessionCookie(t, r)
+
+	for _, purpose := range []string{"add_key", "step_up"} {
+		// Cookie challenge write without Origin -> 403.
+		res := invAuthSend(t, r, invAuthReq{
+			method:   "POST",
+			path:     "/api/v1/auth/nostr/challenge",
+			cookie:   ck,
+			jsonBody: map[string]any{"purpose": purpose},
+		})
+		if res.code != 403 {
+			t.Errorf("[RULE-18] cookie challenge (%s) without Origin -> %d %s, want 403", purpose, res.code, res.raw)
+		}
+		// With matching Origin + application/json -> 200.
+		res = invAuthSend(t, r, invAuthReq{
+			method:   "POST",
+			path:     "/api/v1/auth/nostr/challenge",
+			cookie:   ck,
+			header:   invAuthHdr("Origin", r.baseURL),
+			jsonBody: map[string]any{"purpose": purpose},
+		})
+		if res.code != 200 {
+			t.Errorf("cookie challenge (%s) with Origin -> %d %s, want 200", purpose, res.code, res.raw)
+		}
+	}
+
+	mailRoutes := []struct {
+		path string
+		body map[string]any
+	}{
+		{"/api/v1/auth/password-reset", map[string]any{"email": "nobody@example.com"}},
+		{"/api/v1/auth/password-reset/confirm", map[string]any{"token": "invalid", "new_password": "new-password-12345"}},
+		{"/api/v1/auth/email-verify/confirm", map[string]any{"token": "invalid"}},
+	}
+	for _, mr := range mailRoutes {
+		res := invAuthSend(t, r, invAuthReq{
+			method:   "POST",
+			path:     mr.path,
+			cookie:   ck,
+			jsonBody: mr.body,
+		})
+		if res.code != 403 {
+			t.Errorf("[RULE-18] cookie POST %s without Origin -> %d %s, want 403", mr.path, res.code, res.raw)
+		}
+	}
+
+	// Non-Bearer/non-Nostr Authorization must NOT fall back to session cookie.
+	res := invAuthSend(t, r, invAuthReq{
+		method: "GET",
+		path:   "/api/v1/me/profile",
+		cookie: ck,
+		header: invAuthHdr("Authorization", "Basic dGVzdDp0ZXN0"),
+	})
+	if res.code != 401 {
+		t.Errorf("GET /api/v1/me/profile with Basic auth + session cookie -> %d %s, want 401", res.code, res.raw)
+	}
+	res = invAuthSend(t, r, invAuthReq{
+		method: "POST",
+		path:   "/api/v1/auth/logout",
+		cookie: ck,
+		header: invAuthHdr("Authorization", "Basic dGVzdDp0ZXN0"),
+	})
+	if res.code != 401 {
+		t.Errorf("POST /api/v1/auth/logout with Basic auth + session cookie -> %d %s, want 401", res.code, res.raw)
+	}
+}

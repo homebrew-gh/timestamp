@@ -134,6 +134,7 @@ func NewServer(cfg config.Config, sqlDB *sql.DB, authSvc *auth.Service) *Server 
 		fmt.Fprintln(os.Stderr, msg)
 	}
 	s.worker = jobs.NewWorker(sqlDB, "")
+	s.auth.SetNostrDMChannelDisabler(s.disableEncryptedNostrDMChannelsTx)
 	s.registerJobHandlers()
 	s.registerRoutes()
 	return s

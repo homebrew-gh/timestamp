@@ -31,6 +31,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,6 +42,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/homebrew-gh/timestamp/internal/archive"
+	"github.com/homebrew-gh/timestamp/internal/auth"
 	"github.com/homebrew-gh/timestamp/internal/config"
 	"github.com/homebrew-gh/timestamp/internal/db"
 	"golang.org/x/crypto/chacha20poly1305"
@@ -865,5 +867,94 @@ func TestInvP2SecExportNeverCarriesSecrets(t *testing.T) {
 	// exports), the database, its WAL and nightly copies.
 	if n := scan(r.absData, false, func(rel string) bool { return rel == "secrets" || strings.HasPrefix(rel, "secrets/") }); n < 3 {
 		t.Errorf("[P2-C4][RULE-23] data-dir sweep checked only %d files", n)
+	}
+}
+
+// TestInvP2SecRemoveNostrKeyDisablesEncryptedNostrDM verifies SCHEMA §7: removing
+// a Nostr key disables encrypted nostr_dm notification channels targeting that
+// key (whether stored as hex or npub), while leaving channels for other keys enabled.
+func TestInvP2SecRemoveNostrKeyDisablesEncryptedNostrDM(t *testing.T) {
+	r := invStoreNewRig(t)
+	sk1, pk1 := invAuthNewKey()
+	sk2, pk2 := invAuthNewKey()
+	npub1, err := auth.EncodeNpub(pk1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Attach both keys to sam using password step-up.
+	addKey := func(pk, sk, label string) {
+		t.Helper()
+		code, _, chRes := invP2SecReq(t, r, r.tok, "POST", "/api/v1/auth/nostr/challenge", map[string]any{"purpose": "add_key"})
+		if code != 200 {
+			t.Fatalf("challenge -> %d %v", code, chRes)
+		}
+		ev := signEventForURL(t, sk, r.ts.URL+"/api/v1/me/nostr-keys", "POST", chRes["challenge"].(string))
+		code, raw, _ := invP2SecReq(t, r, r.tok, "POST", "/api/v1/me/nostr-keys", map[string]any{
+			"label":            label,
+			"event":            ev,
+			"current_password": invStoreSamPassword,
+		})
+		if code != 201 {
+			t.Fatalf("add nostr key %s -> %d %s", label, code, invP2SecClip(raw))
+		}
+		_ = pk
+	}
+	addKey(pk1, sk1, "phone")
+	addKey(pk2, sk2, "desktop")
+
+	postDM := func(label, target string) string {
+		t.Helper()
+		code, raw, res := invP2SecReq(t, r, r.tok, "POST", "/api/v1/me/notifications/channels", map[string]any{
+			"kind":   "nostr_dm",
+			"label":  label,
+			"pubkey": target,
+		})
+		if code != 201 {
+			t.Fatalf("create nostr_dm %s -> %d %s", label, code, invP2SecClip(raw))
+		}
+		return res["id"].(string)
+	}
+	ch1 := postDM("phone-dm", npub1)
+	ch2 := postDM("desktop-dm", pk2)
+
+	// Remove pk1; ch1 must be disabled while ch2 stays enabled.
+	code, raw, _ := invP2SecReq(t, r, r.tok, "DELETE", "/api/v1/me/nostr-keys/"+pk1, map[string]any{
+		"current_password": invStoreSamPassword,
+	})
+	if code != 204 {
+		t.Fatalf("remove pk1 -> %d %s", code, invP2SecClip(raw))
+	}
+	var en1, en2 int
+	if err := r.db.QueryRow(`SELECT enabled FROM notification_channels WHERE id = ?`, ch1).Scan(&en1); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.db.QueryRow(`SELECT enabled FROM notification_channels WHERE id = ?`, ch2).Scan(&en2); err != nil {
+		t.Fatal(err)
+	}
+	if en1 != 0 {
+		t.Errorf("[SCHEMA §7] encrypted nostr_dm channel targeting removed key stayed enabled (enabled=%d)", en1)
+	}
+	if en2 != 1 {
+		t.Errorf("nostr_dm channel targeting kept key was unexpectedly disabled (enabled=%d)", en2)
+	}
+}
+
+// TestInvP2SecNotifyErrorLogRedactsSecrets verifies that *url.Error values
+// containing bot tokens or webhook secrets are stripped before logging.
+func TestInvP2SecNotifyErrorLogRedactsSecrets(t *testing.T) {
+	const secret = "SUPERSECRET_NOTIFY_TOKEN_987654"
+	cases := []error{
+		&url.Error{Op: "Post", URL: "https://gotify.example.com/message?token=" + secret, Err: errors.New("dial tcp: timeout")},
+		&url.Error{Op: "Post", URL: "https://api.telegram.org/bot123:" + secret + "/sendMessage", Err: errors.New("connection reset")},
+		&url.Error{Op: "Post", URL: "https://discord.com/api/webhooks/123/" + secret, Err: errors.New("bad gateway")},
+	}
+	for _, tc := range cases {
+		got := sanitizeOutboundErr(tc)
+		if strings.Contains(got, secret) || strings.Contains(got, "https://") {
+			t.Errorf("[RULE-24] sanitizeOutboundErr leaked URL/secret: %q", got)
+		}
+		if got == "" {
+			t.Errorf("sanitizeOutboundErr returned empty string for %v", tc)
+		}
 	}
 }

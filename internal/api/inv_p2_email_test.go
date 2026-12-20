@@ -334,3 +334,116 @@ func TestInvP2MailResetConfirmRevokesEverything(t *testing.T) {
 		t.Errorf("[P2-G1][RULE-28] an expired reset token changed the password")
 	}
 }
+
+// TestInvP2MailVerifyBoundToPendingEmail verifies that email_verify tokens are
+// bound to the pending_email they were issued for, that changing pending_email
+// invalidates prior tokens, that non-email profile edits do not send verify
+// emails, and that disabled accounts cannot confirm email verification.
+func TestInvP2MailVerifyBoundToPendingEmail(t *testing.T) {
+	e := invP2MailNewEnv(t)
+	pw := e.user("vera", "vera-init@example.com", false, true)
+	sess := invAuthR4Token(e.login("vera", pw, "198.51.100.30", nil, false))
+	veraID := invAuthUserID(t, e.invAuthRig, "vera")
+
+	patchProfile := func(body map[string]any) invAuthResp {
+		t.Helper()
+		return e.send(invAuthReq{method: "PATCH", path: "/api/v1/me/profile", bearer: sess, jsonBody: body})
+	}
+	confirmEmail := func(tok string) invAuthResp {
+		t.Helper()
+		return e.send(invAuthReq{method: "POST", path: "/api/v1/auth/email-verify/confirm", jsonBody: map[string]any{"token": tok}})
+	}
+
+	if res := patchProfile(map[string]any{"email": "first@example.com", "current_password": pw}); res.code != 200 {
+		t.Fatalf("set first pending_email -> %d %s", res.code, res.raw)
+	}
+	e.settle()
+	msgs1 := e.mail.to("first@example.com")
+	if len(msgs1) != 1 {
+		t.Fatalf("expected 1 verify email to first@example.com, got %d", len(msgs1))
+	}
+	tok1 := invP2MailToken(msgs1[0].body)
+	if tok1 == "" {
+		t.Fatalf("no token in mail: %q", msgs1[0].body)
+	}
+
+	// Non-email profile patch while pending_email is set must NOT send another email.
+	if res := patchProfile(map[string]any{"display_name": "Vera Updated"}); res.code != 200 {
+		t.Fatalf("display_name patch -> %d %s", res.code, res.raw)
+	}
+	e.settle()
+	if n := len(e.mail.to("first@example.com")); n != 1 {
+		t.Errorf("non-email profile patch sent extra verify email (got %d, want 1)", n)
+	}
+
+	// Switch pending_email to victim@example.com: tok1 MUST NOT verify victim@example.com.
+	if res := patchProfile(map[string]any{"email": "victim@example.com", "current_password": pw}); res.code != 200 {
+		t.Fatalf("set victim pending_email -> %d %s", res.code, res.raw)
+	}
+	e.settle()
+	msgs2 := e.mail.to("victim@example.com")
+	if len(msgs2) != 1 {
+		t.Fatalf("expected 1 verify email to victim@example.com, got %d", len(msgs2))
+	}
+	tok2 := invP2MailToken(msgs2[0].body)
+	if tok2 == "" {
+		t.Fatalf("no token in mail: %q", msgs2[0].body)
+	}
+	if res := confirmEmail(tok1); res.code < 400 {
+		t.Errorf("[SECURITY] tok1 (issued for first@example.com) verified victim@example.com -> %d %s, want 4xx", res.code, res.raw)
+	}
+	var curEmail, curVer string
+	_ = e.db.QueryRow(`SELECT COALESCE(email,''), COALESCE(email_verified_utc,'') FROM users WHERE id = ?`, veraID).Scan(&curEmail, &curVer)
+	if curEmail == "victim@example.com" && curVer != "" {
+		t.Fatalf("[SECURITY] victim@example.com was wrongly marked verified by tok1")
+	}
+
+	// Disabled user cannot confirm even a matching token.
+	if _, err := e.db.Exec(`UPDATE users SET status = 'disabled' WHERE id = ?`, veraID); err != nil {
+		t.Fatal(err)
+	}
+	if res := confirmEmail(tok2); res.code < 400 {
+		t.Errorf("disabled user confirmed email verification -> %d %s, want 4xx", res.code, res.raw)
+	}
+	if _, err := e.db.Exec(`UPDATE users SET status = 'active' WHERE id = ?`, veraID); err != nil {
+		t.Fatal(err)
+	}
+	if res := confirmEmail(tok2); res.code != 200 {
+		t.Errorf("active user with matching tok2 -> %d %s, want 200", res.code, res.raw)
+	}
+	_ = e.db.QueryRow(`SELECT COALESCE(email,''), COALESCE(email_verified_utc,'') FROM users WHERE id = ?`, veraID).Scan(&curEmail, &curVer)
+	if curEmail != "victim@example.com" || curVer == "" {
+		t.Errorf("after valid confirm: email=%q verified=%q, want victim@example.com verified", curEmail, curVer)
+	}
+}
+
+// TestInvP2MailResetRespectsPostRequestDisable verifies that disabling
+// email_reset_allowed after requesting a reset invalidates the in-flight link.
+func TestInvP2MailResetRespectsPostRequestDisable(t *testing.T) {
+	e := invP2MailNewEnv(t)
+	pw := e.user("otis", "otis@example.com", true, true)
+	sess := invAuthR4Token(e.login("otis", pw, "198.51.100.40", nil, false))
+	if res := e.reset("otis@example.com", "198.51.100.41"); res.code != 202 {
+		t.Fatalf("reset -> %d %s", res.code, res.raw)
+	}
+	e.settle()
+	msgs := e.mail.to("otis@example.com")
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 reset email, got %d", len(msgs))
+	}
+	tok := invP2MailToken(msgs[0].body)
+	if res := e.send(invAuthReq{
+		method:   "PATCH",
+		path:     "/api/v1/me/profile",
+		bearer:   sess,
+		jsonBody: map[string]any{"email_reset_allowed": false, "current_password": pw},
+	}); res.code != 200 {
+		t.Fatalf("disable email_reset_allowed -> %d %s", res.code, res.raw)
+	}
+	if res := e.confirm(tok, "new-secret-pass-9999", "198.51.100.42"); res.code < 400 {
+		t.Errorf("[SECURITY] in-flight reset token succeeded after email_reset_allowed=false -> %d %s, want 4xx", res.code, res.raw)
+	}
+	if c := e.login("otis", pw, "198.51.100.43", nil, false).code; c != 200 {
+		t.Errorf("old password stopped working after refused reset: %d", c)
+	}
+}

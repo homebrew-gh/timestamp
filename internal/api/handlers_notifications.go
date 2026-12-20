@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -424,7 +425,7 @@ func (s *Server) handleJobNotify(ctx context.Context, j jobs.Job) error {
 	}
 
 	failChannel := func(internalErr error) error {
-		fmt.Fprintf(os.Stderr, "notification delivery error (channel=%s kind=%s): %v\n", p.ChannelID, kind, internalErr)
+		fmt.Fprintf(os.Stderr, "notification delivery error (channel=%s kind=%s): %s\n", p.ChannelID, kind, sanitizeOutboundErr(internalErr))
 		_, _ = s.db.ExecContext(ctx,
 			`UPDATE notification_channels SET last_error = ? WHERE id = ? AND user_id = ?`,
 			notify.DeliveryFailedMessage, p.ChannelID, p.UserID,
@@ -476,4 +477,88 @@ func (s *Server) handleJobNotify(ctx context.Context, j jobs.Job) error {
 		nowStr, nowStr, p.ChannelID, p.UserID,
 	)
 	return err
+}
+
+// sanitizeOutboundErr strips URLs from *url.Error so bot tokens, query tokens,
+// and webhook secrets embedded in request URLs are never written to logs (Rule 24).
+func sanitizeOutboundErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Sprintf("%s: %v", ue.Op, ue.Err)
+	}
+	return err.Error()
+}
+
+// disableEncryptedNostrDMChannelsTx decrypts and disables any enabled nostr_dm
+// notification channels targeting a removed Nostr key (SCHEMA §7).
+func (s *Server) disableEncryptedNostrDMChannelsTx(ctx context.Context, tx *sql.Tx, userID, pubkeyHex, npub string) error {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, config_json FROM notification_channels WHERE user_id = ? AND kind = 'nostr_dm' AND enabled = 1`,
+		userID,
+	)
+	if err != nil {
+		return err
+	}
+	type chRow struct {
+		id, cfg string
+	}
+	var list []chRow
+	for rows.Next() {
+		var r chRow
+		if err := rows.Scan(&r.id, &r.cfg); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		list = append(list, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	keys := s.currentDerivedKeys()
+	targetHex := strings.ToLower(strings.TrimSpace(pubkeyHex))
+	targetNpub := strings.ToLower(strings.TrimSpace(npub))
+	matchesTarget := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return false
+		}
+		if norm, err := auth.NormalizePubkey(raw); err == nil && norm == targetHex {
+			return true
+		}
+		low := strings.ToLower(raw)
+		return low == targetHex || (targetNpub != "" && low == targetNpub)
+	}
+	for _, r := range list {
+		var plain []byte
+		if pt, _, decErr := secrets.OpenChannelJSON(keys, secrets.ChannelAAD(r.id, userID, "nostr_dm"), r.cfg); decErr == nil {
+			plain = pt
+		} else {
+			plain = []byte(r.cfg)
+		}
+		var cfg notify.ChannelConfig
+		err := json.Unmarshal(plain, &cfg)
+		for i := range plain {
+			if len(plain) != len(r.cfg) || plain[i] != r.cfg[i] {
+				plain[i] = 0
+			}
+		}
+		if err != nil {
+			continue
+		}
+		if matchesTarget(cfg.Pubkey) || matchesTarget(cfg.Address) {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE notification_channels SET enabled = 0 WHERE id = ? AND user_id = ?`,
+				r.id, userID,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

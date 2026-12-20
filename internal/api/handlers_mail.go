@@ -136,7 +136,7 @@ func (s *Server) sendEmailVerificationLink(ctx context.Context, userID, pendingE
 	if s.currentMailer() == nil {
 		return nil
 	}
-	tok, err := s.auth.CreateEmailChallenge(ctx, userID, "email_verify", emailTokenTTL)
+	tok, err := s.auth.CreateEmailVerifyChallenge(ctx, userID, pendingEmail, emailTokenTTL)
 	if err != nil {
 		return err
 	}
@@ -157,7 +157,7 @@ func (s *Server) handlePasswordResetRequest(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if s.isCookieAuthRequest(r) {
-		if err := s.verifyJSONOriginCSRF(r, body); err != nil {
+		if err := s.verifyCookieCSRF(r, body); err != nil {
 			s.writeError(w, err)
 			return
 		}
@@ -212,7 +212,7 @@ func (s *Server) handlePasswordResetConfirm(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if s.isCookieAuthRequest(r) {
-		if err := s.verifyJSONOriginCSRF(r, body); err != nil {
+		if err := s.verifyCookieCSRF(r, body); err != nil {
 			s.writeError(w, err)
 			return
 		}
@@ -248,7 +248,7 @@ func (s *Server) handleEmailVerifyConfirm(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if s.isCookieAuthRequest(r) {
-		if err := s.verifyJSONOriginCSRF(r, body); err != nil {
+		if err := s.verifyCookieCSRF(r, body); err != nil {
 			s.writeError(w, err)
 			return
 		}

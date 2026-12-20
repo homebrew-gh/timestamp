@@ -57,6 +57,9 @@ func ValidateChannel(kind string, cfg ChannelConfig) error {
 		if sc != "http" && sc != "https" {
 			return errors.New("webhook scheme must be http or https")
 		}
+		if sc == "http" && u.User != nil {
+			return errors.New("webhook credentials require https")
+		}
 		return nil
 	case "shoutrrr":
 		u, err := url.Parse(strings.TrimSpace(cfg.URL))
@@ -69,6 +72,18 @@ func ValidateChannel(kind string, cfg ChannelConfig) error {
 		}
 		if u.Host == "" {
 			return errors.New("notification URL host is required")
+		}
+		if sc == "gotify" && strings.EqualFold(u.Query().Get("scheme"), "http") {
+			tok := u.Query().Get("token")
+			if tok == "" {
+				tok = strings.TrimPrefix(u.Path, "/")
+			}
+			if tok != "" {
+				return errors.New("gotify credentials require https")
+			}
+		}
+		if sc == "matrix" && strings.EqualFold(u.Query().Get("scheme"), "http") && u.User != nil {
+			return errors.New("matrix credentials require https")
 		}
 		return nil
 	case "nostr_dm":
@@ -85,12 +100,27 @@ func ValidateChannel(kind string, cfg ChannelConfig) error {
 	}
 }
 
+func escapePathSegments(p string) string {
+	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	for i, seg := range parts {
+		parts[i] = url.PathEscape(seg)
+	}
+	return strings.Join(parts, "/")
+}
+
 // DeliverHTTP sends a webhook or outbound-backed shoutrrr notification (ntfy/gotify/matrix/vendor)
 // via the user-supplied SSRF-protected outbound client. Upstream errors are returned for server logging;
 // callers MUST only expose DeliveryFailedMessage to users.
 func DeliverHTTP(ctx context.Context, client *http.Client, kind string, cfg ChannelConfig, subject, body string) error {
 	switch kind {
 	case "webhook":
+		u, err := url.Parse(strings.TrimSpace(cfg.URL))
+		if err != nil {
+			return err
+		}
+		if strings.EqualFold(u.Scheme, "http") && u.User != nil {
+			return errors.New("webhook credentials require https")
+		}
 		payload, _ := json.Marshal(map[string]string{"subject": subject, "body": body})
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSpace(cfg.URL), bytes.NewReader(payload))
 		if err != nil {
@@ -114,7 +144,7 @@ func DeliverHTTP(ctx context.Context, client *http.Client, kind string, cfg Chan
 			if topic == "" {
 				return errors.New("ntfy topic missing")
 			}
-			target := fmt.Sprintf("%s://%s/%s", scheme, u.Host, topic)
+			target := fmt.Sprintf("%s://%s/%s", scheme, u.Host, escapePathSegments(topic))
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader(body))
 			if err != nil {
 				return err
@@ -132,6 +162,9 @@ func DeliverHTTP(ctx context.Context, client *http.Client, kind string, cfg Chan
 			if token == "" {
 				token = strings.TrimPrefix(u.Path, "/")
 			}
+			if scheme == "http" && token != "" {
+				return errors.New("gotify credentials require https")
+			}
 			target := fmt.Sprintf("%s://%s/message?token=%s", scheme, u.Host, url.QueryEscape(token))
 			payload, _ := json.Marshal(map[string]any{"title": subject, "message": body, "priority": 5})
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
@@ -144,6 +177,9 @@ func DeliverHTTP(ctx context.Context, client *http.Client, kind string, cfg Chan
 			scheme := "https"
 			if strings.EqualFold(u.Query().Get("scheme"), "http") {
 				scheme = "http"
+			}
+			if scheme == "http" && u.User != nil {
+				return errors.New("matrix credentials require https")
 			}
 			room := strings.TrimPrefix(u.Path, "/")
 			target := fmt.Sprintf("%s://%s/_matrix/client/v3/rooms/%s/send/m.room.message", scheme, u.Host, url.PathEscape(room))
@@ -185,7 +221,7 @@ func buildVendorShoutrrrRequest(ctx context.Context, sc string, u *url.URL, subj
 		}
 		chat := u.Query().Get("chats")
 		payload, _ := json.Marshal(map[string]any{"chat_id": chat, "text": msg})
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", token), bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", url.PathEscape(token)), bytes.NewReader(payload))
 		if err == nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -195,7 +231,7 @@ func buildVendorShoutrrrRequest(ctx context.Context, sc string, u *url.URL, subj
 		token := u.User.Username()
 		webhookID := u.Host
 		payload, _ := json.Marshal(map[string]any{"content": msg})
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("https://discord.com/api/webhooks/%s/%s", webhookID, token), bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("https://discord.com/api/webhooks/%s/%s", url.PathEscape(webhookID), url.PathEscape(token)), bytes.NewReader(payload))
 		if err == nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -211,7 +247,7 @@ func buildVendorShoutrrrRequest(ctx context.Context, sc string, u *url.URL, subj
 		return req, err
 	case "slack":
 		pathParts := strings.TrimPrefix(u.Path, "/")
-		target := fmt.Sprintf("https://hooks.slack.com/services/%s", pathParts)
+		target := fmt.Sprintf("https://hooks.slack.com/services/%s", escapePathSegments(pathParts))
 		payload, _ := json.Marshal(map[string]any{"text": msg})
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
 		if err == nil {

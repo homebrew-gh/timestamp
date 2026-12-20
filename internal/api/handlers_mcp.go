@@ -24,6 +24,10 @@ import (
 // MCPVersion is reported in the MCP server's implementation info.
 var MCPVersion = "dev"
 
+// maxMCPBodyBytes caps POST /mcp JSON-RPC request bodies (36 MiB covers
+// upload_media's 25 MiB base64 payload plus JSON overhead).
+var maxMCPBodyBytes int64 = 36 << 20
+
 // inProcessTransport serves API calls from the MCP tools straight through
 // the server's own handler, so every call goes through the same routes,
 // middleware and checks as an HTTP client's.
@@ -68,6 +72,7 @@ func (s *Server) mcpHandler() http.Handler {
 			s.writeError(w, auth.ErrForbidden)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxMCPBodyBytes)
 		h.ServeHTTP(w, r)
 	})
 }

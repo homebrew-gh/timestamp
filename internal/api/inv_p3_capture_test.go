@@ -208,3 +208,42 @@ func TestInvP3CaptureCannotDoAnythingElse(t *testing.T) {
 		t.Errorf("%s the limit is per token: another capture token -> %s, want 201", tag, res)
 	}
 }
+
+// TestInvP3CaptureMediaOnlyByUploadID verifies SCHEMA §11.3: capture tokens
+// may attach media ONLY by upload_id and may not send non-empty unlock objects.
+func TestInvP3CaptureMediaOnlyByUploadID(t *testing.T) {
+	e := invP2UpSetup(t)
+	capTok := e.mustCapture(e.r.tok, "media-check", []string{"private"})
+	sha := strings.Repeat("a", 64)
+	cases := []struct {
+		name string
+		body map[string]any
+	}{
+		{"local relpath without upload_id", map[string]any{
+			"visibility": "private", "title": "bad1",
+			"media": []any{map[string]any{"role": "primary", "origin": "local", "original_relpath": "entry.json", "mime": "audio/ogg", "bytes": 1, "sha256": sha}},
+		}},
+		{"external immich without upload_id", map[string]any{
+			"visibility": "private", "title": "bad2",
+			"media": []any{map[string]any{"role": "primary", "origin": "immich", "external_ref": "immich-1", "mime": "image/jpeg", "bytes": 1, "sha256": sha}},
+		}},
+		{"upload_id combined with original_relpath", map[string]any{
+			"visibility": "private", "title": "bad3",
+			"media": []any{map[string]any{"upload_id": "0195a8b3-0000-7000-8000-000000000001", "role": "primary", "original_relpath": "entry.json"}},
+		}},
+		{"non-empty unlock without at_utc", map[string]any{
+			"visibility": "private", "title": "bad4",
+			"unlock": map[string]any{"note": "future"},
+		}},
+	}
+	before := e.r.count(`SELECT COUNT(*) FROM entries`)
+	for _, tc := range cases {
+		res := e.postEntry(capTok, tc.body)
+		if res.code != 400 {
+			t.Errorf("[§11.3] %s -> %s, want 400", tc.name, res)
+		}
+	}
+	if after := e.r.count(`SELECT COUNT(*) FROM entries`); after != before {
+		t.Errorf("[§11.3] refused capture filings created %d entries", after-before)
+	}
+}
