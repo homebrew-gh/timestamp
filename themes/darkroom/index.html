@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en" data-mode="dark" data-lamp="studio" data-scale="m">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Darkroom</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="light-glow" aria-hidden="true"></div>
+
+  <div class="studio">
+    <header class="bench-bar">
+      <div class="brand">
+        <svg class="brand-mark" width="22" height="18" viewBox="0 0 24 18" aria-hidden="true">
+          <rect x="1" y="1" width="22" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+          <rect x="4" y="4" width="16" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.7"/>
+          <circle cx="19" cy="14" r="1.4" fill="var(--accent)"/>
+        </svg>
+        <span id="archive-title" class="brand-title">Darkroom</span>
+        <span id="frame-count" class="mono-stat"></span>
+      </div>
+
+      <nav id="type-tabs" class="dial-tabs" aria-label="Filter frames">
+        <button type="button" data-type="" class="on">All</button>
+        <button type="button" data-type="photo">Photos</button>
+        <button type="button" data-type="audio">Voice</button>
+        <button type="button" data-type="video">Film</button>
+        <button type="button" data-type="text">Notes</button>
+        <button id="btn-picks" type="button" class="pick-tab" title="Show only grease-pencil circled selects">
+          <span id="picks-ring" class="tiny-ring" aria-hidden="true"></span>
+          <span>Selects</span>
+          <span id="picks-count" class="picks-count">0</span>
+        </button>
+      </nav>
+
+      <div class="search-wrap" role="search">
+        <span class="search-icon" aria-hidden="true">⌕</span>
+        <input id="q" type="search" placeholder="Search… (/)" aria-label="Search memories" autocomplete="off">
+        <button id="q-clear" type="button" class="search-clear" aria-label="Clear search" hidden>✕</button>
+      </div>
+
+      <div class="bench-tools">
+        <div id="scale-group" class="scale-group" role="group" aria-label="Contact sheet frame size">
+          <button type="button" data-scale="s" title="Small contact frames">S</button>
+          <button type="button" data-scale="m" class="on" title="Medium contact frames">M</button>
+          <button type="button" data-scale="l" title="Large slide mounts">L</button>
+        </div>
+        <button id="btn-lamp" type="button" class="tool-btn" title="Switch light table lamp">☀ Studio</button>
+        <button id="btn-people" type="button" class="tool-btn" aria-expanded="false" aria-controls="people-bar">People ▾</button>
+        <button id="btn-order" type="button" class="tool-btn">Newest ▾</button>
+        <button id="btn-record" type="button" class="accent-btn" hidden>● Record</button>
+        <button id="btn-new" type="button" class="tool-btn" hidden>+ Add</button>
+      </div>
+    </header>
+
+    <div id="people-bar" class="people-bar" hidden></div>
+    <div id="active-filters" class="active-filters" hidden></div>
+    <nav id="roll-rail" class="roll-rail" aria-label="Film rolls by year" hidden></nav>
+
+    <main id="light-table" class="light-table" aria-live="polite">
+      <div id="sheets-container" class="sheets-container"></div>
+      <div id="load-more-wrap" class="load-more-wrap" hidden>
+        <button id="btn-load-more" type="button" class="tool-btn">Load Earlier Film Rolls</button>
+      </div>
+    </main>
+  </div>
+
+  <section id="loupe-overlay" class="loupe-overlay" hidden aria-modal="true" role="dialog" aria-label="Loupe lightbox inspection">
+    <header class="loupe-bar">
+      <div class="loupe-bar-left">
+        <span id="loupe-frame-code" class="loupe-code">01A</span>
+        <button id="loupe-pick-btn" type="button" class="tool-btn" title="Toggle grease-pencil select [P]">○ Circle Select</button>
+        <button id="loupe-zoom-btn" type="button" class="tool-btn" title="Toggle 2× loupe zoom [Z]" hidden>⌕ 2× Loupe</button>
+      </div>
+      <div class="loupe-bar-right">
+        <button id="loupe-prev" type="button" class="tool-btn" title="Previous frame [←]">← Prev</button>
+        <button id="loupe-next" type="button" class="tool-btn" title="Next frame [→]">Next →</button>
+        <button id="loupe-reader" type="button" class="tool-btn">Reader</button>
+        <button id="loupe-close" type="button" class="tool-btn">✕ Close</button>
+      </div>
+    </header>
+
+    <div class="loupe-body">
+      <div id="loupe-stage" class="loupe-stage">
+        <div id="loupe-media-slot" class="loupe-media-slot"></div>
+        <div id="loupe-strip" class="loupe-strip" aria-label="Neighboring frames"></div>
+      </div>
+      <aside id="loupe-meta-slot" class="loupe-rail"></aside>
+    </div>
+  </section>
+
+  <script src="app.js"></script>
+</body>
+</html>

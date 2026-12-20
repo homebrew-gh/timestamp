@@ -1,0 +1,31 @@
+{
+  "id": "darkroom",
+  "name": "Darkroom",
+  "version": "0.1.0",
+  "api": 1,
+  "entry": "index.html",
+  "description": "An illuminated photographic light table and 35mm contact sheet. Browse film rolls by era, circle favorite selects with a red grease pencil, and inspect photos, voice reels, film, and field notes inside the Loupe lightbox.",
+  "tokens": {
+    "mode": "dark",
+    "color.bg": "#0e0f11",
+    "color.surface": "#181a1e",
+    "color.text": "#ebe8e0",
+    "color.muted": "#949088",
+    "color.accent": "#f06a46",
+    "color.on_accent": "#111214",
+    "color.danger": "#f06055",
+    "font.body": "'Inter', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif",
+    "font.heading": "'Inter', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif",
+    "radius": 4,
+    "space": 10,
+    "light": {
+      "color.bg": "#e6e4de",
+      "color.surface": "#f9f8f4",
+      "color.text": "#17181a",
+      "color.muted": "#5e6066",
+      "color.accent": "#c83c1c",
+      "color.on_accent": "#ffffff",
+      "color.danger": "#b92b27"
+    }
+  }
+}
