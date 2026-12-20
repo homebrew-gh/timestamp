@@ -1,10 +1,10 @@
 {
   "id": "darkroom",
   "name": "Darkroom",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api": 1,
   "entry": "index.html",
-  "description": "An illuminated photographic light table and 35mm contact sheet. Browse film rolls by era, circle favorite selects with a red grease pencil, and inspect photos, voice reels, film, and field notes inside the Loupe lightbox.",
+  "description": "An analog darkroom drying line and Loupe lightbox. Photos, voice tape sleeves, film strips, and field-note slips hang from wall-to-wall wires by wooden clothespins under a warm safelight, swaying as you browse.",
   "tokens": {
     "mode": "dark",
     "color.bg": "#0e0f11",
@@ -19,10 +19,10 @@
     "radius": 4,
     "space": 10,
     "light": {
-      "color.bg": "#e6e4de",
-      "color.surface": "#f9f8f4",
+      "color.bg": "#e4e0d8",
+      "color.surface": "#f9f7f2",
       "color.text": "#17181a",
-      "color.muted": "#5e6066",
+      "color.muted": "#5c5a55",
       "color.accent": "#c83c1c",
       "color.on_accent": "#ffffff",
       "color.danger": "#b92b27"

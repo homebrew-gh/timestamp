@@ -43,8 +43,9 @@ function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const TYPE_SHORT = { text: "NOTE", audio: "VOICE", photo: "PHOTO", video: "FILM" };
 const VIS_WORD = { private: "Private", family: "Shared with archive", after_death: "After death", public: "Public" };
-const LAMPS = ["studio", "warm", "safelight"];
-const LAMP_LABEL = { studio: "☀ Studio", warm: "◐ Warm", safelight: "● Safelight" };
+const LAMPS = ["safelight", "warm", "studio"];
+const LAMP_LABEL = { safelight: "● Safelight", warm: "◐ Warm", studio: "☀ Studio" };
+const TILTS = [-2.2, 1.6, -1.1, 2.1, -1.6, 0.9, -1.9, 1.3];
 const MAX_PICKS = 500;
 
 function parts(day) {
@@ -102,7 +103,7 @@ let session = null;
 let archTitle = "Darkroom";
 let peopleById = new Map();
 let filters = { q: "", type: "", person: "", year: null, picksOnly: false };
-let prefs = { order: "newest", scale: "m", lamp: "studio", picks: [] };
+let prefs = { order: "newest", scale: "m", lamp: "safelight", picks: [] };
 let picksSet = new Set();
 let summaryAll = null;
 let entries = [];
@@ -176,7 +177,9 @@ function togglePick(id, cardEl) {
   if (cardEl) {
     const picked = picksSet.has(id);
     cardEl.classList.toggle("picked", picked);
-    const pb = cardEl.querySelector(".pick-ring-btn");
+    const printEl = cardEl.querySelector(".hanging-print");
+    if (printEl) printEl.classList.toggle("picked", picked);
+    const pb = cardEl.querySelector(".pick-mark-btn");
     if (pb) pb.setAttribute("aria-pressed", String(picked));
   }
   if (openLoupeId === id) syncLoupePickButton(id);
@@ -433,23 +436,26 @@ function renderSheets(tok, preserveURLs) {
   }
 
   const rolls = groupIntoRolls(visibleEntries);
+  let globalIdx = 0;
   rolls.forEach((roll, rIdx) => {
     const sec = el("section", "roll-sheet");
     const hdr = el("div", "roll-header");
     const tg = el("div", "roll-title-group");
-    tg.appendChild(el("span", "roll-code", `TS-400 · ROLL ${String(rIdx + 1).padStart(2, "0")}`));
+    tg.appendChild(el("span", "roll-code", `LINE ${String(rIdx + 1).padStart(2, "0")}`));
     tg.appendChild(el("span", "roll-era", roll.label));
     hdr.appendChild(tg);
-    hdr.appendChild(el("span", "roll-meta", plural(roll.items.length, "FRAME", "FRAMES")));
+    hdr.appendChild(el("span", "roll-meta", plural(roll.items.length, "PRINT", "PRINTS")));
     sec.appendChild(hdr);
 
-    const grid = el("div", "contact-grid");
+    const wall = el("div", "line-wall");
+    const grid = el("div", "line-grid");
     roll.items.forEach((entry, idx) => {
       const code = frameCode(idx);
       frameCodes.set(entry.id, code);
-      grid.appendChild(makeFrameCard(entry, code, tok));
+      grid.appendChild(makeFrameCard(entry, code, tok, globalIdx++));
     });
-    sec.appendChild(grid);
+    wall.appendChild(grid);
+    sec.appendChild(wall);
     container.appendChild(sec);
   });
 }
@@ -474,25 +480,20 @@ function makeTapeReelSVG() {
   return svg;
 }
 
-function makeFrameCard(entry, code, tok) {
-  const card = el("article", "frame-card" + (picksSet.has(entry.id) ? " picked" : ""));
-  card.dataset.entryId = entry.id;
+function makeFrameCard(entry, code, tok, globalIdx) {
+  const picked = picksSet.has(entry.id);
+  const slot = el("div", "print-slot" + (picked ? " picked" : ""));
+  slot.dataset.entryId = entry.id;
 
-  const top = el("div", "frame-top");
-  top.appendChild(el("span", "frame-num", code));
-  top.appendChild(el("span", "frame-type", TYPE_SHORT[entry.type] || String(entry.type || "FRAME").toUpperCase()));
-  const pickBtn = el("button", "pick-ring-btn");
-  pickBtn.type = "button";
-  pickBtn.title = "Circle select with grease pencil";
-  pickBtn.setAttribute("aria-label", `Select frame ${code}`);
-  pickBtn.setAttribute("aria-pressed", String(picksSet.has(entry.id)));
-  pickBtn.appendChild(el("span", "pick-circle"));
-  pickBtn.addEventListener("click", (ev) => {
-    ev.stopPropagation();
-    togglePick(entry.id, card);
-  });
-  top.appendChild(pickBtn);
-  card.appendChild(top);
+  // Sculpted wooden clothespin gripping the drying wire
+  const pin = el("div", "clothespin");
+  pin.setAttribute("aria-hidden", "true");
+  pin.appendChild(el("span", "pin-spring"));
+  pin.appendChild(el("span", "pin-tag"));
+  slot.appendChild(pin);
+
+  const card = el("article", "hanging-print" + (picked ? " picked" : ""));
+  card.style.setProperty("--tilt", `${TILTS[(globalIdx || 0) % TILTS.length]}deg`);
 
   const openBtn = btn("", "frame-open", () => openLoupe(entry.id));
   const vp = el("div", "frame-viewport");
@@ -503,6 +504,7 @@ function makeFrameCard(entry, code, tok) {
   const videoM = primaryAV(entry, "video");
 
   if (phThumb) {
+    vp.classList.add("photo-gloss");
     const img = el("img");
     img.alt = entry.title || "Photograph";
     vp.appendChild(img);
@@ -510,6 +512,7 @@ function makeFrameCard(entry, code, tok) {
       .then((b) => { if (tok === feedToken) img.src = trackURL(b, gridURLs); })
       .catch(() => {
         if (tok === feedToken && img.parentNode) {
+          vp.classList.remove("photo-gloss");
           img.replaceWith(el("div", "neg-matte", "Image unavailable"));
         }
       });
@@ -539,19 +542,36 @@ function makeFrameCard(entry, code, tok) {
     if (entry.excerpt) n.appendChild(el("div", "note-proof-excerpt", entry.excerpt));
     vp.appendChild(n);
   }
-
   openBtn.appendChild(vp);
 
-  const meta = el("div", "frame-meta");
-  meta.appendChild(el("div", "frame-title", entry.title || dateText(entry.date)));
+  // Print margin (caption + date + frame code + grease-pencil select stamp)
+  const cap = el("div", "print-caption");
+  cap.appendChild(el("div", "frame-title", entry.title || dateText(entry.date)));
   const sub = el("div", "frame-sub");
-  sub.appendChild(el("span", "", entry.date && entry.date.sort ? entry.date.sort : dateText(entry.date)));
-  if (entry.seal === "verified") sub.appendChild(el("span", "seal-dot", "◆ SEALED"));
-  meta.appendChild(sub);
-  openBtn.appendChild(meta);
+  sub.appendChild(el("span", "", `${code} · ${entry.date && entry.date.sort ? entry.date.sort : dateText(entry.date)}`));
+  if (entry.seal === "verified") sub.appendChild(el("span", "seal-dot", "◆"));
+  cap.appendChild(sub);
+
+  const pickBtn = el("button", "pick-mark-btn");
+  pickBtn.type = "button";
+  pickBtn.title = "Circle select with red grease pencil";
+  pickBtn.setAttribute("aria-label", `Select print ${code}`);
+  pickBtn.setAttribute("aria-pressed", String(picked));
+  pickBtn.appendChild(el("span", "pick-circle"));
+  pickBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    togglePick(entry.id, slot);
+  });
 
   card.appendChild(openBtn);
-  return card;
+  const bottomRow = el("div", "print-margin");
+  bottomRow.appendChild(cap);
+  bottomRow.appendChild(pickBtn);
+  cap.addEventListener("click", () => openLoupe(entry.id));
+  cap.style.cursor = "pointer";
+  card.appendChild(bottomRow);
+  slot.appendChild(card);
+  return slot;
 }
 
 // ---------- Loupe Lightbox ----------
@@ -885,8 +905,8 @@ $("q").addEventListener("search", () => { if (!$("q").value && filters.q) setFil
 $("q-clear").addEventListener("click", () => setFilters({ q: "" }));
 
 function togglePickById(id) {
-  const card = document.querySelector(`.frame-card[data-entry-id="${CSS.escape(id)}"]`);
-  togglePick(id, card);
+  const slot = document.querySelector(`.print-slot[data-entry-id="${CSS.escape(id)}"]`);
+  togglePick(id, slot);
 }
 
 $("loupe-close").addEventListener("click", closeLoupe);
