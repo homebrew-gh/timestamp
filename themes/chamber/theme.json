@@ -1,10 +1,10 @@
 {
   "id": "chamber",
   "name": "Chamber",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api": 1,
   "entry": "index.html",
-  "description": "A bright archive room where your memories hang as glass panels on a slowly turning circular wall. Spin it, stop it, step up to a panel to read, listen and see the world that day. Dark mode turns the lights down.",
+  "description": "A glass-walled circular archive rotunda lit from an overhead skylight oculus. Spin the turning memory panels, navigate by the orbital year dial, and step up to a plate to read, listen and see the world that day.",
   "tokens": {
     "mode": "light",
     "color.bg": "#eef5f7",

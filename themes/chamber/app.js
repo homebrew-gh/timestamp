@@ -1,4 +1,4 @@
-// Chamber: a bright archive room with a slowly turning circular wall of memory panels.
+// Chamber: a glass-walled circular archive rotunda lit from an overhead skylight oculus.
 // Built from docs/THEME_API.md and theme-api-v1.schema.json only.
 // One classic script, so it also runs on servers that block module scripts in the theme frame.
 (function () {
@@ -139,7 +139,7 @@ let entries = [];        // newest first: turning the wall forward walks back in
 let loading = false;
 let loadToken = 0;
 let filters = { q: "", type: "", person: "" };
-let prefs = { lastId: null, spin: true, sfx: false };
+let prefs = { lastId: null, spin: true };
 let pos = 0;             // where the wall is drawn, in panels (unbounded; wraps around the archive)
 let target = 0;          // where it is easing to
 let frontIdx = -1;
@@ -159,28 +159,10 @@ function applyTokens(mode, tokens) {
   if (typeof tokens["font.heading"] === "string") root.setProperty("--font-head", tokens["font.heading"]);
   if (typeof tokens.radius === "number") root.setProperty("--radius", clamp(tokens.radius, 0, 18) + "px");
   document.documentElement.dataset.mode = mode === "dark" ? "dark" : "light";
-  dustColor = null;
+  atmoColors = null;
+  if (drawAtmoNow) drawAtmoNow();
 }
 on("tokens", (m) => applyTokens(m.mode, m.tokens || {}));
-
-// ---------- sound: a soft synthesised chime, off by default ----------
-let actx = null;
-function chime(pitch = 1) {
-  if (!prefs.sfx) return;
-  try {
-    actx ||= new AudioContext();
-    const t = actx.currentTime;
-    for (const [f, a] of [[1318.5, 0.035], [1975.5, 0.016]]) {
-      const o = actx.createOscillator(), g = actx.createGain();
-      o.type = "sine"; o.frequency.value = f * pitch;
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.exponentialRampToValueAtTime(a, t + 0.01);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.5);
-      o.connect(g).connect(actx.destination);
-      o.start(t); o.stop(t + 0.55);
-    }
-  } catch (_) {}
-}
 
 // ---------- prefs ----------
 let prefsTimer = 0;
@@ -191,8 +173,6 @@ function savePrefs() {
 function paintToggles() {
   $("btn-spin").textContent = prefs.spin ? "SPIN ON" : "SPIN OFF";
   $("btn-spin").classList.toggle("on", !!prefs.spin);
-  $("btn-sfx").textContent = prefs.sfx ? "SOUND ON" : "SOUND OFF";
-  $("btn-sfx").classList.toggle("on", !!prefs.sfx);
 }
 
 // ---------- loading ----------
@@ -283,6 +263,7 @@ function buildPanel(e) {
   node.setAttribute("role", "button");
   node.setAttribute("aria-label", `${e.title || dateText(e.date)}, ${dateText(e.date)}`);
   for (const c of ["tl", "tr", "bl", "br"]) node.appendChild(el("span", "corner " + c));
+  node.appendChild(el("span", "sheen"));
 
   const top = el("div", "c-top");
   top.appendChild(el("span", "mono c-code", plateCode(e)));
@@ -376,7 +357,7 @@ function layout() {
   root.setProperty("--ch", H + "px");
   stage.style.perspective = Math.round(R * 1.3 + (phone ? 380 : 460)) + "px";
   ring.classList.toggle("narrow", W < 210);
-  ring.style.top = phone ? "43%" : "45%";
+  ring.style.top = phone ? "43%" : "39%";
   ring.style.transform = `translateZ(${(-R).toFixed(1)}px) rotateX(-3deg)`;
 
   const c = Math.round(pos);
@@ -404,6 +385,7 @@ function layout() {
   }
   const fi = mod(c, n);
   if (fi !== frontIdx) { frontIdx = fi; onFront(); }
+  if (drawAtmoNow && reduceMotion) drawAtmoNow();
 }
 
 // ---------- motion ----------
@@ -464,7 +446,6 @@ function paintHud() {
 }
 let frontTimer = 0;
 function onFront() {
-  chime(1 + (frontIdx % 5) * 0.05);
   clearTimeout(frontTimer);
   frontTimer = setTimeout(() => {
     paintHud();
@@ -513,7 +494,10 @@ function buildPeopleChips() {
   peopleChipsBuilt = true;
   box.hidden = false; box.previousElementSibling.hidden = false;
   box.appendChild(chip("EVERYONE", "", null));
-  for (const p of top) box.appendChild(chip(initials(p.short_name || p.name) + " " + (p.short_name || p.name).split(/\s+/)[0].toUpperCase(), p.id, colorOf(p.id)));
+  for (const p of top) {
+    const label = (p.short_name || p.name).trim().split(/\s+/)[0].toUpperCase();
+    box.appendChild(chip(label, p.id, colorOf(p.id)));
+  }
   paintPeopleChips();
   function chip(label, id, color) {
     const b = btn("", "mono chip", () => setFilters({ person: id }));
@@ -660,7 +644,13 @@ stage.addEventListener("wheel", (ev) => {
 }, { passive: false });
 
 document.addEventListener("keydown", (ev) => {
-  if (detailOpen) { if (ev.key === "Escape") closeDetail(); return; }
+  if (detailOpen) {
+    if (ev.key === "Escape") { closeDetail(); return; }
+    if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLMediaElement) return;
+    if (ev.key === "ArrowLeft") { ev.preventDefault(); stepDetail(-1); }
+    else if (ev.key === "ArrowRight") { ev.preventDefault(); stepDetail(1); }
+    return;
+  }
   if (ev.target instanceof HTMLInputElement) { if (ev.key === "Escape") ev.target.blur(); return; }
   if (ev.target instanceof HTMLButtonElement && (ev.key === "Enter" || ev.key === " ")) return;
   const k = ev.key;
@@ -685,10 +675,12 @@ function setFilters(f) {
   filters = { ...filters, ...f };
   $("q").value = filters.q;
   for (const b of $("types").children) b.classList.toggle("on", b.dataset.type === filters.type);
+  $("clear-filters").hidden = !(filters.q || filters.type || filters.person);
   paintPeopleChips();
   touch();
   reload(currentId());
 }
+$("clear-filters").addEventListener("click", () => setFilters({ q: "", type: "", person: "" }));
 // No <form>: without allow-forms the submit event never fires (THEME_API section 3).
 $("q").addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); setFilters({ q: $("q").value.trim() }); $("q").blur(); } });
 $("q").addEventListener("search", () => { if (!$("q").value && filters.q) setFilters({ q: "" }); });
@@ -702,7 +694,6 @@ function toggleSpin() {
   kick();
 }
 $("btn-spin").addEventListener("click", toggleSpin);
-$("btn-sfx").addEventListener("click", () => { prefs.sfx = !prefs.sfx; paintToggles(); savePrefs(); chime(1.2); });
 
 async function doAction(args) {
   touch();
@@ -724,18 +715,31 @@ let detailURLs = [];
 let detailToken = 0;
 function panel(title) { const s = el("section", "panel"); s.appendChild(el("h3", "", title)); return s; }
 
+function stepDetail(delta) {
+  if (!entries.length) return;
+  const nextIdx = mod(frontIdx + delta, entries.length);
+  target = slotFor(nextIdx);
+  pos = target;
+  layout();
+  openDetail(entries[nextIdx]);
+}
+$("d-prev").addEventListener("click", () => stepDetail(-1));
+$("d-next").addEventListener("click", () => stepDetail(1));
+
 async function openDetail(summary) {
   if (!summary) return;
   touch();
   const token = ++detailToken;
   detailOpen = true;
   const box = $("inspector"), body = $("d-body");
+  $("d-plate").textContent = `${plateCode(summary)} · ${typeWord(summary.type)}`;
+  $("d-prev").disabled = entries.length < 2;
+  $("d-next").disabled = entries.length < 2;
   clear(body);
   head(body, summary);
   body.appendChild(el("p", "note", "Bringing the panel forward…"));
   box.hidden = false;
   box.classList.remove("closing"); box.classList.add("opening");
-  chime(0.75);
   $("d-close").focus();
   let ent;
   try { ent = await call("entry", { id: summary.id }); }
@@ -749,7 +753,6 @@ async function openDetail(summary) {
 }
 
 function head(body, e) {
-  body.appendChild(el("div", "mono d-kicker", `${plateCode(e)} · ${typeWord(e.type)}`));
   const h = el("h2", "d-title", e.title || dateText(e.date)); h.id = "d-title";
   body.appendChild(h);
   const meta = [dateText(e.date, true)];
@@ -803,7 +806,17 @@ function renderDetail(ent) {
       main.appendChild(s);
     }
   }
-  if (ent.text) { const s = panel("Memory"); s.appendChild(el("p", "d-text", ent.text)); main.appendChild(s); }
+  if (ent.body_html) {
+    const s = panel("Memory");
+    const rich = el("div", "d-rich");
+    rich.innerHTML = ent.body_html; // Rich text v1 checked by the server (SCHEMA §11.8).
+    s.appendChild(rich);
+    main.appendChild(s);
+  } else if (ent.text) {
+    const s = panel("Memory");
+    s.appendChild(el("p", "d-text", ent.text));
+    main.appendChild(s);
+  }
   if (ent.caption && ent.caption !== ent.text) main.appendChild(el("p", "d-text note", ent.caption));
   if (!main.children.length) main.appendChild(el("p", "note", "This memory has no words or media of its own."));
 
@@ -812,7 +825,7 @@ function renderDetail(ent) {
     const s = panel("The world that day");
     const pins = new Set(ent.world_pins || []);
     const list = el("div", "world");
-    const items = (ent.world || []).slice().sort((a, b) => pins.has(b.id) - pins.has(a.id));
+    const items = (ent.world || []).slice().sort((a, b) => (pins.has(b.id) ? 1 : 0) - (pins.has(a.id) ? 1 : 0));
     if (!items.length) list.appendChild(el("p", "note", "Nothing was captured for this day."));
     for (const w of items) {
       const row = el("div", "w-item" + (pins.has(w.id) ? " pinned" : ""));
@@ -917,35 +930,135 @@ function closeDetail(instant) {
 $("d-close").addEventListener("click", () => closeDetail());
 $("inspector").addEventListener("click", (ev) => { if (ev.target === $("inspector")) closeDetail(); });
 
-// ---------- floating dust in the light ----------
-let dustColor = null;
-function startDust() {
-  if (reduceMotion) return;
-  const cv = $("dust"), ctx = cv.getContext("2d");
+// ---------- architectural rotunda, floor astrolabe & skylight dust ----------
+let atmoColors = null;
+let drawAtmoNow = null;
+function startAtmosphere() {
+  const cv = $("atmosphere"), ctx = cv.getContext("2d");
+  if (!ctx) return;
   let motes = [], w = 0, h = 0;
+
+  const readColors = () => {
+    const cs = getComputedStyle(document.documentElement);
+    atmoColors = {
+      accent: cs.getPropertyValue("--accent").trim() || "#0e7490",
+      muted: cs.getPropertyValue("--muted").trim() || "#4c616a",
+      dark: document.documentElement.dataset.mode === "dark",
+    };
+  };
+
   const resize = () => {
     const dpr = Math.min(2, devicePixelRatio || 1);
-    w = cv.clientWidth; h = cv.clientHeight;
-    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    motes = Array.from({ length: Math.round((w * h) / 16000) }, () => ({
-      x: Math.random() * w, y: Math.random() * h, r: 0.6 + Math.random() * 1.8,
-      vy: 4 + Math.random() * 10, ph: Math.random() * 6.28, a: 0.15 + Math.random() * 0.45,
+    w = cv.clientWidth || innerWidth;
+    h = cv.clientHeight || innerHeight;
+    cv.width = Math.max(1, Math.round(w * dpr));
+    cv.height = Math.max(1, Math.round(h * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    motes = Array.from({ length: Math.round((w * h) / 18000) }, () => ({
+      x: Math.random() * w, y: Math.random() * h, r: 0.6 + Math.random() * 1.7,
+      vy: 3 + Math.random() * 8, ph: Math.random() * 6.283, a: 0.12 + Math.random() * 0.34,
     }));
   };
-  resize(); addEventListener("resize", resize);
+
+  const draw = () => {
+    if (!atmoColors) readColors();
+    const { accent, muted, dark } = atmoColors;
+    const cx = w * 0.5;
+    const hy = h * 0.69;
+    ctx.clearRect(0, 0, w, h);
+
+    // 1. Overhead skylight oculus rings (subtle architectural ceiling depth).
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1;
+    const oculusY = -h * 0.08;
+    for (const [rx, ry, a] of [
+      [Math.min(w * 0.24, 300), h * 0.16, dark ? 0.16 : 0.12],
+      [Math.min(w * 0.42, 520), h * 0.25, dark ? 0.09 : 0.07],
+    ]) {
+      ctx.globalAlpha = a;
+      ctx.beginPath();
+      ctx.ellipse(cx, oculusY, rx, ry, 0, 0.12 * Math.PI, 0.88 * Math.PI);
+      ctx.stroke();
+    }
+
+    // 2. Curved rotunda vault ribs flanking the chamber (gentle museum framing).
+    const ribCount = w < 640 ? 4 : 8;
+    ctx.strokeStyle = muted;
+    ctx.globalAlpha = dark ? 0.11 : 0.08;
+    for (let i = 0; i <= ribCount; i++) {
+      const f = (i / ribCount) * 2 - 1; // -1..1
+      if (Math.abs(f) < 0.12) continue;
+      const topX = cx + f * Math.min(w * 0.22, 260);
+      const midX = cx + f * w * 0.54;
+      const botX = cx + f * w * 0.48;
+      ctx.beginPath();
+      ctx.moveTo(topX, 0);
+      ctx.quadraticCurveTo(midX, h * 0.4, botX, h);
+      ctx.stroke();
+    }
+
+    // 3. Etched floor astrolabe / compass rotating subtly with the panel ring.
+    const floorRX = Math.min(w * 0.52, 620);
+    const floorRY = floorRX * 0.22;
+    const rot = -pos * 0.14;
+    ctx.strokeStyle = accent;
+    ctx.globalAlpha = dark ? 0.22 : 0.16;
+    ctx.beginPath();
+    ctx.ellipse(cx, hy, floorRX * 0.72, floorRY * 0.72, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const ticks = 48;
+    ctx.beginPath();
+    for (let i = 0; i < ticks; i++) {
+      const a = rot + (i / ticks) * Math.PI * 2;
+      const major = i % 4 === 0;
+      const r0 = major ? 0.65 : 0.695;
+      const r1 = 0.745;
+      ctx.moveTo(cx + Math.cos(a) * floorRX * r0, hy + Math.sin(a) * floorRY * r0);
+      ctx.lineTo(cx + Math.cos(a) * floorRX * r1, hy + Math.sin(a) * floorRY * r1);
+    }
+    ctx.stroke();
+
+    ctx.globalAlpha = dark ? 0.1 : 0.08;
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const a = rot * 0.5 + (i / 6) * Math.PI;
+      ctx.moveTo(cx - Math.cos(a) * floorRX * 0.96, hy - Math.sin(a) * floorRY * 0.96);
+      ctx.lineTo(cx + Math.cos(a) * floorRX * 0.96, hy + Math.sin(a) * floorRY * 0.96);
+    }
+    ctx.stroke();
+
+    // 4. Delicate dust motes drifting inside the skylight cone.
+    ctx.fillStyle = accent;
+    for (const m of motes) {
+      const distCenter = Math.abs(m.x - cx) / Math.max(1, cx);
+      const beamBoost = 1.25 - Math.min(0.85, distCenter * 0.9);
+      ctx.globalAlpha = m.a * beamBoost * (reduceMotion ? 0.75 : (0.6 + 0.4 * Math.sin(m.ph)));
+      ctx.beginPath();
+      ctx.arc(m.x + (reduceMotion ? 0 : Math.sin(m.ph) * 6), m.y, m.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  };
+
+  drawAtmoNow = draw;
+  readColors();
+  resize();
+  draw();
+  addEventListener("resize", () => { resize(); draw(); });
+
+  if (reduceMotion) return;
   let last = 0;
   const step = (t) => {
-    const dt = last ? Math.min(0.1, (t - last) / 1000) : 0; last = t;
+    const dt = last ? Math.min(0.1, (t - last) / 1000) : 0;
+    last = t;
     if (!document.hidden) {
-      dustColor ||= getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#0e7490";
-      ctx.clearRect(0, 0, w, h);
-      ctx.fillStyle = dustColor;
       for (const m of motes) {
-        m.y -= m.vy * dt; m.ph += dt * 0.6;
+        m.y -= m.vy * dt;
+        m.ph += dt * 0.55;
         if (m.y < -4) { m.y = h + 4; m.x = Math.random() * w; }
-        ctx.globalAlpha = m.a * (0.6 + 0.4 * Math.sin(m.ph));
-        ctx.beginPath(); ctx.arc(m.x + Math.sin(m.ph) * 6, m.y, m.r, 0, 6.283); ctx.fill();
       }
+      draw();
     }
     requestAnimationFrame(step);
   };
@@ -971,7 +1084,7 @@ async function init() {
   applyTokens(session.theme.mode, session.theme.tokens || {});
   const arch = session.archives.find((a) => a.slug === session.current_archive);
   $("archive-title").textContent = arch ? arch.title : "TimeStamp";
-  $("who").textContent = "MEMORY CHAMBER · " + String(session.display_name || session.username || "").toUpperCase();
+  $("who").textContent = "ARCHIVE ROTUNDA · " + String(session.display_name || session.username || "").toUpperCase();
   $("btn-record").hidden = !caps.can.record;
   $("btn-new").hidden = !caps.can.new;
   const ops = new Set(caps.ops);
@@ -983,7 +1096,7 @@ async function init() {
     }
   } catch (_) {}
   paintToggles();
-  startDust();
+  startAtmosphere();
   await reload(prefs.lastId);
 }
 init();
