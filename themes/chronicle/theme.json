@@ -1,10 +1,10 @@
 {
   "id": "chronicle",
   "name": "Chronicle",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "api": 1,
   "entry": "index.html",
-  "description": "An asymmetric broadsheet newspaper organized into chronological Issues (adaptive Decade, Year, or Month editions). Inside each issue, stories are laid out by editorial weight with numbered A1/A2 broadsheet pages, The Daily Wire, and a full-sheet article reader.",
+  "description": "An asymmetric broadsheet newspaper organized into chronological Issues (adaptive Decade, Year, or Month editions). Browse the A1 Front Page, swipe across tag-driven lettered theme sections (B1, C1, D1…), read The Daily Wire, and open full-sheet articles.",
   "tokens": {
     "mode": "light",
     "color.bg": "#ece5d5",

@@ -48,6 +48,16 @@ const ISSUE_MODES = ["auto", "year", "month"];
 const ISSUE_MODE_LABEL = { auto: "Auto ▾", year: "Year ▾", month: "Month ▾" };
 const A1_CAPACITY = 9;
 const INSIDE_PAGE_SIZE = 8;
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function formatTagTitle(raw) {
+  const cleaned = String(raw || "").trim().replace(/[-_]+/g, " ").replace(/\s+/g, " ");
+  if (!cleaned) return "General";
+  return cleaned.replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+}
+function normTag(raw) {
+  return String(raw || "").trim().toLowerCase();
+}
 
 function parts(day) {
   if (!day) return null;
@@ -200,7 +210,8 @@ function makeIssue(key, title, subtitle, sortKey) {
     world: [],
     worldKeys: new Set(),
     peopleCounts: new Map(),
-    totalPages: 1,
+    pages: [],
+    sectionIndex: [],
   };
 }
 
@@ -221,6 +232,33 @@ function addEntryToIssue(iss, entry) {
   }
 }
 
+function pushPaginatedSection(iss, letter, title, items) {
+  const total = items.length;
+  if (!total) return;
+  const pageCount = Math.ceil(total / INSIDE_PAGE_SIZE);
+  const firstIdx = iss.pages.length;
+  for (let p = 0; p < pageCount; p++) {
+    const slice = items.slice(p * INSIDE_PAGE_SIZE, (p + 1) * INSIDE_PAGE_SIZE);
+    iss.pages.push({
+      code: `${letter}${p + 1}`,
+      section: letter,
+      title,
+      kind: "section",
+      items: slice,
+      sectionTotal: total,
+      sectionPage: p + 1,
+      sectionPageCount: pageCount,
+    });
+  }
+  iss.sectionIndex.push({
+    letter,
+    code: `${letter}1`,
+    title,
+    count: total,
+    pageIdx: firstIdx,
+  });
+}
+
 function finalizeIssue(iss) {
   iss.entries.sort((a, b) => {
     const sa = (a.date && a.date.sort) || "";
@@ -234,10 +272,105 @@ function finalizeIssue(iss) {
     const sb = (b.date && b.date.sort) || "";
     return prefs.order === "oldest" ? sa.localeCompare(sb) : sb.localeCompare(sa);
   });
-  if (iss.ranked.length <= A1_CAPACITY) {
-    iss.totalPages = 1;
-  } else {
-    iss.totalPages = 1 + Math.ceil((iss.ranked.length - A1_CAPACITY) / INSIDE_PAGE_SIZE);
+
+  const frontItems = iss.ranked.slice(0, A1_CAPACITY);
+  const frontIds = new Set(frontItems.map((e) => e.id));
+  iss.pages = [{
+    code: "A1",
+    section: "A",
+    title: "Front Page",
+    kind: "front",
+    items: frontItems,
+    sectionTotal: iss.ranked.length,
+    sectionPage: 1,
+    sectionPageCount: 1,
+  }];
+  iss.sectionIndex = [{
+    letter: "A",
+    code: "A1",
+    title: "Front Page",
+    count: iss.ranked.length,
+    pageIdx: 0,
+  }];
+
+  if (iss.ranked.length >= 4) {
+    // Case 1: Tag-driven theme sections (B1, C1, D1…) once entries have tags
+    const tagCounts = new Map();
+    const tagDisplay = new Map();
+    for (const e of iss.ranked) {
+      const seenTags = new Set();
+      for (const raw of e.tags || []) {
+        const key = normTag(raw);
+        if (!key || seenTags.has(key)) continue;
+        seenTags.add(key);
+        tagCounts.set(key, (tagCounts.get(key) || 0) + 1);
+        if (!tagDisplay.has(key)) tagDisplay.set(key, formatTagTitle(raw));
+      }
+    }
+
+    if (tagCounts.size > 0) {
+      const topTags = [...tagCounts.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 5)
+        .map(([k]) => k);
+      const buckets = new Map(topTags.map((k) => [k, []]));
+      const leftover = [];
+
+      for (const e of iss.ranked) {
+        const entryTagKeys = (e.tags || []).map(normTag);
+        const match = topTags.find((tk) => entryTagKeys.includes(tk));
+        if (match) buckets.get(match).push(e);
+        else if (!frontIds.has(e.id)) leftover.push(e);
+      }
+
+      let codeChar = 66; // 'B'
+      for (const tk of topTags) {
+        const items = buckets.get(tk);
+        if (items && items.length) {
+          pushPaginatedSection(iss, String.fromCharCode(codeChar++), tagDisplay.get(tk), items);
+        }
+      }
+      if (leftover.length) {
+        pushPaginatedSection(iss, String.fromCharCode(codeChar), "More Dispatches", leftover);
+      }
+    } else {
+      // Case 2: No tags yet — group into newspaper desks if 2+ distinct desks exist,
+      // else paginate overflow cleanly as A2, A3…
+      const desks = [
+        { title: "Dispatches", items: iss.ranked.filter((e) => e.type === "text" || !["photo", "audio", "video"].includes(e.type)) },
+        { title: "Photo Desk", items: iss.ranked.filter((e) => e.type === "photo") },
+        { title: "Voice & Film", items: iss.ranked.filter((e) => e.type === "audio" || e.type === "video") },
+      ].filter((d) => d.items.length > 0);
+
+      if (desks.length >= 2) {
+        let codeChar = 66; // 'B'
+        for (const d of desks) {
+          pushPaginatedSection(iss, String.fromCharCode(codeChar++), d.title, d.items);
+        }
+      } else if (iss.ranked.length > A1_CAPACITY) {
+        const rest = iss.ranked.slice(A1_CAPACITY);
+        const pageCount = Math.ceil(rest.length / INSIDE_PAGE_SIZE);
+        for (let p = 0; p < pageCount; p++) {
+          iss.pages.push({
+            code: `A${p + 2}`,
+            section: "A",
+            title: "Continued",
+            kind: "section",
+            items: rest.slice(p * INSIDE_PAGE_SIZE, (p + 1) * INSIDE_PAGE_SIZE),
+            sectionTotal: rest.length,
+            sectionPage: p + 1,
+            sectionPageCount: pageCount,
+          });
+        }
+        iss.sectionIndex.push({
+          letter: "A",
+          code: "A2",
+          title: "Continued",
+          count: rest.length,
+          pageIdx: 1,
+        });
+      }
+    }
   }
   return iss;
 }
@@ -347,7 +480,7 @@ function buildIssues() {
   } else {
     autoPickIssue = false;
     if (issueIdx >= issues.length) issueIdx = Math.max(0, issues.length - 1);
-    if (issues.length && pageIdx >= issues[issueIdx].totalPages) pageIdx = 0;
+    if (issues.length && pageIdx >= issues[issueIdx].pages.length) pageIdx = 0;
   }
 }
 
@@ -439,30 +572,37 @@ async function reloadFeed(append) {
 }
 
 // ---------- navigation ----------
-function goToIssue(idx, pIdx) {
+function goToIssue(idx, pIdx, slideDir) {
   if (!issues.length) return;
   autoPickIssue = false;
-  issueIdx = Math.max(0, Math.min(issues.length - 1, idx));
-  pageIdx = Math.max(0, Math.min(issues[issueIdx].totalPages - 1, pIdx || 0));
+  const clampedIdx = Math.max(0, Math.min(issues.length - 1, idx));
+  const clampedPage = Math.max(0, Math.min(issues[clampedIdx].pages.length - 1, pIdx || 0));
+  let dir = slideDir || null;
+  if (!dir) {
+    if (clampedIdx > issueIdx || (clampedIdx === issueIdx && clampedPage > pageIdx)) dir = "next";
+    else if (clampedIdx < issueIdx || (clampedIdx === issueIdx && clampedPage < pageIdx)) dir = "prev";
+  }
+  issueIdx = clampedIdx;
+  pageIdx = clampedPage;
   openDrawer = null;
   if (openEntryId) closeArticle();
   window.scrollTo(0, 0);
-  renderCurrentSheet();
+  renderCurrentSheet(dir);
   updateChrome();
 }
 
 function stepPrev() {
   const iss = currentIssue();
   if (!iss) return;
-  if (pageIdx > 0) goToIssue(issueIdx, pageIdx - 1);
-  else if (issueIdx > 0) goToIssue(issueIdx - 1, issues[issueIdx - 1].totalPages - 1);
+  if (pageIdx > 0) goToIssue(issueIdx, pageIdx - 1, "prev");
+  else if (issueIdx > 0) goToIssue(issueIdx - 1, issues[issueIdx - 1].pages.length - 1, "prev");
 }
 
 function stepNext() {
   const iss = currentIssue();
   if (!iss) return;
-  if (pageIdx < iss.totalPages - 1) goToIssue(issueIdx, pageIdx + 1);
-  else if (issueIdx < issues.length - 1) goToIssue(issueIdx + 1, 0);
+  if (pageIdx < iss.pages.length - 1) goToIssue(issueIdx, pageIdx + 1, "next");
+  else if (issueIdx < issues.length - 1) goToIssue(issueIdx + 1, 0, "next");
 }
 
 // ---------- chrome & drawers ----------
@@ -514,29 +654,35 @@ function updateChrome() {
   $("btn-issue-mode").textContent = ISSUE_MODE_LABEL[prefs.issueMode] || "Auto ▾";
   $("btn-order").textContent = prefs.order === "oldest" ? "Oldest ▾" : "Newest ▾";
 
-  // Page tabs (A1, A2, A3…)
+  // Page tabs (A1, B1 · Travel, C1 · Family, …)
   const pt = $("page-tabs");
   clear(pt);
-  if (iss && iss.totalPages > 1) {
+  if (iss && iss.pages.length > 1) {
     pt.hidden = false;
-    for (let p = 0; p < iss.totalPages; p++) {
-      const b = btn(`A${p + 1}`, "page-tab" + (p === pageIdx ? " on" : ""), () => goToIssue(issueIdx, p));
-      b.title = p === 0 ? "Front Page" : `Inside Page A${p + 1}`;
+    const compact = iss.pages.length > 4;
+    iss.pages.forEach((pg, p) => {
+      const label = (!compact && pg.kind === "section" && pg.sectionPage === 1)
+        ? `${pg.code} · ${pg.title}`
+        : pg.code;
+      const b = btn(label, "page-tab" + (p === pageIdx ? " on" : ""), () => goToIssue(issueIdx, p));
+      b.title = `${pg.code} · ${pg.title}`;
       pt.appendChild(b);
-    }
+    });
   } else {
     pt.hidden = true;
   }
 
   // Bottom pager bar
   const pb = $("pager-bar");
-  if (iss && (iss.totalPages > 1 || issues.length > 1)) {
+  if (iss && (iss.pages.length > 1 || issues.length > 1)) {
     pb.hidden = false;
+    const curPg = iss.pages[pageIdx] || iss.pages[0];
     const prevBtn = $("pager-prev");
     const nextBtn = $("pager-next");
     if (pageIdx > 0) {
+      const prevPg = iss.pages[pageIdx - 1];
       prevBtn.disabled = false;
-      prevBtn.textContent = `← Page A${pageIdx}`;
+      prevBtn.textContent = prevPg.kind === "front" ? `← ${prevPg.code} Front Page` : `← ${prevPg.code} ${prevPg.title}`;
     } else if (issueIdx > 0) {
       prevBtn.disabled = false;
       prevBtn.textContent = `← ${issues[issueIdx - 1].title}`;
@@ -544,9 +690,10 @@ function updateChrome() {
       prevBtn.disabled = true;
       prevBtn.textContent = "← Start";
     }
-    if (pageIdx < iss.totalPages - 1) {
+    if (pageIdx < iss.pages.length - 1) {
+      const nextPg = iss.pages[pageIdx + 1];
       nextBtn.disabled = false;
-      nextBtn.textContent = `Page A${pageIdx + 2} →`;
+      nextBtn.textContent = `${nextPg.code} ${nextPg.title} →`;
     } else if (issueIdx < issues.length - 1) {
       nextBtn.disabled = false;
       nextBtn.textContent = `${issues[issueIdx + 1].title} →`;
@@ -554,7 +701,7 @@ function updateChrome() {
       nextBtn.disabled = true;
       nextBtn.textContent = "End →";
     }
-    $("pager-label").textContent = `Page A${pageIdx + 1} of ${iss.totalPages} · ${iss.title}`;
+    $("pager-label").textContent = `${curPg.code} · ${curPg.title} · ${iss.title}`;
   } else {
     pb.hidden = true;
   }
@@ -669,6 +816,9 @@ function loadThumb(mediaId, size, imgEl, tok, bucket, fallbackEl) {
 function makeSlug(entry, showDate) {
   const s = el("div", "slug");
   s.appendChild(el("span", "", TYPE_WORD[entry.type] || String(entry.type || "Dispatch")));
+  if (entry.tags && entry.tags.length && entry.tags[0]) {
+    s.appendChild(el("span", "tag-badge", formatTagTitle(entry.tags[0])));
+  }
   if (showDate) s.appendChild(el("span", "date-note", dateText(entry.date)));
   return s;
 }
@@ -743,10 +893,11 @@ function makeSubjectLeaders(issue) {
   return wrap;
 }
 
-function renderCurrentSheet() {
+function renderCurrentSheet(slideDir) {
   const tok = ++sheetToken;
   revokeURLs(sheetURLs);
   const zone = $("sheet-zone");
+  zone.classList.remove("slide-next", "slide-prev");
   clear(zone);
 
   if (feedError) {
@@ -780,8 +931,14 @@ function renderCurrentSheet() {
     return;
   }
 
-  if (pageIdx === 0) renderFrontPageA1(iss, zone, tok);
-  else renderInsidePage(iss, zone, tok);
+  const pg = iss.pages[pageIdx] || iss.pages[0];
+  if (pg.kind === "front") renderFrontPageA1(iss, zone, tok);
+  else renderSectionPage(iss, pg, zone, tok);
+
+  if (slideDir && !reduceMotion) {
+    void zone.offsetWidth;
+    zone.classList.add(slideDir === "next" ? "slide-next" : "slide-prev");
+  }
 }
 
 function renderFrontPageA1(iss, zone, tok) {
@@ -939,15 +1096,17 @@ function renderFrontPageA1(iss, zone, tok) {
       }
     }
 
-    // Subtle Edition Index box (shows inside pages or neighboring issues)
-    if (iss.totalPages > 1 || issues.length > 1) {
+    // Subtle Edition Index box ("In This Edition": sections + neighboring issues)
+    if (iss.sectionIndex.length > 1 || issues.length > 1) {
       const box = el("div", "edition-box");
-      box.appendChild(el("h4", "", "Edition Index"));
+      box.appendChild(el("h4", "", "In This Edition"));
       const list = el("div", "edition-box-list");
-      if (iss.totalPages > 1) {
-        for (let p = 0; p < iss.totalPages; p++) {
-          const label = p === 0 ? "A1 · Front Page" : `A${p + 1} · Continued (${Math.min(INSIDE_PAGE_SIZE, iss.ranked.length - A1_CAPACITY - (p - 1) * INSIDE_PAGE_SIZE)} stories)`;
-          list.appendChild(btn(label, "edition-box-btn" + (p === pageIdx ? " on" : ""), () => goToIssue(issueIdx, p)));
+      if (iss.sectionIndex.length > 1) {
+        for (const s of iss.sectionIndex) {
+          const label = s.letter === "A" && s.code === "A1"
+            ? "A1 · Front Page"
+            : `${s.code} · ${s.title} (${s.count})`;
+          list.appendChild(btn(label, "edition-box-btn" + (s.pageIdx === pageIdx ? " on" : ""), () => goToIssue(issueIdx, s.pageIdx)));
         }
       }
       if (issueIdx > 0) {
@@ -975,20 +1134,30 @@ function makeBriefItem(b) {
   return div;
 }
 
-function renderInsidePage(iss, zone, tok) {
-  const start = A1_CAPACITY + (pageIdx - 1) * INSIDE_PAGE_SIZE;
-  const items = iss.ranked.slice(start, start + INSIDE_PAGE_SIZE);
+function renderSectionPage(iss, pg, zone, tok) {
+  const items = pg.items;
 
-  const head = el("div", "inside-head");
-  head.appendChild(el("strong", "", `Page A${pageIdx + 1} · ${iss.title}`));
-  head.appendChild(el("span", "", `Stories ${start + 1}–${start + items.length} of ${iss.ranked.length}`));
+  const head = el("div", "section-page-head");
+  const titleWrap = el("div", "section-page-title-wrap");
+  const kicker = pg.section === "A"
+    ? `${iss.title} · Page ${pg.code}`
+    : `${iss.title} · Section ${pg.section}` + (pg.sectionPageCount > 1 ? ` · Part ${pg.sectionPage} of ${pg.sectionPageCount}` : "");
+  titleWrap.appendChild(el("div", "section-page-kicker", kicker));
+  titleWrap.appendChild(el("h2", "section-page-title", pg.title));
+  head.appendChild(titleWrap);
+
+  const meta = el("div", "section-page-meta");
+  meta.appendChild(el("span", "", `Page ${pg.code} · ${plural(pg.sectionTotal, "story", "stories")}`));
+  meta.appendChild(btn("← A1 Front Page", "cont-link", () => goToIssue(issueIdx, 0, "prev")));
+  head.appendChild(meta);
   zone.appendChild(head);
 
-  // Band 1: asymmetric 2.1 : 1 : 1.4
+  // Band 1: asymmetric 2.1 : 1 : 1.4 (enrich section opener for full feature copy)
   if (items.length) {
     const b1 = el("div", "band band-asym-a");
     const c1 = el("div", "band-col");
-    c1.appendChild(makeInsideArticle(items[0], tok, { wide: true, photo: true, hedClass: "hed-md" }));
+    const opener = makeInsideArticle(items[0], tok, { wide: true, photo: true, hedClass: "hed-md", enrich: true });
+    c1.appendChild(opener);
     b1.appendChild(c1);
 
     const c2 = el("div", "band-col");
@@ -1033,10 +1202,13 @@ function makeInsideArticle(entry, tok, opts) {
   const sb = btn("", "story-btn", () => openArticle(entry.id));
   sb.appendChild(el("h3", "hed " + opts.hedClass, entry.title || dateText(entry.date)));
   art.appendChild(sb);
+  const slot = el("div");
   if (entry.excerpt) {
-    art.appendChild(el("p", opts.wide && entry.excerpt.length > 160 ? "lead-columns copy" : "copy justified", entry.excerpt));
+    slot.appendChild(el("p", opts.wide && entry.excerpt.length > 160 ? "lead-columns copy" : "copy justified", entry.excerpt));
   }
+  art.appendChild(slot);
   art.appendChild(btn("Read →", "cont-link", () => openArticle(entry.id)));
+  if (opts.enrich) enrichStory(entry.id, slot, opts.wide, tok);
   return art;
 }
 
@@ -1360,6 +1532,63 @@ document.addEventListener("keydown", (ev) => {
     stepNext();
   }
 });
+
+// Two-finger horizontal trackpad slide turns one broadsheet page per flick with inertia cooldown.
+function insideHorizontalScroller(target) {
+  let n = target instanceof Element ? target : null;
+  while (n && n !== document.body) {
+    const ov = getComputedStyle(n).overflowX;
+    if ((ov === "auto" || ov === "scroll") && n.scrollWidth > n.clientWidth + 2) return true;
+    n = n.parentElement;
+  }
+  return false;
+}
+let wheelAcc = 0;
+let lastWheelAt = 0;
+let wheelLockUntil = 0;
+document.querySelector(".broadsheet").addEventListener("wheel", (ev) => {
+  if (openEntryId || ev.ctrlKey || insideHorizontalScroller(ev.target)) return;
+  const ax = Math.abs(ev.deltaX);
+  const ay = Math.abs(ev.deltaY);
+  if (ax <= ay * 1.25 || ax < 2) return;
+  ev.preventDefault();
+  const now = performance.now();
+  if (now < wheelLockUntil) return;
+  if (now - lastWheelAt > 180) wheelAcc = 0;
+  lastWheelAt = now;
+  wheelAcc += ev.deltaX;
+  if (Math.abs(wheelAcc) >= 42) {
+    const forward = wheelAcc > 0;
+    wheelAcc = 0;
+    wheelLockUntil = now + 640;
+    if (forward) stepNext();
+    else stepPrev();
+  }
+}, { passive: false });
+
+// Horizontal touch swipe turns broadsheet pages on touchscreens.
+let touchStartX = null;
+let touchStartY = null;
+$("sheet-zone").addEventListener("touchstart", (ev) => {
+  if (openEntryId || ev.touches.length !== 1) { touchStartX = null; return; }
+  const t = ev.target;
+  if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLMediaElement) {
+    touchStartX = null;
+    return;
+  }
+  touchStartX = ev.touches[0].clientX;
+  touchStartY = ev.touches[0].clientY;
+}, { passive: true });
+$("sheet-zone").addEventListener("touchend", (ev) => {
+  if (touchStartX === null || !ev.changedTouches.length) return;
+  const dx = ev.changedTouches[0].clientX - touchStartX;
+  const dy = ev.changedTouches[0].clientY - touchStartY;
+  touchStartX = null; touchStartY = null;
+  if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+    if (dx < 0) stepNext();
+    else stepPrev();
+  }
+}, { passive: true });
 
 on("changed", (m) => {
   if (session && m.archive && m.archive !== session.current_archive) return;
