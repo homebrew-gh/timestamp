@@ -23,4 +23,4 @@
 - **Privacy & Auth:** Hidden records must return byte-identical responses to missing records across all routes; import IDs never cross owners; credential changes require step-up proof through the specified rate-limited path; never auto-accept invitations or overwrite roles for an archive a user already belongs to.
 
 ## Git Workflow
-- This repository is local-only on `main` (no remote configured). Commit locally once verified, with commit messages mapping each change to its finding or roadmap item. Do not push unless explicitly asked.
+- This repository tracks `origin/main` (`https://github.com/homebrew-gh/timestamp`). Commit locally once verified, with commit messages mapping each change to its finding or roadmap item. Do not push unless explicitly asked.

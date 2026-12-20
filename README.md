@@ -1,0 +1,79 @@
+# TimeStamp
+
+A free, open-source, self-hosted personal and family chronological diary and timeline archive—built as a single Go binary over a plain-folder format designed to outlive any application for decades. Part of the homebrew suite alongside CypherLog and FiatLife.
+
+## Highlights
+
+- **Files outlive software:** Plain folders under `archives/` (`entry.json`, `entry.state.json`, original media, `.ots` proofs) are canonical. SQLite (`modernc.org/sqlite`, WAL + FTS5) is a disposable index that rebuilds cleanly with `timestamp reindex`.
+- **Multi-archive & private-by-default:** Run `family`, `personal`, `research`, and `case` archives on one server with strict on-disk visibility boundaries (`family/`, `private/<user>/`, `legacy/<user>/`), selective sharing onto a merged Family Timeline, opt-in `age` encryption, and invisible OpenTimestamps sealing (*Sealing…* / *Sealed*).
+- **Intentional storytelling & fuzzy dates:** Record audio, video, or text entries about exact or fuzzy historical dates (e.g., `"Summer 1987"`), with local-day dating, optional word-level transcripts, and "The World That Day" local news/weather snapshots attached only to days that have memories.
+- **Sandboxed, swappable themes:** Display-only `<iframe sandbox="allow-scripts">` themes and color palettes over Theme API v1 (see `themes/nightglass`, `themes/chamber`, and the built-in `wall` and `plain` themes), plus a plain fallback reader at `/read/` so a broken theme never locks you out.
+- **Scoped AI-agent & suite interop:** Local `stdio` MCP server (`timestamp mcp`), draft approval workflow, optional per-entry `hidden_from_agents` privacy toggle, `/changes` sync feed, and suite-wide `timestamp:<type>:<id>` links and cards.
+
+## Status
+
+Active development (`v0.1.0-dev`).
+
+- **Phases 0–3 complete:** core server, plain-folder storage & reconciliation, media/world/sealing workflows, theme shell, Theme API v1, `themekit`, and optional search by meaning.
+- **Phase 4 in progress / in review:** MCP tools & agent approvals, `/changes` sync feed, local-day dating & missed world-day backfill, suite links/cards, `hidden_from_agents`, and upcoming external media integrations.
+
+See [`ROADMAP.md`](ROADMAP.md) for current details and open decisions.
+
+## Quick Start
+
+### Requirements
+
+- **Go** (version listed in [`go.mod`](go.mod))
+- *Optional:* `ffmpeg` / `ffprobe` for audio/video transcoding and thumbnails
+- *Optional:* Chrome or Chromium for `timestamp theme check`
+- *Optional:* OpenAI-compatible HTTP sidecars for transcription (`TRANSCRIBE_URL`) and semantic search (`EMBED_URL`)
+
+### Build & Run
+
+```bash
+go build -o timestamp ./cmd/timestamp
+./timestamp bootstrap --data ./data
+./timestamp serve --data ./data
+```
+
+By default the server listens on `http://127.0.0.1:8765`, with the fallback reader at `/read/`.
+
+### Theme Development
+
+```bash
+./timestamp theme serve ./themes/nightglass
+./timestamp theme check ./themes/nightglass
+```
+
+See [`docs/THEME_API.md`](docs/THEME_API.md) for the Theme API v1 guide and packaging format.
+
+## CLI Commands
+
+| Command | Description |
+| --- | --- |
+| `serve` | Run the TimeStamp HTTP API server and scheduled background loops |
+| `bootstrap` | Create the first admin account (and optional initial archive) |
+| `reclaim` | Restore access to an unclaimed user after archives-only DB recovery |
+| `check` | Verify single-filesystem layout, `server.key`, and SQLite migrations |
+| `reindex` | Rebuild SQLite index tables from archive folders on disk |
+| `backup` | Write a `VACUUM INTO` SQLite backup copy to `<data>/backups/` |
+| `restore` | Restore `timestamp.db` from a backup snapshot and reconcile disk |
+| `secrets` | Manage encryption keys (`rotate-key`) |
+| `mcp` | Serve MCP tools on `stdio` for a local agent (key in `TIMESTAMP_TOKEN`) |
+| `theme` | Serve and check a theme against demo data (`theme serve|check <folder>`) |
+| `version` | Print version |
+
+## Documentation
+
+- [`BRIEF.md`](BRIEF.md) — Scope anchor: what TimeStamp is, isn't, and settled guardrails
+- [`SCHEMA.md`](SCHEMA.md) — Authoritative plain-folder layout, SQLite schema, HTTP API, and MCP surface
+- [`ROADMAP.md`](ROADMAP.md) — Open-source reuse map, phases, and status
+- [`INVARIANTS.md`](INVARIANTS.md) — Storage, privacy, auth, and concurrency invariants
+- [`PLANNING.md`](PLANNING.md) — Product vision and design rationale
+- [`docs/THEME_API.md`](docs/THEME_API.md) — Guide to building sandboxed themes
+- [`docs/openapi.json`](docs/openapi.json) — OpenAPI 3.1 definition
+- [`themes/`](themes/) — Example themes (`nightglass`, `chamber`)
+
+## License
+
+[MIT](LICENSE)
