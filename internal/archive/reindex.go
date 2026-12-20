@@ -36,17 +36,14 @@ type ReindexReport struct {
 }
 
 type loadedArchive struct {
-	dir                    string
-	manifest               ArchiveManifest
-	preserveArchiveMeta    bool
-	archiveEnts            EntitiesFile
-	preserveArchiveCatalog bool
-	privateEnts            map[string]EntitiesFile // username -> EntitiesFile
-	preservePrivateCatalog map[string]bool         // username -> skip delete & skip insert on parse/decode err
-	legacy                 LegacyFile
-	preserveLegacy         bool
-	worldDays              []loadedWorldDay
-	entries                []loadedEntry
+	dir                 string
+	manifest            ArchiveManifest
+	preserveArchiveMeta bool
+	catalog             diskCatalogBundle
+	legacy              LegacyFile
+	preserveLegacy      bool
+	worldDays           []loadedWorldDay
+	entries             []loadedEntry
 }
 
 type loadedWorldDay struct {
@@ -304,130 +301,26 @@ func chooseWinningEntryCandidate(cands []entryCandidate, warnings *[]string) ent
 }
 
 func loadArchiveFromDisk(dataDir, archDir, slug string, existingDB ArchiveManifest, hasExisting bool, report *ReindexReport) (loadedArchive, error) {
-	archJSONPath := filepath.Join(archDir, "archive.json")
-	var archManifest ArchiveManifest
-	rawArch, err := os.ReadFile(archJSONPath)
-	preserveArchMeta := false
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return loadedArchive{}, fmt.Errorf("read archive.json: %w", err)
-		}
-		// SCHEMA.md §6: only when archive.json is completely missing, keep DB members and write a fresh archive.json.
-		report.Warnings = append(report.Warnings, fmt.Sprintf("missing archive.json in %s; using fallback metadata", slug))
-		if hasExisting {
-			archManifest = existingDB
-		} else {
-			u, uErr := uuid.NewV7()
-			if uErr != nil {
-				return loadedArchive{}, uErr
-			}
-			archManifest = ArchiveManifest{
-				ID:                  u.String(),
-				Slug:                slug,
-				Title:               slug,
-				Kind:                "family",
-				WorldContextEnabled: true,
-				CreatedUTC:          time.Now().UTC().Format(time.RFC3339),
-			}
-		}
-		if archManifest.Members == nil {
-			archManifest.Members = []ArchiveMember{}
-		}
-		if archManifest.WorldAdapters == nil {
-			archManifest.WorldAdapters = []WorldAdapterManifest{}
-		}
-		if rawRecovered, mErr := MarshalCanonical(archManifest); mErr == nil {
-			_ = WriteFileAtomic(archJSONPath, rawRecovered, 0o644)
-		}
-	} else {
-		pc, pcErr := ParseCatalogJSON(rawArch, &archManifest)
-		if pc == ParseCaseUnparseable {
-			_, _ = QuarantineFile(dataDir, archJSONPath)
-			report.Warnings = append(report.Warnings, fmt.Sprintf("quarantined unparseable archive.json in %s: %v", slug, pcErr))
-			if !hasExisting {
-				return loadedArchive{}, fmt.Errorf("unparseable archive.json in %s", slug)
-			}
-			archManifest = existingDB
-			preserveArchMeta = true
-		} else if pc != ParseCaseValid || ValidateUUID(archManifest.ID) != nil || strings.TrimSpace(archManifest.Slug) == "" {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("undecodable archive.json in %s (kept on disk)", slug))
-			if !hasExisting {
-				return loadedArchive{}, fmt.Errorf("undecodable archive.json in %s", slug)
-			}
-			archManifest = existingDB
-			preserveArchMeta = true
-		} else if normKind, okKind := normalizeArchiveKind(archManifest.Kind); !okKind {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("unknown archive.json kind %q in %s; indexing as %s", archManifest.Kind, slug, normKind))
-			archManifest.Kind = normKind
-		} else {
-			archManifest.Kind = normKind
-		}
+	loadExisting := func() (ArchiveManifest, bool) {
+		return existingDB, hasExisting
 	}
+	diskArch, err := readArchiveManifestFromDisk(dataDir, archDir, slug, loadExisting, true, &report.Warnings)
+	if err != nil {
+		return loadedArchive{}, err
+	}
+	catalog, err := readArchiveCatalogFromDisk(dataDir, archDir, &report.Warnings)
+	if err != nil {
+		return loadedArchive{}, fmt.Errorf("read archive catalog: %w", err)
+	}
+	legacy, preserveLegacy := readLegacyFileFromDisk(dataDir, archDir, &report.Warnings)
 
 	loaded := loadedArchive{
-		dir:                    archDir,
-		manifest:               archManifest,
-		preserveArchiveMeta:    preserveArchMeta,
-		privateEnts:            map[string]EntitiesFile{},
-		preservePrivateCatalog: map[string]bool{},
-	}
-
-	entArchPath := filepath.Join(archDir, "entities.json")
-	if rawEnts, err := os.ReadFile(entArchPath); err == nil {
-		var archEnts EntitiesFile
-		pc, pcErr := ParseCatalogJSON(rawEnts, &archEnts)
-		if pc == ParseCaseUnparseable {
-			_, _ = QuarantineFile(dataDir, entArchPath)
-			report.Warnings = append(report.Warnings, fmt.Sprintf("quarantined unparseable entities.json in %s: %v", archDir, pcErr))
-			loaded.preserveArchiveCatalog = true
-		} else if pc != ParseCaseValid {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped undecodable entities.json in %s (kept on disk): %v", archDir, pcErr))
-			loaded.preserveArchiveCatalog = true
-		} else {
-			loaded.archiveEnts = archEnts
-		}
-	}
-
-	privRoot := filepath.Join(archDir, "private")
-	if privUsers, err := os.ReadDir(privRoot); err == nil {
-		for _, pu := range privUsers {
-			if !pu.IsDir() || strings.HasPrefix(pu.Name(), ".") {
-				continue
-			}
-			entPath := filepath.Join(privRoot, pu.Name(), "entities.json")
-			if rawPriv, err := os.ReadFile(entPath); err == nil {
-				var ef EntitiesFile
-				pc, pcErr := ParseCatalogJSON(rawPriv, &ef)
-				if pc == ParseCaseUnparseable {
-					_, _ = QuarantineFile(dataDir, entPath)
-					report.Warnings = append(report.Warnings, fmt.Sprintf("quarantined unparseable %s: %v", entPath, pcErr))
-					loaded.preservePrivateCatalog[pu.Name()] = true
-					continue
-				}
-				if pc != ParseCaseValid {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped undecodable %s (kept on disk): %v", entPath, pcErr))
-					loaded.preservePrivateCatalog[pu.Name()] = true
-					continue
-				}
-				loaded.privateEnts[pu.Name()] = ef
-			}
-		}
-	}
-
-	legPath := filepath.Join(archDir, "legacy.json")
-	if rawLeg, err := os.ReadFile(legPath); err == nil {
-		var leg LegacyFile
-		pc, pcErr := ParseCatalogJSON(rawLeg, &leg)
-		if pc == ParseCaseUnparseable {
-			_, _ = QuarantineFile(dataDir, legPath)
-			report.Warnings = append(report.Warnings, fmt.Sprintf("quarantined unparseable legacy.json in %s: %v", archDir, pcErr))
-			loaded.preserveLegacy = true
-		} else if pc != ParseCaseValid {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped undecodable legacy.json in %s (kept on disk): %v", archDir, pcErr))
-			loaded.preserveLegacy = true
-		} else {
-			loaded.legacy = leg
-		}
+		dir:                 archDir,
+		manifest:            diskArch.Manifest,
+		preserveArchiveMeta: diskArch.PreserveMeta,
+		catalog:             catalog,
+		legacy:              legacy,
+		preserveLegacy:      preserveLegacy,
 	}
 
 	worldRoot := filepath.Join(archDir, "world")
@@ -464,37 +357,9 @@ func loadArchiveFromDisk(dataDir, archDir, slug string, existingDB ArchiveManife
 		return nil
 	})
 
-	// Discover entry directories ONLY at exact bucket/<YYYY>/<date>_<id>/ depths (SCHEMA.md §6, R4-S7).
-	candidateDirs := DiscoverEntryDirs(archDir, &report.Warnings, &report.TempFilesCleaned)
-
-	// Parse all candidates using unified Case 1/2/3 parser and resolve duplicates (R4-S8).
-	byID := map[string][]entryCandidate{}
-	var orderedIDs []string
-	for _, entryDir := range candidateDirs {
-		manifestPath := filepath.Join(entryDir, "entry.json")
-		rawM, err := os.ReadFile(manifestPath)
-		if err != nil {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped unreadable entry %s: %v", entryDir, err))
-			continue
-		}
-		parsed := ParseEntryForIndex(rawM)
-		if parsed.Case == ParseCaseUnparseable {
-			_, _ = QuarantineFile(dataDir, manifestPath)
-			report.Warnings = append(report.Warnings, fmt.Sprintf("quarantined unparseable entry %s: %s", manifestPath, parsed.warnText()))
-			continue
-		}
-		if parsed.Case == ParseCaseNoIdentity {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("skipped entry lacking usable identity %s: %s", manifestPath, parsed.warnText()))
-			continue
-		}
-		if len(parsed.Warnings) > 0 {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("indexed read-only entry %s: %s", manifestPath, parsed.warnText()))
-		}
-		if _, seen := byID[parsed.Manifest.ID]; !seen {
-			orderedIDs = append(orderedIDs, parsed.Manifest.ID)
-		}
-		byID[parsed.Manifest.ID] = append(byID[parsed.Manifest.ID], entryCandidate{dir: entryDir, parsed: parsed, raw: rawM})
-	}
+	// Discover entry directories ONLY at exact bucket/<YYYY>/<date>_<id>/ depths (SCHEMA.md §6, R4-S7)
+	// and parse all candidates using unified Case 1/2/3 parser (R4-S8).
+	byID, orderedIDs := discoverAndParseEntryCandidates(dataDir, archDir, true, &report.Warnings, &report.TempFilesCleaned)
 
 	for _, eid := range orderedIDs {
 		winner := chooseWinningEntryCandidate(byID[eid], &report.Warnings)
@@ -544,24 +409,11 @@ func loadSingleEntry(dataDir, archDir, entryDir string, parsed ParsedEntry, rawM
 		}
 	}
 
-	var st EntryState
-	statePath := filepath.Join(entryDir, "entry.state.json")
-	if rawSt, err := os.ReadFile(statePath); err == nil {
-		parsedSt, stCase, stErr := ParseEntryStateForIndex(rawSt)
-		if stCase == ParseCaseUnparseable {
-			_, _ = QuarantineFile(dataDir, statePath)
-			if report != nil {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("quarantined unparseable entry.state.json %s: %v", statePath, stErr))
-			}
-		} else if stCase != ParseCaseValid {
-			if report != nil {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("undecodable entry.state.json %s (kept on disk): %v", statePath, stErr))
-			}
-			st = parsedSt
-		} else {
-			st = parsedSt
-		}
+	var warnPtr *[]string
+	if report != nil {
+		warnPtr = &report.Warnings
 	}
+	st := readEntryStateForIndex(dataDir, entryDir, warnPtr)
 	normalizeEntryState(&st, m.ID, m.Revision.Version, mSHA)
 
 	revs := []loadedRevision{}
@@ -681,12 +533,12 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 		if a.preserveArchiveMeta {
 			preserveArchMeta[aid] = true
 		}
-		if a.preserveArchiveCatalog {
+		if a.catalog.SkipArchive {
 			preserveArchCat[aid] = true
 		}
-		if len(a.preservePrivateCatalog) > 0 {
+		if len(a.catalog.SkipPrivate) > 0 {
 			preservePrivOwners[aid] = map[string]bool{}
-			for uname := range a.preservePrivateCatalog {
+			for uname := range a.catalog.SkipPrivate {
 				if uid := userIDs[uname]; uid != "" {
 					preservePrivOwners[aid][uid] = true
 				}
@@ -699,22 +551,13 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 			allEntryIDs[e.manifest.ID] = true
 			candidateArchives[e.manifest.ID] = append(candidateArchives[e.manifest.ID], aid)
 		}
-		var activeEntFiles []EntitiesFile
-		if !a.preserveArchiveCatalog {
-			activeEntFiles = append(activeEntFiles, a.archiveEnts)
-		}
-		for u, ef := range a.privateEnts {
-			if !a.preservePrivateCatalog[u] {
-				activeEntFiles = append(activeEntFiles, ef)
-			}
-		}
-		for _, ef := range activeEntFiles {
-			for _, ent := range ef.Entities {
+		for _, src := range a.catalog.Sources {
+			for _, ent := range src.File.Entities {
 				if ent.ID != "" {
 					validEntityIDs[ent.ID] = true
 				}
 			}
-			for _, ev := range ef.SharedEvents {
+			for _, ev := range src.File.SharedEvents {
 				if ev.ID != "" {
 					validEventIDs[ev.ID] = true
 				}
@@ -968,81 +811,13 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 			}
 		}
 
-		// Collect readable archive-wide and private entity/event files.
-		type entFileSpec struct {
-			file          EntitiesFile
-			forcePrivate  bool
-			ownerOverride string
-		}
-		var entFiles []entFileSpec
-		if !a.preserveArchiveCatalog {
-			entFiles = append(entFiles, entFileSpec{file: a.archiveEnts})
-		}
-		privNames := make([]string, 0, len(a.privateEnts))
-		for u := range a.privateEnts {
-			privNames = append(privNames, u)
-		}
-		sort.Strings(privNames)
-		for _, u := range privNames {
-			if a.preservePrivateCatalog[u] {
-				continue
-			}
-			entFiles = append(entFiles, entFileSpec{file: a.privateEnts[u], forcePrivate: true, ownerOverride: u})
-		}
-
-		type collectedEntity struct {
-			ent       EntityManifest
-			vis       string
-			ownerName *string
-		}
-		var collectedEnts []collectedEntity
-		seenEntityIDs := map[string]bool{}
-		seenExternalEntIDs := map[string]string{}
-		seenEventIDs := map[string]bool{}
-		seenEntityLinkIDs := map[string]bool{}
-		for _, ef := range entFiles {
-			for _, ent := range ef.file.Entities {
-				if seenEntityIDs[ent.ID] || ent.ID == "" {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped duplicate entity %s in %s", ent.ID, a.manifest.Slug))
-					continue
-				}
-				vis := ent.Visibility
-				if vis == "" {
-					vis = "archive"
-				}
-				ownerName := ent.OwnerUsername
-				if ef.forcePrivate {
-					vis = "private"
-					ownerName = &ef.ownerOverride
-				}
-				seenEntityIDs[ent.ID] = true
-				collectedEnts = append(collectedEnts, collectedEntity{ent: ent, vis: vis, ownerName: ownerName})
-			}
-		}
-		sort.Slice(collectedEnts, func(i, j int) bool {
-			return collectedEnts[i].ent.ID < collectedEnts[j].ent.ID
-		})
+		// Collect and normalize readable archive-wide and private entity/event files.
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		collectedEnts := collectNormalizedCatalogEntities(a.catalog.Sources, a.manifest.Slug, true, nowStr, &report.Warnings)
 		for _, item := range collectedEnts {
-			ent := item.ent
-			vis := item.vis
-			ownerName := item.ownerName
-			if ent.ExternalID != nil && *ent.ExternalID != "" {
-				var extKey string
-				if vis == "archive" {
-					extKey = "archive:" + *ent.ExternalID
-				} else {
-					extKey = "private:" + deref(ownerName) + ":" + *ent.ExternalID
-				}
-				if winnerID, dup := seenExternalEntIDs[extKey]; dup {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("nulled duplicate entity external_id %q on %s (kept on %s)", *ent.ExternalID, ent.ID, winnerID))
-					ent.ExternalID = nil
-				} else {
-					seenExternalEntIDs[extKey] = ent.ID
-				}
-			}
-			if ent.CreatedUTC == "" {
-				ent.CreatedUTC = time.Now().UTC().Format(time.RFC3339)
-			}
+			ent := item.Entity
+			vis := item.Visibility
+			ownerName := item.OwnerName
 			warnUnknownEntityValues(ent, vis, &report.Warnings)
 			if spErr := withSavepoint(ctx, tx, "sp_entity", func() error {
 				return insertEntityRow(ctx, tx, a.manifest.ID, ent, vis, ownerName, userIDs)
@@ -1061,86 +836,29 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 				})
 			}
 		}
-		for _, ef := range entFiles {
-			for _, el := range ef.file.EntityLinks {
-				if seenEntityLinkIDs[el.ID] || el.ID == "" {
-					continue
-				}
-				seenEntityLinkIDs[el.ID] = true
-				if !validEntityIDs[el.FromEntityID] || !validEntityIDs[el.ToEntityID] {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped dangling entity_link %s", el.ID))
-					continue
-				}
-				linkVis := "archive"
-				var linkOwnerUID *string
-				if ef.forcePrivate {
-					linkVis = "private"
-					if uid := userIDs[ef.ownerOverride]; uid != "" {
-						linkOwnerUID = &uid
-					}
-				}
-				if spErr := withSavepoint(ctx, tx, "sp_entity_link", func() error {
-					_, e := tx.ExecContext(ctx,
-						`INSERT INTO entity_links (id, archive_id, from_entity_id, to_entity_id, relation, start_date, end_date, notes, visibility, owner_user_id)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-						el.ID, a.manifest.ID, el.FromEntityID, el.ToEntityID, el.Relation, el.StartDate, el.EndDate, el.Notes, linkVis, linkOwnerUID,
-					)
-					return e
-				}); spErr != nil {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped entity_link %s: %v", el.ID, spErr))
-				}
+		insertCatalogEntityLinksTx(ctx, tx, a.manifest.ID, a.catalog.Sources, validEntityIDs, userIDs, true, &report.Warnings)
+		insertCatalogSameAsTx(ctx, tx, a.catalog.Sources, validEntityIDs, true, &report.Warnings)
+		collectedEvs := collectNormalizedCatalogEvents(a.catalog.Sources, a.manifest.Slug, true, &report.Warnings)
+		for _, item := range collectedEvs {
+			ev := item.Event
+			vis := item.Visibility
+			ownerName := item.OwnerName
+			warnUnknownSharedEventValues(ev, vis, &report.Warnings)
+			if spErr := withSavepoint(ctx, tx, "sp_event", func() error {
+				return insertSharedEventRow(ctx, tx, a.manifest.ID, ev, vis, ownerName, userIDs)
+			}); spErr != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("skipped shared_event %s: %v", ev.ID, spErr))
+				continue
 			}
-			for _, sa := range ef.file.SameAs {
-				if !validEntityIDs[sa.EntityID] || !validEntityIDs[sa.SameAsEntityID] || sa.EntityID == sa.SameAsEntityID {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped dangling entity_same_as (%s, %s)", sa.EntityID, sa.SameAsEntityID))
+			report.SharedEvents++
+			for _, ln := range ev.Links {
+				if ValidateSuiteRef(ln.Ref) != nil {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped invalid shared event link ref %q on %s", ln.Ref, ev.ID))
 					continue
 				}
-				e1, e2 := sa.EntityID, sa.SameAsEntityID
-				if e1 > e2 {
-					e1, e2 = e2, e1
-				}
-				if spErr := withSavepoint(ctx, tx, "sp_same_as", func() error {
-					_, e := tx.ExecContext(ctx,
-						`INSERT OR IGNORE INTO entity_same_as (entity_id, same_as_entity_id) VALUES (?, ?)`,
-						e1, e2,
-					)
-					return e
-				}); spErr != nil {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped entity_same_as (%s, %s): %v", e1, e2, spErr))
-				}
-			}
-			for _, ev := range ef.file.SharedEvents {
-				if seenEventIDs[ev.ID] || ev.ID == "" {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped duplicate shared_event %s in %s", ev.ID, a.manifest.Slug))
-					continue
-				}
-				seenEventIDs[ev.ID] = true
-				vis := ev.Visibility
-				if vis == "" {
-					vis = "archive"
-				}
-				ownerName := ev.OwnerUsername
-				if ef.forcePrivate {
-					vis = "private"
-					ownerName = &ef.ownerOverride
-				}
-				warnUnknownSharedEventValues(ev, vis, &report.Warnings)
-				if spErr := withSavepoint(ctx, tx, "sp_event", func() error {
-					return insertSharedEventRow(ctx, tx, a.manifest.ID, ev, vis, ownerName, userIDs)
-				}); spErr != nil {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("skipped shared_event %s: %v", ev.ID, spErr))
-					continue
-				}
-				report.SharedEvents++
-				for _, ln := range ev.Links {
-					if ValidateSuiteRef(ln.Ref) != nil {
-						report.Warnings = append(report.Warnings, fmt.Sprintf("skipped invalid shared event link ref %q on %s", ln.Ref, ev.ID))
-						continue
-					}
-					_ = withSavepoint(ctx, tx, "sp_ev_rlink", func() error {
-						return insertRecordLink(ctx, tx, a.manifest.ID, nil, nil, &ev.ID, ln, ev.CreatedByUsername, a.manifest.CreatedUTC, userIDs)
-					})
-				}
+				_ = withSavepoint(ctx, tx, "sp_ev_rlink", func() error {
+					return insertRecordLink(ctx, tx, a.manifest.ID, nil, nil, &ev.ID, ln, ev.CreatedByUsername, a.manifest.CreatedUTC, userIDs)
+				})
 			}
 		}
 
@@ -1244,15 +962,12 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 			}
 			m := le.manifest
 			ownerUID := userIDs[m.OwnerUsername]
-			if m.ExternalID != nil && *m.ExternalID != "" && le.state.DeletedUTC == nil {
-				extKey := ownerUID + ":" + *m.ExternalID
-				if winnerID, dup := seenExternalEntryIDs[extKey]; dup {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("nulled duplicate entry external_id %q on %s (kept on %s)", *m.ExternalID, m.ID, winnerID))
-					m.ExternalID = nil
-				} else {
-					seenExternalEntryIDs[extKey] = m.ID
-				}
+			rawExt := m.ExternalID
+			resolvedExt, winID := resolveEntryExternalID(seenExternalEntryIDs, ownerUID, m.ID, rawExt, le.state.DeletedUTC != nil)
+			if winID != "" && rawExt != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("nulled duplicate entry external_id %q on %s (kept on %s)", *rawExt, m.ID, winID))
 			}
+			m.ExternalID = resolvedExt
 			actorUID := userIDs[m.Revision.CreatedByUsername]
 			if actorUID == "" {
 				actorUID = ownerUID
@@ -1335,18 +1050,21 @@ func ensureUsersForReindex(ctx context.Context, tx *sql.Tx, archives []loadedArc
 		for _, m := range a.manifest.Members {
 			add(m.Username)
 		}
-		for _, ef := range append([]EntitiesFile{a.archiveEnts}, mapValues(a.privateEnts)...) {
-			for _, ent := range ef.Entities {
+		for _, src := range a.catalog.Sources {
+			if src.ForcePrivate && src.OwnerOverride != "" {
+				add(src.OwnerOverride)
+			}
+			for _, ent := range src.File.Entities {
 				addPtr(ent.OwnerUsername)
 				addPtr(ent.LinkedUsername)
 				addPtr(ent.CreatedByUsername)
 			}
-			for _, ev := range ef.SharedEvents {
+			for _, ev := range src.File.SharedEvents {
 				addPtr(ev.OwnerUsername)
 				addPtr(ev.CreatedByUsername)
 			}
 		}
-		for u := range a.privateEnts {
+		for u := range a.catalog.SkipPrivate {
 			add(u)
 		}
 		for _, lc := range a.legacy.Configs {
@@ -1625,12 +1343,4 @@ func deref(s *string) string {
 		return ""
 	}
 	return *s
-}
-
-func mapValues[K comparable, V any](m map[K]V) []V {
-	out := make([]V, 0, len(m))
-	for _, v := range m {
-		out = append(out, v)
-	}
-	return out
 }
