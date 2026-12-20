@@ -1,7 +1,7 @@
 {
   "id": "chronicle",
   "name": "Chronicle",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api": 1,
   "entry": "index.html",
   "description": "A Sunday broadsheet newspaper for your archive. Lead stories above the fold, The Daily Wire from the world that day, multi-column archived editions, and a full-sheet article reader.",
