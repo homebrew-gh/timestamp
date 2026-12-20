@@ -47,7 +47,7 @@ html[data-mode="dark"] {
 
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html, body { height: 100%; margin: 0; }
+html, body { height: 100%; margin: 0; overscroll-behavior-x: none; }
 body {
   font-family: var(--font-body);
   background: var(--bg);
@@ -154,6 +154,7 @@ button { cursor: pointer; }
   min-height: 0; min-width: 0; outline: none;
   display: flex; align-items: center; justify-content: center;
   padding: 16px 46px 14px 28px;
+  overscroll-behavior-x: none;
 }
 .book-frame {
   position: relative;
@@ -239,20 +240,23 @@ button { cursor: pointer; }
   grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1fr);
   background: var(--paper);
   border-radius: 4px;
-  overflow: hidden;
-  perspective: 2400px;
+  overflow: visible;
+  perspective: 2200px;
+  perspective-origin: 50% 48%;
 }
 .page {
   position: relative; min-width: 0; min-height: 0;
-  overflow-y: auto; scrollbar-width: thin;
+  overflow-y: auto; overscroll-behavior-x: none; scrollbar-width: thin;
   padding: 24px 32px 22px;
   background: var(--paper);
   display: flex; flex-direction: column;
 }
 .page-left {
+  border-radius: 4px 0 0 4px;
   background: linear-gradient(to right, var(--paper-alt) 0%, var(--paper) 6%, var(--paper) 91%, color-mix(in srgb, var(--text) 5%, var(--paper)) 100%);
 }
 .page-right {
+  border-radius: 0 4px 4px 0;
   background: linear-gradient(to left, var(--paper-alt) 0%, var(--paper) 6%, var(--paper) 91%, color-mix(in srgb, var(--text) 5%, var(--paper)) 100%);
 }
 .spine {
@@ -267,51 +271,154 @@ button { cursor: pointer; }
 
 /* Interactive bottom page-corner peel */
 .corner {
-  position: absolute; bottom: 0; width: 42px; height: 42px; z-index: 7;
+  position: absolute; bottom: 0; width: 46px; height: 46px; z-index: 7;
   border: 0; background: transparent; padding: 0;
-  transition: opacity .15s;
+  transition: opacity .18s ease, transform .2s ease;
 }
 .corner-prev {
-  left: 0;
-  background: linear-gradient(45deg, color-mix(in srgb, var(--text) 11%, var(--paper-alt)) 0 46%, transparent 50%);
+  left: 0; border-radius: 0 0 0 4px;
+  transform-origin: bottom left;
+  background: linear-gradient(45deg, color-mix(in srgb, var(--text) 14%, var(--paper-alt)) 0 44%, color-mix(in srgb, var(--text) 22%, transparent) 46%, transparent 50%);
   opacity: .55;
 }
 .corner-next {
-  right: 0;
-  background: linear-gradient(-45deg, color-mix(in srgb, var(--text) 11%, var(--paper-alt)) 0 46%, transparent 50%);
+  right: 0; border-radius: 0 0 4px 0;
+  transform-origin: bottom right;
+  background: linear-gradient(-45deg, color-mix(in srgb, var(--text) 14%, var(--paper-alt)) 0 44%, color-mix(in srgb, var(--text) 22%, transparent) 46%, transparent 50%);
   opacity: .55;
 }
-.corner:hover:not(:disabled) { opacity: 1; }
+.corner:hover:not(:disabled) { opacity: 1; transform: scale(1.22); }
 .corner:disabled { opacity: 0; pointer-events: none; }
 
-/* 3D Page-turn leaf */
-.flip-leaf {
-  position: absolute; top: 0; bottom: 0; width: calc(50% - 8px); z-index: 8;
-  pointer-events: none; opacity: 0;
-  background: linear-gradient(to right, color-mix(in srgb, var(--text) 10%, var(--paper)), var(--paper) 18%, var(--paper-alt) 100%);
-  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.22);
-  backface-visibility: hidden; -webkit-backface-visibility: hidden;
+/* Two-sided 3D page-turn sheet + sweeping cast shadow */
+.flip-shadow {
+  display: none;
+  position: absolute; inset: 0; z-index: 6; pointer-events: none;
+  border-radius: 4px; overflow: hidden;
+}
+.flip-shadow::before, .flip-shadow::after {
+  content: ""; position: absolute; top: 0; bottom: 0; width: 50%;
+  opacity: 0; pointer-events: none;
+}
+.flip-shadow::before {
+  left: 0;
+  background: linear-gradient(to left, rgba(22, 14, 6, 0.34), rgba(22, 14, 6, 0.14) 22%, transparent 62%);
+}
+.flip-shadow::after {
+  right: 0;
+  background: linear-gradient(to right, rgba(22, 14, 6, 0.34), rgba(22, 14, 6, 0.14) 22%, transparent 62%);
+}
+.flip-shadow.turn-next, .flip-shadow.turn-prev { display: block; }
+.flip-shadow.turn-next::after { animation: shadowReveal .78s cubic-bezier(.38, .08, .22, 1) forwards; }
+.flip-shadow.turn-next::before { animation: shadowLand .78s cubic-bezier(.38, .08, .22, 1) forwards; }
+.flip-shadow.turn-prev::before { animation: shadowReveal .78s cubic-bezier(.38, .08, .22, 1) forwards; }
+.flip-shadow.turn-prev::after { animation: shadowLand .78s cubic-bezier(.38, .08, .22, 1) forwards; }
+
+.flip-sheet {
+  display: none;
+  position: absolute; top: 0; bottom: 0; width: 50%; z-index: 8;
+  pointer-events: none;
   transform-style: preserve-3d;
+  will-change: transform;
 }
-.flip-leaf.turn-next {
-  left: calc(50% + 8px); transform-origin: left center;
-  animation: flipNext .46s cubic-bezier(.42, .05, .36, 1) forwards;
+.flip-sheet.turn-next {
+  display: block;
+  left: 50%; transform-origin: left center;
+  animation: sheetTurnNext .78s cubic-bezier(.38, .08, .22, 1) forwards;
 }
-.flip-leaf.turn-prev {
+.flip-sheet.turn-prev {
+  display: block;
   left: 0; transform-origin: right center;
-  background: linear-gradient(to left, color-mix(in srgb, var(--text) 10%, var(--paper)), var(--paper) 18%, var(--paper-alt) 100%);
-  box-shadow: 12px 0 32px rgba(0, 0, 0, 0.22);
-  animation: flipPrev .46s cubic-bezier(.42, .05, .36, 1) forwards;
+  animation: sheetTurnPrev .78s cubic-bezier(.38, .08, .22, 1) forwards;
 }
-@keyframes flipNext {
-  0% { opacity: .94; transform: rotateY(0deg); }
-  50% { opacity: .98; transform: rotateY(-92deg); filter: brightness(.88); }
-  100% { opacity: 0; transform: rotateY(-180deg); filter: brightness(.78); }
+
+.flip-face {
+  position: absolute; top: 0; bottom: 0;
+  overflow: hidden;
+  backface-visibility: hidden; -webkit-backface-visibility: hidden;
+  background: var(--paper);
 }
-@keyframes flipPrev {
-  0% { opacity: .94; transform: rotateY(0deg); }
-  50% { opacity: .98; transform: rotateY(92deg); filter: brightness(.88); }
-  100% { opacity: 0; transform: rotateY(180deg); filter: brightness(.78); }
+.flip-face::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 2;
+  opacity: 0;
+}
+.flip-inner {
+  padding: 24px 32px 22px;
+  min-height: 100%;
+  display: flex; flex-direction: column;
+}
+.flip-back { transform: rotateY(180deg); }
+
+/* Next turn: sheet hinges at spine (left: 50%), faces occupy 8px..100% */
+.flip-sheet.turn-next .flip-face { left: 8px; right: 0; }
+.flip-sheet.turn-next .flip-front {
+  border-radius: 0 4px 4px 0;
+  background: linear-gradient(to left, var(--paper-alt) 0%, var(--paper) 6%, var(--paper) 91%, color-mix(in srgb, var(--text) 5%, var(--paper)) 100%);
+  box-shadow: 10px 0 26px rgba(24, 15, 7, 0.18), inset 1px 0 0 var(--rule);
+}
+.flip-sheet.turn-next .flip-back {
+  border-radius: 4px 0 0 4px;
+  background: linear-gradient(to right, var(--paper-alt) 0%, var(--paper) 6%, var(--paper) 91%, color-mix(in srgb, var(--text) 5%, var(--paper)) 100%);
+  box-shadow: -10px 0 26px rgba(24, 15, 7, 0.18), inset -1px 0 0 var(--rule);
+}
+.flip-sheet.turn-next .flip-front::after {
+  background: linear-gradient(to left, rgba(20, 12, 5, 0.32), rgba(20, 12, 5, 0.12) 48%, rgba(20, 12, 5, 0.04) 100%);
+  animation: shadeOut .78s cubic-bezier(.38, .08, .22, 1) forwards;
+}
+.flip-sheet.turn-next .flip-back::after {
+  background: linear-gradient(to right, rgba(20, 12, 5, 0.30), rgba(20, 12, 5, 0.12) 48%, rgba(20, 12, 5, 0.04) 100%);
+  animation: shadeIn .78s cubic-bezier(.38, .08, .22, 1) forwards;
+}
+
+/* Prev turn: sheet hinges at spine (right edge of left: 0..50%), faces occupy 0..calc(100% - 8px) */
+.flip-sheet.turn-prev .flip-face { left: 0; right: 8px; }
+.flip-sheet.turn-prev .flip-front {
+  border-radius: 4px 0 0 4px;
+  background: linear-gradient(to right, var(--paper-alt) 0%, var(--paper) 6%, var(--paper) 91%, color-mix(in srgb, var(--text) 5%, var(--paper)) 100%);
+  box-shadow: -10px 0 26px rgba(24, 15, 7, 0.18), inset -1px 0 0 var(--rule);
+}
+.flip-sheet.turn-prev .flip-back {
+  border-radius: 0 4px 4px 0;
+  background: linear-gradient(to left, var(--paper-alt) 0%, var(--paper) 6%, var(--paper) 91%, color-mix(in srgb, var(--text) 5%, var(--paper)) 100%);
+  box-shadow: 10px 0 26px rgba(24, 15, 7, 0.18), inset 1px 0 0 var(--rule);
+}
+.flip-sheet.turn-prev .flip-front::after {
+  background: linear-gradient(to right, rgba(20, 12, 5, 0.32), rgba(20, 12, 5, 0.12) 48%, rgba(20, 12, 5, 0.04) 100%);
+  animation: shadeOut .78s cubic-bezier(.38, .08, .22, 1) forwards;
+}
+.flip-sheet.turn-prev .flip-back::after {
+  background: linear-gradient(to left, rgba(20, 12, 5, 0.30), rgba(20, 12, 5, 0.12) 48%, rgba(20, 12, 5, 0.04) 100%);
+  animation: shadeIn .78s cubic-bezier(.38, .08, .22, 1) forwards;
+}
+
+@keyframes sheetTurnNext {
+  0%   { transform: rotateY(0deg); }
+  100% { transform: rotateY(-180deg); }
+}
+@keyframes sheetTurnPrev {
+  0%   { transform: rotateY(0deg); }
+  100% { transform: rotateY(180deg); }
+}
+@keyframes shadeOut {
+  0%   { opacity: 0; }
+  48%  { opacity: .95; }
+  100% { opacity: 1; }
+}
+@keyframes shadeIn {
+  0%   { opacity: 1; }
+  52%  { opacity: .9; }
+  100% { opacity: 0; }
+}
+@keyframes shadowReveal {
+  0%   { opacity: .85; }
+  45%  { opacity: .52; }
+  100% { opacity: 0; }
+}
+@keyframes shadowLand {
+  0%   { opacity: 0; }
+  48%  { opacity: .12; }
+  74%  { opacity: .82; }
+  100% { opacity: 0; }
 }
 
 /* ---------- Running Headers & Typography ---------- */
@@ -602,7 +709,7 @@ button { cursor: pointer; }
   .book-stage { padding: 10px 10px 14px; align-items: stretch; }
   .book-frame { height: auto; width: 100%; }
   .book-cover { padding: 8px; }
-  .edge, .edge-tabs, .ribbon, .spine, .corner, .flip-leaf { display: none; }
+  .edge, .edge-tabs, .ribbon, .spine, .corner, .flip-sheet, .flip-shadow { display: none; }
   .spread { grid-template-columns: minmax(0, 1fr); overflow: visible; }
   .page { padding: 20px 18px; overflow: visible; }
   .page-left { background: var(--paper); border-bottom: 1px solid var(--rule-strong); }
@@ -613,6 +720,6 @@ button { cursor: pointer; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .flip-leaf { display: none !important; }
-  .ribbon, .edge-tab { transition: none !important; }
+  .flip-sheet, .flip-shadow { display: none !important; }
+  .ribbon, .edge-tab, .corner { transition: none !important; }
 }

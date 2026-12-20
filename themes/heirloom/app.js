@@ -107,17 +107,51 @@ let tocMode = "chapters";  // "chapters" | "people"
 let loadToken = 0;
 let spreadToken = 0;
 let flipping = false;
+let activeFlip = null;
 let spreadURLs = [];
 let archTitle = "Family Journal";
 let loadError = null;
 
-function revokeSpreadURLs() {
-  while (spreadURLs.length) URL.revokeObjectURL(spreadURLs.pop());
+function revokeURLs(list) {
+  while (list.length) URL.revokeObjectURL(list.pop());
 }
-function trackURL(blob) {
+function revokeSpreadURLs() {
+  revokeURLs(spreadURLs);
+}
+function trackURL(blob, bucket) {
   const u = URL.createObjectURL(blob);
-  spreadURLs.push(u);
+  (bucket || spreadURLs).push(u);
   return u;
+}
+function swapChildren(target, source) {
+  clear(target);
+  while (source.firstChild) target.appendChild(source.firstChild);
+}
+function cloneIntoFace(faceEl, sourceEl, scrollTop) {
+  clear(faceEl);
+  const inner = el("div", "flip-inner");
+  for (const child of sourceEl.childNodes) {
+    inner.appendChild(child.cloneNode(true));
+  }
+  if (scrollTop) inner.style.transform = `translateY(-${Math.round(scrollTop)}px)`;
+  faceEl.appendChild(inner);
+}
+function finishActiveFlip(applyPending) {
+  const flip = activeFlip;
+  if (!flip) return;
+  activeFlip = null;
+  clearTimeout(flip.timer);
+  flip.sheet.removeEventListener("animationend", flip.onEnd);
+  flip.sheet.classList.remove("turn-next", "turn-prev");
+  flip.shadow.classList.remove("turn-next", "turn-prev");
+  clear(flip.front);
+  clear(flip.back);
+  if (applyPending && flip.pendingTarget && flip.pendingSource) {
+    flip.pendingTarget.scrollTop = 0;
+    swapChildren(flip.pendingTarget, flip.pendingSource);
+  }
+  revokeURLs(flip.staleURLs);
+  flipping = false;
 }
 function personOf(id) { return peopleById.get(id) || null; }
 function personName(id) { const p = personOf(id); return p ? (p.short_name || p.name) : null; }
@@ -289,9 +323,7 @@ function setFilters(nextF) {
 }
 
 // ---------- Spread 0: Title Page & Table of Contents ----------
-function renderTOCSpread() {
-  const left = $("page-left");
-  const right = $("page-right");
+function populateTOCSpread(left, right) {
   clear(left); clear(right);
 
   // Left page: Title Page & Bookplate
@@ -359,10 +391,10 @@ function renderTOCSpread() {
 
   const toggle = el("div", "toc-tabs");
   toggle.setAttribute("role", "tablist");
-  const chBtn = btn("Chapters", "", () => { tocMode = "chapters"; renderTOCSpread(); });
+  const chBtn = btn("Chapters", "", () => { tocMode = "chapters"; if (spread === 0) renderCurrentSpread(); });
   chBtn.setAttribute("role", "tab");
   chBtn.setAttribute("aria-selected", String(tocMode === "chapters"));
-  const ppBtn = btn("People Index", "", () => { tocMode = "people"; renderTOCSpread(); });
+  const ppBtn = btn("People Index", "", () => { tocMode = "people"; if (spread === 0) renderCurrentSpread(); });
   ppBtn.setAttribute("role", "tab");
   ppBtn.setAttribute("aria-selected", String(tocMode === "people"));
   toggle.appendChild(chBtn);
@@ -431,7 +463,7 @@ function renderTOCSpread() {
       if (!expanded && ch.indices.length > perChapterCap) {
         sec.appendChild(btn(`Show all ${ch.indices.length} pages in ${ch.label}`, "toc-more", () => {
           expandedChapters.add(ch.key);
-          renderTOCSpread();
+          if (spread === 0) renderCurrentSpread();
         }));
       }
       right.appendChild(sec);
@@ -441,13 +473,10 @@ function renderTOCSpread() {
 }
 
 // ---------- Spread 1..N: Memory + Context ----------
-async function renderMemorySpread(sp) {
-  const token = ++spreadToken;
+async function populateMemorySpread(sp, left, right, token, urlBucket, onAsyncUpdate) {
   const summary = entries[sp - 1];
-  const left = $("page-left");
-  const right = $("page-right");
   clear(left); clear(right);
-  if (!summary) return renderTOCSpread();
+  if (!summary) return populateTOCSpread(left, right);
 
   const ch = chapterForSpread(sp);
   // Left page running head
@@ -486,6 +515,7 @@ async function renderMemorySpread(sp) {
     if (token !== spreadToken) return;
     clear(ctxSlot);
     ctxSlot.appendChild(el("p", "muted-note", err.code === "not_found" ? "This page is no longer available." : "Could not load details: " + err.message));
+    if (onAsyncUpdate) onAsyncUpdate();
     return;
   }
   if (token !== spreadToken) return;
@@ -501,8 +531,16 @@ async function renderMemorySpread(sp) {
       mat.appendChild(img);
       contentSlot.appendChild(mat);
       const p = m.has_thumb ? call("media", { mediaId: m.id, kind: "thumb", size: 1080 }) : call("media", { mediaId: m.id, kind: "original" });
-      p.then((b) => { if (token === spreadToken) img.src = trackURL(b); })
-        .catch(() => { if (token === spreadToken) mat.replaceWith(el("p", "muted-note", "This photograph couldn't be displayed here.")); });
+      p.then((b) => {
+          if (token !== spreadToken) return;
+          img.src = trackURL(b, urlBucket);
+          if (onAsyncUpdate) onAsyncUpdate();
+        })
+        .catch(() => {
+          if (token !== spreadToken) return;
+          mat.replaceWith(el("p", "muted-note", "This photograph couldn't be displayed here."));
+          if (onAsyncUpdate) onAsyncUpdate();
+        });
     } else if (m.kind === "audio" || m.kind === "video") {
       const box = el("div", "media-block");
       const player = el(m.kind);
@@ -511,7 +549,7 @@ async function renderMemorySpread(sp) {
       contentSlot.appendChild(box);
       call("media", { mediaId: m.id, kind: "proxy" })
         .catch(() => call("media", { mediaId: m.id, kind: "original" }))
-        .then((b) => { if (token === spreadToken) player.src = trackURL(b); })
+        .then((b) => { if (token === spreadToken) player.src = trackURL(b, urlBucket); })
         .catch(() => { if (token === spreadToken) player.replaceWith(el("p", "muted-note", "This recording couldn't be played here.")); });
       const tr = m.transcript || {};
       if (tr.status === "ready") karaoke(player, m, box, tr.text, token);
@@ -614,6 +652,7 @@ async function renderMemorySpread(sp) {
   acts.appendChild(btn("Reader", "ghost-btn", () => call("open_reader", { entryId: ent.id }).catch(() => {})));
   if (ent.can && ent.can.delete) acts.appendChild(btn("Delete", "ink-btn danger", () => doAction({ kind: "delete", entryId: ent.id })));
   right.insertBefore(acts, right.lastElementChild);
+  if (onAsyncUpdate) onAsyncUpdate();
 }
 
 async function karaoke(player, m, wrap, fallbackText, token) {
@@ -643,25 +682,36 @@ async function karaoke(player, m, wrap, fallbackText, token) {
   player.addEventListener("seeked", paint);
 }
 
+function populateSpreadInto(sp, leftEl, rightEl, token, urlBucket, onAsyncUpdate) {
+  if (sp <= 0 || !entries[sp - 1]) {
+    populateTOCSpread(leftEl, rightEl);
+    return;
+  }
+  populateMemorySpread(sp, leftEl, rightEl, token, urlBucket, onAsyncUpdate);
+}
+
 function renderCurrentSpread() {
-  spreadToken++;
+  finishActiveFlip(false);
+  const token = ++spreadToken;
   revokeSpreadURLs();
   for (const m of document.querySelectorAll("audio, video")) m.pause();
-  $("page-left").scrollTop = 0;
-  $("page-right").scrollTop = 0;
+  const left = $("page-left");
+  const right = $("page-right");
+  left.scrollTop = 0;
+  right.scrollTop = 0;
   if (spread <= 0 || !entries[spread - 1]) {
     spread = 0;
-    renderTOCSpread();
+    populateTOCSpread(left, right);
   } else {
     lastMemorySpread = spread;
     const e = entries[spread - 1];
     if (e && prefs.lastId !== e.id) { prefs.lastId = e.id; savePrefs(); }
-    renderMemorySpread(spread);
+    populateMemorySpread(spread, left, right, token, spreadURLs, null);
   }
   updateChrome();
 }
 
-// ---------- 3D page turn ----------
+// ---------- Two-sided 3D page turn ----------
 function turnTo(nextSpread) {
   const clamped = Math.max(0, Math.min(entries.length, Math.round(nextSpread)));
   if (clamped === spread || flipping) return;
@@ -671,19 +721,82 @@ function turnTo(nextSpread) {
     renderCurrentSpread();
     return;
   }
+
+  const left = $("page-left");
+  const right = $("page-right");
+  const sheet = $("flip-sheet");
+  const shadow = $("flip-shadow");
+  const front = $("flip-front");
+  const back = $("flip-back");
+
+  for (const m of document.querySelectorAll("audio, video")) m.pause();
+
+  // Keep outgoing page media alive until the flip settles so #flip-front never blinks blank.
+  const staleURLs = spreadURLs;
+  const nextURLs = [];
+  spreadURLs = nextURLs;
+
+  // Snapshot the outgoing page face before mutating the live spread.
+  if (dir === "next") cloneIntoFace(front, right, right.scrollTop);
+  else cloneIntoFace(front, left, left.scrollTop);
+
+  // Build the incoming spread in detached staging containers.
+  const stagedLeft = document.createElement("div");
+  const stagedRight = document.createElement("div");
+  const token = ++spreadToken;
+
+  spread = clamped;
+  if (spread > 0) {
+    lastMemorySpread = spread;
+    const e = entries[spread - 1];
+    if (e && prefs.lastId !== e.id) { prefs.lastId = e.id; savePrefs(); }
+  }
+
+  const backSource = dir === "next" ? stagedLeft : stagedRight;
+  const flip = {
+    dir,
+    sheet,
+    shadow,
+    front,
+    back,
+    staleURLs,
+    pendingTarget: dir === "next" ? left : right,
+    pendingSource: backSource,
+    timer: 0,
+    onEnd: null,
+  };
+  const syncBackFace = () => {
+    if (activeFlip === flip) cloneIntoFace(back, backSource, 0);
+  };
+
+  populateSpreadInto(spread, stagedLeft, stagedRight, token, nextURLs, syncBackFace);
+
+  // Immediately reveal the opposite half of the new spread underneath the lifting sheet.
+  if (dir === "next") {
+    right.scrollTop = 0;
+    swapChildren(right, stagedRight);
+    cloneIntoFace(back, stagedLeft, 0);
+  } else {
+    left.scrollTop = 0;
+    swapChildren(left, stagedLeft);
+    cloneIntoFace(back, stagedRight, 0);
+  }
+
+  updateChrome();
+
   flipping = true;
-  const leaf = $("flip-leaf");
-  leaf.classList.remove("turn-next", "turn-prev");
-  void leaf.offsetWidth;
-  leaf.classList.add(dir === "next" ? "turn-next" : "turn-prev");
-  setTimeout(() => {
-    spread = clamped;
-    renderCurrentSpread();
-  }, 190);
-  setTimeout(() => {
-    leaf.classList.remove("turn-next", "turn-prev");
-    flipping = false;
-  }, 480);
+  activeFlip = flip;
+  const cls = dir === "next" ? "turn-next" : "turn-prev";
+  sheet.classList.remove("turn-next", "turn-prev");
+  shadow.classList.remove("turn-next", "turn-prev");
+  void sheet.offsetWidth;
+  flip.onEnd = (ev) => {
+    if (ev.target === sheet) finishActiveFlip(true);
+  };
+  sheet.addEventListener("animationend", flip.onEnd);
+  flip.timer = setTimeout(() => finishActiveFlip(true), 860);
+  sheet.classList.add(cls);
+  shadow.classList.add(cls);
 }
 
 function flipRandom() {
@@ -744,6 +857,52 @@ document.addEventListener("keydown", (ev) => {
   else return;
   ev.preventDefault();
 });
+
+// Two-finger horizontal trackpad swipe turns one page per flick with inertia cooldown.
+let wheelAcc = 0;
+let lastWheelAt = 0;
+let wheelLockUntil = 0;
+$("book-stage").addEventListener("wheel", (ev) => {
+  if (window.innerWidth <= 820 || ev.ctrlKey) return;
+  const ax = Math.abs(ev.deltaX);
+  const ay = Math.abs(ev.deltaY);
+  if (ax <= ay * 1.25 || ax < 2) return;
+  ev.preventDefault();
+  const now = performance.now();
+  if (now < wheelLockUntil || flipping) return;
+  if (now - lastWheelAt > 180) wheelAcc = 0;
+  lastWheelAt = now;
+  wheelAcc += ev.deltaX;
+  if (Math.abs(wheelAcc) >= 42) {
+    const dir = wheelAcc > 0 ? 1 : -1;
+    wheelAcc = 0;
+    wheelLockUntil = now + 920;
+    turnTo(spread + dir);
+  }
+}, { passive: false });
+
+// Horizontal touch swipe turns pages on touchscreens.
+let touchStartX = null;
+let touchStartY = null;
+$("spread").addEventListener("touchstart", (ev) => {
+  if (ev.touches.length !== 1) { touchStartX = null; return; }
+  const t = ev.target;
+  if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLMediaElement) {
+    touchStartX = null;
+    return;
+  }
+  touchStartX = ev.touches[0].clientX;
+  touchStartY = ev.touches[0].clientY;
+}, { passive: true });
+$("spread").addEventListener("touchend", (ev) => {
+  if (touchStartX === null || !ev.changedTouches.length) return;
+  const dx = ev.changedTouches[0].clientX - touchStartX;
+  const dy = ev.changedTouches[0].clientY - touchStartY;
+  touchStartX = null; touchStartY = null;
+  if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+    turnTo(spread + (dx < 0 ? 1 : -1));
+  }
+}, { passive: true });
 
 on("changed", (m) => {
   if (session && m.archive && m.archive !== session.current_archive) return;
