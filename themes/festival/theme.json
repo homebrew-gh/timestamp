@@ -1,10 +1,10 @@
 {
   "id": "festival",
   "name": "Festival",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api": 1,
   "entry": "index.html",
-  "description": "A sunlit panoramic hot-air balloon festival. Glide smoothly across a bright cerulean sky of volumetric hand-shaded ripstop-nylon balloons, drifting cumulus clouds, parallax mountain ridges, golden hour light, and a glowing Night Glow mode.",
+  "description": "A vertical hot-air balloon festival. Lift off from the sunlit Launch Meadow at the present and climb upward through cumulus clouds, golden stratosphere, and starry Night Glow as you travel back through time, steered by a brass altimeter and burner throttle.",
   "tokens": {
     "mode": "light",
     "color.bg": "#d6ecfc",

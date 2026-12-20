@@ -50,6 +50,7 @@
   --brass-soft: rgba(168, 123, 50, 0.24);
   --airmail-bg: #eef4fb;
   --airmail-border: #c3d3e6;
+  --burner-ambient: 0.08;
 }
 
 html[data-sky="golden"] {
@@ -131,7 +132,7 @@ html, body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  overscroll-behavior-x: none;
+  overscroll-behavior: none;
   background: var(--bg);
   color: var(--text);
   font-family: var(--font-body);
@@ -376,10 +377,11 @@ html[data-sky="nightglow"] .hud-launch-btn {
 /* ---------- People & Active Filter Drawers ---------- */
 .hud-drawer[hidden],
 .active-filters[hidden],
-.glide-arrow[hidden],
+.load-ceiling-btn[hidden],
+.alt-earlier-btn[hidden],
+.altimeter-rail[hidden],
 .surf-hint[hidden],
-.sky-empty[hidden],
-.sky-scrubber[hidden] {
+.sky-empty[hidden] {
   display: none !important;
 }
 
@@ -462,16 +464,26 @@ html[data-sky="nightglow"] .hud-launch-btn {
 
 .filter-pill button:hover { color: var(--accent); }
 
-/* ---------- Panoramic Sky Stage ---------- */
-.sky-stage {
+/* ---------- Vertical Altitude Sky Body ---------- */
+.sky-body {
   position: relative;
   z-index: 5;
   flex: 1 1 auto;
   min-height: 0;
   width: 100%;
+  display: flex;
+  overflow: hidden;
+}
+
+.sky-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
   overflow: hidden;
   cursor: grab;
-  touch-action: pan-y;
+  touch-action: none;
   user-select: none;
   -webkit-user-select: none;
   outline: none;
@@ -481,44 +493,49 @@ html[data-sky="nightglow"] .hud-launch-btn {
   cursor: grabbing;
 }
 
-.era-markers {
+.era-bands {
   position: absolute;
   inset: 0;
   pointer-events: none;
   z-index: 2;
+  overflow: hidden;
+}
+
+.era-band {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 20px 0 14px;
+  transform: translate3d(0, -100px, 0);
   will-change: transform;
 }
 
-.era-marker {
-  position: absolute;
-  top: 8px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  transform: translateX(-50%);
+.era-band::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background: linear-gradient(90deg, var(--era-line), transparent 72%);
 }
 
-.era-marker-label {
-  padding: 2px 10px;
+.era-band-label {
+  padding: 2px 12px;
   border-radius: 999px;
   background: var(--era-bg);
   color: var(--era-text);
   font-family: var(--font-heading);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   border: 1px solid var(--era-line);
   box-shadow: 0 2px 8px rgba(16, 42, 72, 0.12);
   white-space: nowrap;
-}
-
-.era-marker-stem {
-  width: 1px;
-  height: 32px;
-  background: linear-gradient(to bottom, var(--era-line), transparent);
+  transition: background-color 0.45s ease, color 0.35s ease, border-color 0.45s ease;
 }
 
 .balloon-fleet {
@@ -598,18 +615,10 @@ html[data-sky="nightglow"] .balloon-art {
   overflow: visible;
 }
 
-/* Burner internal glow & flame animation */
+/* Burner internal glow & flame animation (continuously warmed with altitude!) */
 .burner-glow {
-  opacity: 0.08;
-  transition: opacity 0.45s ease;
-}
-
-html[data-sky="golden"] .burner-glow {
-  opacity: 0.34;
-}
-
-html[data-sky="nightglow"] .burner-glow {
-  opacity: 0.88;
+  opacity: var(--burner-ambient, 0.08);
+  transition: opacity 0.35s ease;
 }
 
 .balloon-rig:hover .burner-glow,
@@ -792,137 +801,234 @@ html[data-sky="nightglow"] .balloon-photo-badge {
   flex-wrap: wrap;
 }
 
-/* ---------- Glide Arrows & Surf Hint ---------- */
-.glide-arrow {
+/* ---------- Upper Ceiling Load Button & Surf Hint ---------- */
+.load-ceiling-btn {
   position: absolute;
-  top: 48%;
-  transform: translateY(-50%);
-  z-index: 18;
-  width: 40px;
-  height: 40px;
-  border-radius: 50%;
+  left: 50%;
+  top: 14px;
+  transform: translateX(-50%);
+  z-index: 20;
+  appearance: none;
   border: 1px solid var(--hud-border);
   background: var(--hud-bg);
   color: var(--hud-text);
-  font-size: 24px;
-  line-height: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  padding: 6px 16px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
   cursor: pointer;
   box-shadow: var(--hud-shadow);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  transition: transform 0.2s ease, background 0.2s ease, opacity 0.25s ease;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  white-space: nowrap;
+  transition: transform 0.2s ease, background 0.2s ease, border-color 0.2s ease;
 }
 
-.glide-arrow.left { left: 14px; }
-.glide-arrow.right { right: 14px; }
-
-.glide-arrow:hover:not(:disabled) {
-  transform: translateY(-50%) scale(1.08);
-  background: var(--chip-hover);
-}
-
-.glide-arrow:disabled {
-  opacity: 0.28;
-  cursor: default;
+.load-ceiling-btn:hover {
+  transform: translateX(-50%) translateY(-2px);
+  border-color: var(--accent);
 }
 
 .surf-hint {
   position: absolute;
   left: 50%;
-  bottom: 12px;
+  bottom: 14px;
   transform: translateX(-50%);
   z-index: 12;
-  padding: 4px 12px;
+  padding: 5px 14px;
   border-radius: 999px;
   background: var(--era-bg);
   color: var(--era-text);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.02em;
   border: 1px solid var(--era-line);
   pointer-events: none;
-  opacity: 0.88;
-  transition: opacity 0.6s ease;
+  opacity: 0.9;
+  transition: opacity 0.6s ease, transform 0.25s ease, border-color 0.25s ease;
   white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(14, 34, 62, 0.14);
 }
 
 .surf-hint.gone {
   opacity: 0;
 }
 
-/* ---------- Bottom Horizon Compass Dock ---------- */
-.horizon-dock {
-  position: relative;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  margin: 0 14px 12px;
-  padding: 8px 14px;
-  border-radius: 16px;
-  background: var(--dock-bg);
-  border: 1px solid var(--dock-border);
-  color: var(--dock-text);
-  box-shadow: var(--hud-shadow);
-  backdrop-filter: blur(14px) saturate(1.2);
-  -webkit-backdrop-filter: blur(14px) saturate(1.2);
-  flex-shrink: 0;
+.surf-hint.nudge {
+  border-color: var(--accent);
+  animation: hint-nudge 0.7s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.horizon-meta {
+@keyframes hint-nudge {
+  0% { transform: translateX(-50%) translateY(0); }
+  40% { transform: translateX(-50%) translateY(-7px); }
+  100% { transform: translateX(-50%) translateY(0); }
+}
+
+/* ---------- Vertical Brass Altimeter Rail ---------- */
+.altimeter-rail {
+  position: relative;
+  z-index: 20;
+  width: 102px;
+  margin: 10px 14px 12px 0;
+  padding: 10px 8px;
+  border-radius: 18px;
+  background: var(--dock-bg);
+  border: 1px solid var(--dock-border);
+  box-shadow: var(--hud-shadow), inset 0 0 0 1px var(--brass-soft);
+  color: var(--dock-text);
+  backdrop-filter: blur(14px) saturate(1.2);
+  -webkit-backdrop-filter: blur(14px) saturate(1.2);
   display: flex;
+  flex-direction: column;
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
-  min-width: 112px;
+  transition: background-color 0.45s ease, border-color 0.45s ease, color 0.35s ease;
 }
 
-.compass-rose {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  border: 1.5px solid var(--accent);
+.alt-throttle {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 6px;
+  border-radius: 10px;
+  border: 1px solid var(--chip-border);
+  background: var(--chip-bg);
+  color: var(--dock-text);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: transform 0.14s ease, background 0.18s ease, box-shadow 0.2s ease, border-color 0.18s ease;
+}
+
+.alt-throttle:hover:not(:disabled) {
+  background: var(--chip-hover);
+  border-color: var(--brass);
+}
+
+.alt-throttle.climb:hover:not(:disabled),
+.alt-throttle.climb.firing {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: transparent;
+  box-shadow: 0 0 18px rgba(245, 140, 46, 0.55);
+}
+
+.alt-throttle.descend.firing {
+  background: var(--chip-hover);
+  border-color: var(--accent);
+}
+
+.alt-throttle:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.throttle-icon {
+  font-size: 12px;
+  line-height: 1;
+}
+
+.alt-readout {
+  width: 100%;
+  text-align: center;
+  padding: 5px 4px;
+  border-radius: 9px;
+  background: rgba(128, 128, 128, 0.1);
+  border: 1px solid var(--brass-soft);
+}
+
+.alt-feet {
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  font-size: 12.5px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  color: var(--accent);
+  line-height: 1.15;
+}
+
+.alt-year {
+  margin-top: 1px;
+  font-family: var(--font-heading);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--dock-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.alt-mid {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  gap: 6px;
+  padding: 2px 0;
+}
+
+.alt-track {
   position: relative;
+  width: 18px;
   flex-shrink: 0;
+  display: flex;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: none;
+  border-radius: 999px;
 }
 
-.compass-rose::after {
-  content: "";
+.alt-track-bg {
+  position: relative;
+  width: 6px;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(
+    to bottom,
+    #101d3b 0%,
+    #2f3e6e 22%,
+    #df7d4a 45%,
+    #4fa0e6 74%,
+    #3d804d 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+.alt-needle {
   position: absolute;
   left: 50%;
-  top: 50%;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
+  bottom: 0%;
+  width: 16px;
+  height: 8px;
+  border-radius: 4px;
   background: var(--accent);
-  transform: translate(-50%, -50%);
+  border: 1.5px solid #fffdf8;
+  transform: translate(-50%, 50%);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
 }
 
-.horizon-era {
-  font-family: var(--font-heading);
-  font-size: 13.5px;
-  font-weight: 700;
-  white-space: nowrap;
-}
-
-.horizon-center {
+.year-compass {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-}
-
-.year-compass {
-  display: flex;
-  align-items: flex-end;
-  gap: 4px;
-  overflow-x: auto;
+  justify-content: space-between;
+  gap: 2px;
+  overflow-y: auto;
+  overflow-x: hidden;
   scrollbar-width: none;
-  padding-bottom: 1px;
 }
 
 .year-compass::-webkit-scrollbar { display: none; }
@@ -931,26 +1037,29 @@ html[data-sky="nightglow"] .balloon-photo-badge {
   appearance: none;
   border: 0;
   background: transparent;
-  padding: 2px 6px;
+  padding: 2px 4px;
   border-radius: 6px;
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 10.5px;
+  font-weight: 700;
   color: var(--dock-muted);
   cursor: pointer;
   white-space: nowrap;
-  display: inline-flex;
-  align-items: flex-end;
+  display: flex;
+  align-items: center;
   gap: 4px;
+  width: 100%;
+  text-align: left;
   transition: color 0.16s ease, background 0.16s ease;
 }
 
 .year-tick-bar {
   display: inline-block;
-  width: 3px;
-  height: var(--bar-h, 8px);
+  width: var(--bar-w, 8px);
+  height: 3px;
   border-radius: 2px;
   background: currentColor;
   opacity: 0.45;
+  flex-shrink: 0;
 }
 
 .year-tick:hover {
@@ -964,55 +1073,32 @@ html[data-sky="nightglow"] .balloon-photo-badge {
 }
 
 html[data-sky="nightglow"] .year-tick.on {
-  background: rgba(245, 165, 54, 0.16);
+  background: rgba(245, 165, 54, 0.18);
 }
 
 .year-tick.on .year-tick-bar {
   opacity: 1;
 }
 
-.sky-scrubber {
-  position: relative;
-  height: 14px;
-  display: flex;
-  align-items: center;
-  cursor: pointer;
-  touch-action: none;
-}
-
-.scrubber-track {
-  position: relative;
+.alt-earlier-btn {
+  appearance: none;
   width: 100%;
-  height: 5px;
-  border-radius: 999px;
-  background: rgba(128, 146, 168, 0.34);
-  overflow: visible;
-}
-
-.scrubber-thumb {
-  position: absolute;
-  top: 50%;
-  left: 0;
-  width: 18%;
-  min-width: 28px;
-  height: 10px;
-  border-radius: 999px;
-  background: var(--accent);
-  transform: translateY(-50%);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
-  transition: width 0.2s ease;
-}
-
-.horizon-actions {
-  display: flex;
-  align-items: center;
-  flex-shrink: 0;
-}
-
-.dock-btn {
+  border: 1px solid var(--brass-soft);
+  background: rgba(255, 255, 255, 0.16);
   color: var(--dock-text);
-  background: rgba(255, 255, 255, 0.18);
-  border-color: var(--dock-border);
+  height: 24px;
+  padding: 0 4px;
+  border-radius: 8px;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+
+.alt-earlier-btn:hover {
+  border-color: var(--accent);
+  background: var(--chip-hover);
 }
 
 /* ---------- Flight Log / Gondola Memory Inspector ---------- */
@@ -1527,22 +1613,69 @@ html[data-sky="nightglow"] .seal-badge.ok {
     padding: 4px 8px;
     font-size: 11.5px;
   }
-  .horizon-dock {
+  .sky-body {
+    flex-direction: column;
+  }
+  .altimeter-rail {
+    width: calc(100% - 16px);
     margin: 0 8px 8px;
     padding: 7px 10px;
-    gap: 8px;
+    border-radius: 14px;
+    flex-direction: row;
     flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
   }
-  .horizon-meta { min-width: 0; }
-  .horizon-era { font-size: 12px; }
-  .horizon-center { order: 3; flex: 1 1 100%; }
-  .glide-arrow {
-    width: 34px;
-    height: 34px;
-    font-size: 20px;
+  .alt-readout {
+    width: auto;
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    padding: 3px 8px;
+    flex: 1 1 auto;
+    min-width: 0;
   }
-  .glide-arrow.left { left: 6px; }
-  .glide-arrow.right { right: 6px; }
+  .alt-feet { font-size: 11.5px; }
+  .alt-year { font-size: 11px; margin-top: 0; }
+  .alt-throttle {
+    width: auto;
+    height: 28px;
+    padding: 0 10px;
+    font-size: 11px;
+  }
+  .alt-throttle.climb { order: 2; }
+  .alt-throttle.descend { order: 3; }
+  .alt-earlier-btn {
+    width: auto;
+    order: 4;
+    padding: 0 8px;
+    height: 26px;
+  }
+  .alt-mid {
+    order: 5;
+    width: 100%;
+    flex: 1 1 100%;
+    align-items: center;
+    padding: 0;
+  }
+  .alt-track {
+    display: none;
+  }
+  .year-compass {
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    justify-content: flex-start;
+    gap: 4px;
+  }
+  .year-tick {
+    width: auto;
+    padding: 3px 6px;
+  }
+  .year-tick-bar {
+    width: 3px;
+    height: 9px;
+  }
   .surf-hint { display: none; }
   .flight-overlay { padding: 8px; }
   .flight-card { height: 94vh; border-radius: 14px; }

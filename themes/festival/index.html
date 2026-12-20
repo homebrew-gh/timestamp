@@ -45,9 +45,9 @@
       </div>
 
       <div class="hud-tools">
-        <button id="btn-sky" type="button" class="hud-btn" title="Switch sky time of day">☀ Morning</button>
+        <button id="btn-sky" type="button" class="hud-btn" title="Sky lighting: auto-shift with altitude or lock an atmosphere">↕ Auto Sky</button>
         <button id="btn-people" type="button" class="hud-btn" aria-expanded="false" aria-controls="people-bar">People ▾</button>
-        <button id="btn-order" type="button" class="hud-btn">Newest ▾</button>
+        <button id="btn-order" type="button" class="hud-btn">Newest ↓</button>
         <button id="btn-record" type="button" class="hud-accent-btn" hidden>● Record</button>
         <button id="btn-new" type="button" class="hud-btn hud-launch-btn" hidden>+ Launch</button>
       </div>
@@ -56,36 +56,44 @@
     <div id="people-bar" class="hud-drawer" hidden></div>
     <div id="active-filters" class="active-filters" hidden></div>
 
-    <main id="sky-stage" class="sky-stage" aria-live="polite" tabindex="0">
-      <div id="era-markers" class="era-markers" aria-hidden="true"></div>
-      <div id="balloon-fleet" class="balloon-fleet"></div>
+    <div class="sky-body">
+      <main id="sky-stage" class="sky-stage" aria-live="polite" tabindex="0">
+        <div id="era-bands" class="era-bands" aria-hidden="true"></div>
+        <div id="balloon-fleet" class="balloon-fleet"></div>
 
-      <div id="sky-empty" class="sky-empty" hidden></div>
+        <div id="sky-empty" class="sky-empty" hidden></div>
 
-      <button id="glide-left" type="button" class="glide-arrow left" aria-label="Glide earlier" hidden>‹</button>
-      <button id="glide-right" type="button" class="glide-arrow right" aria-label="Glide later" hidden>›</button>
-      <div id="surf-hint" class="surf-hint" aria-hidden="true">Drag or scroll to glide across the sky</div>
-    </main>
+        <button id="load-ceiling" type="button" class="load-ceiling-btn" hidden>↑ Launch Earlier Balloons</button>
+        <div id="surf-hint" class="surf-hint" aria-hidden="true">Scroll up, drag sky, or hold Climb to ascend</div>
+      </main>
 
-    <footer class="horizon-dock">
-      <div class="horizon-meta">
-        <span class="compass-rose" aria-hidden="true"></span>
-        <span id="horizon-era" class="horizon-era">Festival Sky</span>
-      </div>
+      <aside id="altimeter-rail" class="altimeter-rail" aria-label="Altitude timeline navigation">
+        <button id="btn-climb" type="button" class="alt-throttle climb" title="Hold to fire burner and ascend [↑]">
+          <span class="throttle-icon" aria-hidden="true">🔥</span>
+          <span>Climb</span>
+        </button>
 
-      <div class="horizon-center">
-        <div id="year-compass" class="year-compass" aria-label="Jump to year"></div>
-        <div id="sky-scrubber" class="sky-scrubber" role="slider" aria-label="Sky timeline position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
-          <div class="scrubber-track">
-            <div id="sky-thumb" class="scrubber-thumb"></div>
-          </div>
+        <div class="alt-readout" aria-live="off">
+          <div id="alt-feet" class="alt-feet">0 FT</div>
+          <div id="alt-year" class="alt-year">Meadow</div>
         </div>
-      </div>
 
-      <div class="horizon-actions">
-        <button id="btn-load-more" type="button" class="hud-btn dock-btn" hidden>Launch Earlier Balloons</button>
-      </div>
-    </footer>
+        <div class="alt-mid">
+          <div id="alt-track" class="alt-track" role="slider" aria-orientation="vertical" aria-label="Flight altitude" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+            <div class="alt-track-bg"></div>
+            <div id="alt-needle" class="alt-needle"></div>
+          </div>
+          <div id="year-compass" class="year-compass" aria-label="Jump to year"></div>
+        </div>
+
+        <button id="btn-load-more" type="button" class="alt-earlier-btn" title="Load earlier balloons higher in the sky" hidden>↑ Earlier</button>
+
+        <button id="btn-descend" type="button" class="alt-throttle descend" title="Hold to vent air and descend [↓]">
+          <span class="throttle-icon" aria-hidden="true">↓</span>
+          <span>Descend</span>
+        </button>
+      </aside>
+    </div>
   </div>
 
   <section id="flight-overlay" class="flight-overlay" hidden aria-modal="true" role="dialog" aria-label="Balloon flight log">
@@ -100,8 +108,8 @@
         </div>
         <div class="flight-bar-right">
           <button id="flight-zoom" type="button" class="flight-btn" title="Toggle photo zoom [Z]" hidden>⌕ Zoom</button>
-          <button id="flight-prev" type="button" class="flight-btn" title="Previous balloon [←]">← Prev</button>
-          <button id="flight-next" type="button" class="flight-btn" title="Next balloon [→]">Next →</button>
+          <button id="flight-prev" type="button" class="flight-btn" title="Previous balloon [←]">← Lower</button>
+          <button id="flight-next" type="button" class="flight-btn" title="Next balloon [→]">Higher →</button>
           <button id="flight-reader" type="button" class="flight-btn">Reader</button>
           <button id="flight-close" type="button" class="flight-btn flight-close-btn" title="Return to sky [Esc]">↑ Back to Sky</button>
         </div>

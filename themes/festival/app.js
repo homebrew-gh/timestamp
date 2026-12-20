@@ -1,4 +1,6 @@
-// Festival: a sunlit panoramic hot-air balloon festival theme for TimeStamp.
+// Festival v0.2.0: a vertical altitude-flight hot-air balloon festival for TimeStamp.
+// Lift off from the sunlit Launch Meadow (most recent) and ascend through cumulus clouds,
+// golden stratosphere, and starry Night Glow as you travel back through time.
 // Built strictly on docs/THEME_API.md v1.
 (function () {
 "use strict";
@@ -49,13 +51,82 @@ function btn(text, cls, onClick) {
 }
 function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function lerp(a, b, t) { return a + (b - a) * t; }
 function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+function formatFeet(px) {
+  const ft = Math.round((Math.max(0, px) * 8) / 100) * 100;
+  return ft.toLocaleString() + " FT";
+}
+
+function lerpColor(a, b, t) {
+  return [
+    Math.round(lerp(a[0], b[0], t)),
+    Math.round(lerp(a[1], b[1], t)),
+    Math.round(lerp(a[2], b[2], t)),
+    a.length > 3 || b.length > 3 ? lerp(a[3] ?? 1, b[3] ?? 1, t) : 1,
+  ];
+}
+function rgbaStr(c, alphaOverride) {
+  const a = alphaOverride !== undefined ? alphaOverride : (c[3] ?? 1);
+  return `rgba(${c[0]},${c[1]},${c[2]},${a.toFixed(3)})`;
+}
+function sampleStops(stops, t) {
+  const ct = clamp(t, 0, 1);
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i], b = stops[i + 1];
+    if (ct >= a.t && ct <= b.t) {
+      const local = (ct - a.t) / Math.max(0.0001, b.t - a.t);
+      return { a, b, u: local };
+    }
+  }
+  return { a: stops[stops.length - 1], b: stops[stops.length - 1], u: 0 };
+}
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const TYPE_SHORT = { text: "NOTE", audio: "VOICE", photo: "PHOTO", video: "FILM" };
 const VIS_WORD = { private: "Private", family: "Shared with archive", after_death: "After death", public: "Public" };
-const SKIES = ["morning", "golden", "nightglow"];
-const SKY_LABEL = { morning: "☀ Morning", golden: "◐ Golden", nightglow: "★ Night Glow" };
+const SKIES = ["auto", "morning", "golden", "nightglow"];
+const SKY_LABEL = { auto: "↕ Auto Sky", morning: "☀ Morning", golden: "◐ Golden", nightglow: "★ Night Glow" };
+
+// 4 continuous atmospheric keyframes as you climb from 0 ft Meadow -> 20,000+ ft Starlight Night Glow
+const ATMOSPHERE_STOPS = [
+  { // 0.00 — Sunlit Morning Meadow
+    t: 0.0,
+    sky: [[29, 99, 184], [75, 155, 228], [154, 209, 247], [223, 242, 253], [255, 242, 218]],
+    cloudTop: [255, 255, 253, 0.74], cloudMid: [236, 245, 255, 0.44], cloudSh: [138, 180, 220, 0.28],
+    farTop: [126, 168, 212], farBot: [189, 220, 244], farHi: [248, 252, 255, 0.52],
+    midTop: [78, 137, 127], midBot: [109, 166, 142], midHi: [224, 246, 216, 0.42],
+    fgTop: [63, 130, 78], fgBot: [38, 87, 52], fgHi: [196, 238, 142, 0.48],
+    sunAlpha: 1.0, beamAlpha: 0.08, goldenAlpha: 0.0, starAlpha: 0.0, moonAlpha: 0.0,
+  },
+  { // 0.35 — High Cumulus Azure
+    t: 0.35,
+    sky: [[18, 66, 146], [42, 114, 202], [110, 176, 234], [194, 226, 250], [238, 238, 248]],
+    cloudTop: [255, 254, 250, 0.72], cloudMid: [224, 238, 254, 0.42], cloudSh: [116, 152, 198, 0.30],
+    farTop: [96, 136, 186], farBot: [162, 198, 230], farHi: [236, 246, 255, 0.42],
+    midTop: [68, 116, 118], midBot: [94, 142, 132], midHi: [212, 234, 212, 0.36],
+    fgTop: [54, 108, 72], fgBot: [32, 72, 46], fgHi: [176, 218, 136, 0.38],
+    sunAlpha: 0.85, beamAlpha: 0.06, goldenAlpha: 0.25, starAlpha: 0.04, moonAlpha: 0.0,
+  },
+  { // 0.68 — Golden Stratosphere
+    t: 0.68,
+    sky: [[36, 59, 107], [104, 74, 124], [207, 106, 91], [243, 158, 84], [255, 213, 136]],
+    cloudTop: [255, 222, 164, 0.64], cloudMid: [226, 138, 108, 0.38], cloudSh: [116, 66, 92, 0.30],
+    farTop: [126, 81, 112], farBot: [201, 133, 107], farHi: [255, 204, 142, 0.42],
+    midTop: [95, 62, 68], midBot: [126, 75, 66], midHi: [255, 188, 108, 0.40],
+    fgTop: [59, 58, 43], fgBot: [30, 26, 22], fgHi: [248, 184, 96, 0.48],
+    sunAlpha: 0.08, beamAlpha: 0.11, goldenAlpha: 1.0, starAlpha: 0.32, moonAlpha: 0.28,
+  },
+  { // 1.00 — Starlight Night Glow
+    t: 1.0,
+    sky: [[5, 11, 24], [13, 27, 54], [24, 45, 82], [43, 47, 77], [65, 45, 54]],
+    cloudTop: [92, 118, 162, 0.18], cloudMid: [38, 54, 88, 0.20], cloudSh: [12, 18, 36, 0.24],
+    farTop: [22, 37, 68], farBot: [27, 40, 70], farHi: [132, 168, 218, 0.16],
+    midTop: [15, 28, 52], midBot: [21, 35, 60], midHi: [180, 150, 110, 0.12],
+    fgTop: [10, 21, 38], fgBot: [5, 11, 22], fgHi: [245, 176, 84, 0.22],
+    sunAlpha: 0.0, beamAlpha: 0.0, goldenAlpha: 0.0, starAlpha: 1.0, moonAlpha: 1.0,
+  },
+];
 
 // Realistic vivid ripstop-nylon festival palettes
 const PALETTES = [
@@ -143,12 +214,13 @@ let session = null;
 let archTitle = "Festival";
 let peopleById = new Map();
 let filters = { q: "", type: "", person: "", year: null };
-let prefs = { order: "newest", sky: "morning" };
+let prefs = { order: "newest", sky: "auto" };
 let skyPinnedByUser = false;
 let peopleOpen = false;
 let summaryAll = null;
 let entries = [];
-let rigs = []; // { entry, el, worldX, baseY, width, phase, speed, amp, tiltAmp, depth, palette, code }
+let rigs = []; // { entry, el, artEl, xFrac, worldAlt, bw, phase, speed, amp, driftAmp, tiltAmp, depth, pal, code }
+let bands = []; // { el, worldAlt, year }
 let nextCursor = null;
 let feedError = null;
 let feedToken = 0;
@@ -160,29 +232,31 @@ let logURLs = [];
 let svgSeq = 1;
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-// Camera / panoramic sky physics state
+// Vertical Altitude Flight Camera State
 let viewW = 1280;
 let viewH = 720;
-let stageW = 1280;
-let stageH = 540;
-let worldW = 1280;
-let maxScrollX = 0;
-let camX = 0;
-let targetX = 0;
-let velX = 0;
+let stageW = 1140;
+let stageH = 620;
+let maxAltPx = 0;
+let camAlt = 0;
+let targetAlt = 0;
+let velAlt = 0;
+let throttleDir = 0; // +1 climb, -1 descend, 0 idle
 let isDragging = false;
 let dragMoved = false;
-let dragStartX = 0;
-let dragLastX = 0;
+let dragStartY = 0;
+let dragLastY = 0;
 let dragLastT = 0;
 let dragPointerId = null;
-let hintDismissed = false;
 let scrubDragging = false;
+let hintDismissed = false;
 let rafId = 0;
 let lastFrameT = 0;
 let animTime = 0;
 let skyDirty = true;
 let activeYearLabel = "";
+let currentSkyTheme = "morning";
+let lastEnvT = -1;
 
 // Scenery seeded objects
 const stars = [];
@@ -192,18 +266,18 @@ const ridgeSeeds = [];
 
 function initScenery() {
   stars.length = 0;
-  for (let i = 0; i < 110; i++) {
+  for (let i = 0; i < 130; i++) {
     const h = hashStr("star-" + i);
     stars.push({
       x: ((h & 0xffff) / 65535),
-      y: (((h >>> 16) & 0xffff) / 65535) * 0.68,
-      r: 0.6 + ((h % 100) / 100) * 1.6,
+      y: (((h >>> 16) & 0xffff) / 65535) * 0.88,
+      r: 0.6 + ((h % 100) / 100) * 1.65,
       phase: (h % 628) / 100,
       speed: 0.6 + ((h % 70) / 100),
     });
   }
   clouds.length = 0;
-  const layerCounts = [5, 6, 4];
+  const layerCounts = [6, 7, 5];
   for (let layer = 0; layer < 3; layer++) {
     for (let i = 0; i < layerCounts[layer]; i++) {
       const h = hashStr(`cloud-${layer}-${i}`);
@@ -220,24 +294,24 @@ function initScenery() {
       }
       clouds.push({
         layer,
-        x: ((i + 0.15 + ((h % 60) / 100)) / layerCounts[layer]) * 1.35,
-        y: (layer === 0 ? 0.16 : layer === 1 ? 0.28 : 0.40) + (((h >>> 8) % 100) / 100) * 0.18,
-        w: (layer === 0 ? 220 : layer === 1 ? 185 : 140) + (h % 110),
-        h: (layer === 0 ? 64 : layer === 1 ? 52 : 42) + (h % 26),
-        drift: (layer === 0 ? 4.2 : layer === 1 ? 7.5 : 12) + (h % 5),
-        parallax: layer === 0 ? 0.04 : layer === 1 ? 0.08 : 0.13,
+        x: ((i + 0.12 + ((h % 60) / 100)) / layerCounts[layer]) * 1.35,
+        yNorm: ((i + ((h >>> 8) % 65) / 100) / layerCounts[layer]),
+        w: (layer === 0 ? 230 : layer === 1 ? 190 : 145) + (h % 110),
+        h: (layer === 0 ? 66 : layer === 1 ? 54 : 42) + (h % 26),
+        drift: (layer === 0 ? 4.2 : layer === 1 ? 7.2 : 11.5) + (h % 5),
+        vParallax: layer === 0 ? 0.16 : layer === 1 ? 0.34 : 0.56,
         puffs,
       });
     }
   }
   distantBalloons.length = 0;
-  for (let i = 0; i < 14; i++) {
+  for (let i = 0; i < 18; i++) {
     const h = hashStr("far-balloon-" + i);
     const pal = PALETTES[h % PALETTES.length];
     distantBalloons.push({
-      x: (i + ((h % 70) / 100)) / 14 * 1.5,
-      y: 0.44 + (((h >>> 8) % 100) / 100) * 0.23,
-      size: 6 + (h % 10),
+      x: (i + ((h % 70) / 100)) / 18,
+      yBase: 0.18 + (((h >>> 8) % 100) / 100) * 1.6,
+      size: 6 + (h % 11),
       phase: (h % 628) / 100,
       speed: 0.4 + ((h % 45) / 100),
       c1: pal.c1,
@@ -273,11 +347,32 @@ function applyTokens(mode, tokens) {
   if (tokens && typeof tokens.space === "number") r.style.setProperty("--space", tokens.space + "px");
 }
 
+function getAtmosphereT() {
+  if (prefs.sky === "morning") return 0.0;
+  if (prefs.sky === "golden") return 0.68;
+  if (prefs.sky === "nightglow") return 1.0;
+  return maxAltPx > 0 ? clamp(camAlt / maxAltPx, 0, 1) : 0.0;
+}
+
+function syncAtmosphereCSS(envT) {
+  const theme = envT < 0.48 ? "morning" : envT < 0.78 ? "golden" : "nightglow";
+  if (theme !== currentSkyTheme) {
+    currentSkyTheme = theme;
+    document.documentElement.dataset.sky = theme;
+  }
+  if (Math.abs(envT - lastEnvT) > 0.004) {
+    lastEnvT = envT;
+    const ambient = 0.08 + Math.pow(clamp(envT, 0, 1), 1.45) * 0.84;
+    document.documentElement.style.setProperty("--burner-ambient", ambient.toFixed(3));
+  }
+}
+
 function applySky(sky) {
-  const safe = SKIES.includes(sky) ? sky : "morning";
+  const safe = SKIES.includes(sky) ? sky : "auto";
   prefs.sky = safe;
-  document.documentElement.dataset.sky = safe;
   $("btn-sky").textContent = SKY_LABEL[safe];
+  lastEnvT = -1;
+  syncAtmosphereCSS(getAtmosphereT());
   skyDirty = true;
   renderSky();
 }
@@ -290,7 +385,7 @@ function savePrefs() {
 on("tokens", (m) => {
   applyTokens(m.mode, m.tokens || {});
   if (!skyPinnedByUser) {
-    applySky(m.mode === "dark" ? "nightglow" : "morning");
+    applySky(m.mode === "dark" ? "nightglow" : "auto");
   }
 });
 
@@ -304,7 +399,7 @@ function revokeAll(bucket) {
   bucket.length = 0;
 }
 
-// ---------- HiDPI Canvas Sky Engine ----------
+// ---------- HiDPI Vertical Parallax Sky Engine ----------
 const canvas = $("sky-canvas");
 const ctx = canvas.getContext("2d");
 
@@ -320,23 +415,22 @@ function resizeCanvas() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
   const stageRect = $("sky-stage").getBoundingClientRect();
-  stageW = Math.max(300, Math.round(stageRect.width || viewW));
-  stageH = Math.max(240, Math.round(stageRect.height || (viewH - 130)));
+  stageW = Math.max(260, Math.round(stageRect.width || viewW));
+  stageH = Math.max(220, Math.round(stageRect.height || (viewH - 120)));
   skyDirty = true;
 }
 
-function drawRidge(baseY, amp, freq, phase, colorTop, colorBot, highlightColor, parallax, fillBottom, sharpness) {
-  const shift = camX * parallax;
+function drawRidge(baseY, amp, freq, phase, colorTop, colorBot, highlightColor, fillBottom, sharpness) {
+  if (baseY - amp > viewH + 24) return [];
   const step = 14;
   ctx.beginPath();
-  ctx.moveTo(-step, fillBottom);
+  ctx.moveTo(-step, Math.max(fillBottom, viewH + 20));
   const pts = [];
   for (let x = -step; x <= viewW + step; x += step) {
-    const wx = x + shift;
-    const n1 = Math.sin(wx * freq + phase);
-    const n2 = Math.sin(wx * freq * 2.17 + phase * 1.63);
-    const n3 = Math.cos(wx * freq * 4.31 - phase * 0.72);
-    const n4 = Math.sin(wx * freq * 7.8 + phase * 2.4);
+    const n1 = Math.sin(x * freq + phase);
+    const n2 = Math.sin(x * freq * 2.17 + phase * 1.63);
+    const n3 = Math.cos(x * freq * 4.31 - phase * 0.72);
+    const n4 = Math.sin(x * freq * 7.8 + phase * 2.4);
     const raw = (n1 * 0.56 + n2 * 0.27 + n3 * 0.13 + n4 * 0.05);
     const shaped = sharpness
       ? Math.pow(Math.max(0, 1 - Math.abs(raw)), 1.6) * -1 + 1
@@ -345,9 +439,9 @@ function drawRidge(baseY, amp, freq, phase, colorTop, colorBot, highlightColor, 
     pts.push({ x, y });
     ctx.lineTo(x, y);
   }
-  ctx.lineTo(viewW + step, fillBottom);
+  ctx.lineTo(viewW + step, Math.max(fillBottom, viewH + 20));
   ctx.closePath();
-  const rg = ctx.createLinearGradient(0, baseY - amp, 0, fillBottom);
+  const rg = ctx.createLinearGradient(0, baseY - amp, 0, Math.max(fillBottom, baseY + 60));
   rg.addColorStop(0, colorTop);
   rg.addColorStop(1, colorBot);
   ctx.fillStyle = rg;
@@ -384,62 +478,43 @@ function drawSoftPuff(x, y, rx, ry, innerColor, outerColor) {
 function drawCloud(cx, cy, w, h, puffs, topColor, midColor, shadowColor, clearColor) {
   ctx.save();
   ctx.translate(cx, cy);
-  // Soft atmospheric underside belly (no crisp oval seams!)
   for (const p of puffs) {
-    const rx = p.r * w * 0.62;
-    const ry = p.r * h * 0.96;
-    drawSoftPuff(p.ox * w * 0.46, p.oy * h + h * 0.16, rx, ry, shadowColor, clearColor);
+    drawSoftPuff(p.ox * w * 0.46, p.oy * h + h * 0.16, p.r * w * 0.62, p.r * h * 0.96, shadowColor, clearColor);
   }
-  // Billowing vapor body
   for (const p of puffs) {
-    const rx = p.r * w * 0.56;
-    const ry = p.r * h * 0.90;
-    drawSoftPuff(p.ox * w * 0.46, p.oy * h + h * 0.02, rx, ry, midColor, clearColor);
+    drawSoftPuff(p.ox * w * 0.46, p.oy * h + h * 0.02, p.r * w * 0.56, p.r * h * 0.90, midColor, clearColor);
   }
-  // Warm sunlit upper crowns
   for (const p of puffs) {
     const rx = p.r * w * 0.44;
-    const ry = p.r * h * 0.72;
-    drawSoftPuff(p.ox * w * 0.46 - rx * 0.15, p.oy * h - h * 0.12, rx, ry, topColor, clearColor);
+    drawSoftPuff(p.ox * w * 0.46 - rx * 0.15, p.oy * h - h * 0.12, rx, p.r * h * 0.72, topColor, clearColor);
   }
   ctx.restore();
 }
 
 function renderSky() {
-  const sky = prefs.sky;
+  const envT = getAtmosphereT();
+  syncAtmosphereCSS(envT);
+  const { a, b, u } = sampleStops(ATMOSPHERE_STOPS, envT);
   const w = viewW;
   const h = viewH;
   const t = animTime;
 
-  // 1. Multi-stop realistic atmospheric gradient
+  // 1. Continuously morphing 5-stop atmospheric gradient
   const grad = ctx.createLinearGradient(0, 0, 0, h);
-  if (sky === "morning") {
-    grad.addColorStop(0.0, "#1d63b8");
-    grad.addColorStop(0.28, "#4b9be4");
-    grad.addColorStop(0.60, "#9ad1f7");
-    grad.addColorStop(0.80, "#dff2fd");
-    grad.addColorStop(1.0, "#fff2da");
-  } else if (sky === "golden") {
-    grad.addColorStop(0.0, "#243b6b");
-    grad.addColorStop(0.25, "#684a7c");
-    grad.addColorStop(0.50, "#cf6a5b");
-    grad.addColorStop(0.72, "#f39e54");
-    grad.addColorStop(0.88, "#ffd588");
-    grad.addColorStop(1.0, "#ffebd0");
-  } else {
-    grad.addColorStop(0.0, "#050b18");
-    grad.addColorStop(0.35, "#0d1b36");
-    grad.addColorStop(0.68, "#182d52");
-    grad.addColorStop(0.85, "#2b2f4d");
-    grad.addColorStop(1.0, "#412d36");
+  const stopPos = [0.0, 0.28, 0.58, 0.80, 1.0];
+  for (let i = 0; i < 5; i++) {
+    grad.addColorStop(stopPos[i], rgbaStr(lerpColor(a.sky[i], b.sky[i], u), 1));
   }
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 
-  // 2. Celestial body: Sun corona or Stars + Crescent Moon
-  if (sky === "morning") {
-    const sx = w * 0.19 - (camX * 0.015) % (w * 0.4);
-    const sy = h * 0.17;
+  // 2. Celestial bodies blended smoothly by altitude
+  const sunAlpha = lerp(a.sunAlpha, b.sunAlpha, u);
+  if (sunAlpha > 0.02) {
+    const sx = w * 0.18;
+    const sy = h * 0.19 + camAlt * 0.03;
+    ctx.save();
+    ctx.globalAlpha = sunAlpha;
     const corona = ctx.createRadialGradient(sx, sy, 8, sx, sy, h * 0.44);
     corona.addColorStop(0, "rgba(255, 252, 232, 0.96)");
     corona.addColorStop(0.10, "rgba(255, 240, 190, 0.52)");
@@ -449,9 +524,15 @@ function renderSky() {
     ctx.beginPath();
     ctx.arc(sx, sy, h * 0.44, 0, Math.PI * 2);
     ctx.fill();
-  } else if (sky === "golden") {
-    const sx = w * 0.72 - (camX * 0.012) % (w * 0.3);
-    const sy = h * 0.68;
+    ctx.restore();
+  }
+
+  const goldenAlpha = lerp(a.goldenAlpha, b.goldenAlpha, u);
+  if (goldenAlpha > 0.02) {
+    const sx = w * 0.68;
+    const sy = h * 0.72 + camAlt * 0.02;
+    ctx.save();
+    ctx.globalAlpha = goldenAlpha;
     const corona = ctx.createRadialGradient(sx, sy, 14, sx, sy, h * 0.56);
     corona.addColorStop(0, "rgba(255, 248, 212, 0.95)");
     corona.addColorStop(0.14, "rgba(255, 200, 112, 0.58)");
@@ -461,106 +542,117 @@ function renderSky() {
     ctx.beginPath();
     ctx.arc(sx, sy, h * 0.56, 0, Math.PI * 2);
     ctx.fill();
-  } else {
-    // Twinkling stars
-    for (const s of stars) {
-      const tw = 0.45 + 0.55 * Math.sin(t * s.speed + s.phase);
-      const sx = ((s.x * w * 1.4 - camX * 0.02) % (w + 40) + (w + 40)) % (w + 40) - 20;
-      const sy = s.y * h;
-      ctx.globalAlpha = tw * 0.9;
-      ctx.fillStyle = "#fff8e6";
-      ctx.beginPath();
-      ctx.arc(sx, sy, s.r, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.globalAlpha = 1;
-    // Soft crescent moon
-    const mx = w * 0.80 - (camX * 0.01) % 60;
-    const my = h * 0.18;
-    const mg = ctx.createRadialGradient(mx, my, 4, mx, my, 84);
-    mg.addColorStop(0, "rgba(255, 244, 212, 0.45)");
-    mg.addColorStop(1, "rgba(255, 244, 212, 0)");
-    ctx.fillStyle = mg;
-    ctx.beginPath();
-    ctx.arc(mx, my, 84, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "#fff5d8";
-    ctx.beginPath();
-    ctx.arc(mx, my, 18, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "#0b1730";
-    ctx.beginPath();
-    ctx.arc(mx + 7, my - 5, 16, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.restore();
   }
 
-  // 2b. Subtle sunbeam glow shafts in Morning & Golden hour
-  if (sky === "morning" || sky === "golden") {
+  const beamAlpha = lerp(a.beamAlpha, b.beamAlpha, u);
+  if (beamAlpha > 0.008) {
     ctx.save();
-    ctx.globalAlpha = sky === "morning" ? 0.08 : 0.11;
-    const beamX = sky === "morning" ? w * 0.19 : w * 0.72;
-    const beamY = sky === "morning" ? h * 0.17 : h * 0.68;
-    const beamColor = sky === "morning" ? "#fff8dc" : "#ffd27a";
-    ctx.fillStyle = beamColor;
-    const angles = sky === "morning" ? [0.22, 0.52, 0.85, 1.18] : [-0.45, -0.82, -1.18, -1.55];
-    for (const a of angles) {
+    ctx.globalAlpha = beamAlpha;
+    const isGold = goldenAlpha > sunAlpha;
+    const beamX = isGold ? w * 0.68 : w * 0.18;
+    const beamY = isGold ? h * 0.72 : h * 0.19;
+    ctx.fillStyle = isGold ? "#ffd27a" : "#fff8dc";
+    const angles = isGold ? [-0.45, -0.82, -1.18, -1.55] : [0.22, 0.52, 0.85, 1.18];
+    for (const ang of angles) {
       ctx.beginPath();
       ctx.moveTo(beamX, beamY);
-      ctx.lineTo(beamX + Math.cos(a - 0.06) * w * 1.1, beamY + Math.sin(a - 0.06) * h * 1.3);
-      ctx.lineTo(beamX + Math.cos(a + 0.06) * w * 1.1, beamY + Math.sin(a + 0.06) * h * 1.3);
+      ctx.lineTo(beamX + Math.cos(ang - 0.06) * w * 1.1, beamY + Math.sin(ang - 0.06) * h * 1.3);
+      ctx.lineTo(beamX + Math.cos(ang + 0.06) * w * 1.1, beamY + Math.sin(ang + 0.06) * h * 1.3);
       ctx.closePath();
       ctx.fill();
     }
     ctx.restore();
   }
 
-  // 3. Far & mid painterly cumulus clouds
-  const cloudPalette = sky === "morning"
-    ? { top: "rgba(255,255,253,0.72)", mid: "rgba(236,245,255,0.44)", sh: "rgba(138,180,220,0.28)", clear: "rgba(255,255,255,0)" }
-    : sky === "golden"
-      ? { top: "rgba(255,222,164,0.62)", mid: "rgba(226,138,108,0.38)", sh: "rgba(116,66,92,0.30)", clear: "rgba(255,180,120,0)" }
-      : { top: "rgba(92,118,162,0.16)", mid: "rgba(38,54,88,0.18)", sh: "rgba(12,18,36,0.22)", clear: "rgba(18,28,50,0)" };
-
-  for (const c of clouds) {
-    const span = w + 560;
-    const rawX = c.x * span + t * c.drift - camX * c.parallax;
-    const cx = ((rawX % span) + span) % span - 280;
-    const cy = c.y * h;
-    drawCloud(cx, cy, c.w, c.h, c.puffs, cloudPalette.top, cloudPalette.mid, cloudPalette.sh, cloudPalette.clear);
+  const starAlpha = lerp(a.starAlpha, b.starAlpha, u);
+  if (starAlpha > 0.02) {
+    for (const s of stars) {
+      const tw = 0.45 + 0.55 * Math.sin(t * s.speed + s.phase);
+      const sx = s.x * w;
+      const sy = ((s.y * (h + 140) + camAlt * 0.04) % (h + 140)) - 40;
+      ctx.globalAlpha = starAlpha * tw * 0.92;
+      ctx.fillStyle = "#fff8e6";
+      ctx.beginPath();
+      ctx.arc(sx, sy, s.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
   }
 
-  // 4. Far alpine mountain peaks with atmospheric haze gradient
-  const farTop = sky === "morning" ? "#7ea8d4" : sky === "golden" ? "#7e5170" : "#162544";
-  const farBot = sky === "morning" ? "#bddcf4" : sky === "golden" ? "#c9856b" : "#1b2846";
-  const farHi = sky === "morning" ? "rgba(248,252,255,0.52)" : sky === "golden" ? "rgba(255,204,142,0.42)" : "rgba(132,168,218,0.16)";
-  drawRidge(h * 0.80, 108, 0.0024, 0.9, farTop, farBot, farHi, 0.06, h, true);
+  const moonAlpha = lerp(a.moonAlpha, b.moonAlpha, u);
+  if (moonAlpha > 0.02) {
+    const mx = w * 0.76;
+    const my = h * 0.22;
+    ctx.save();
+    ctx.globalAlpha = moonAlpha;
+    const mg = ctx.createRadialGradient(mx, my, 4, mx, my, 88);
+    mg.addColorStop(0, "rgba(255, 244, 212, 0.48)");
+    mg.addColorStop(1, "rgba(255, 244, 212, 0)");
+    ctx.fillStyle = mg;
+    ctx.beginPath();
+    ctx.arc(mx, my, 88, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#fff5d8";
+    ctx.beginPath();
+    ctx.arc(mx, my, 19, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = rgbaStr(lerpColor(a.sky[1], b.sky[1], u), 1);
+    ctx.beginPath();
+    ctx.arc(mx + 8, my - 5, 17, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
 
-  // 5. Distant miniature festival balloons floating above far ridge (atmospheric depth)
-  const dbAlpha = sky === "morning" ? 0.58 : sky === "golden" ? 0.74 : 0.88;
-  for (const b of distantBalloons) {
-    const span = w * 1.45 + 120;
-    const bx = (((b.x * span - camX * 0.10 + t * 2.5) % span) + span) % span - 60;
-    const by = b.y * h + Math.sin(t * b.speed + b.phase) * 5;
-    const r = b.size;
+  // 3. Clouds parallaxing VERTICALLY past you as you climb through the cloud deck!
+  const cTop = rgbaStr(lerpColor(a.cloudTop, b.cloudTop, u));
+  const cMid = rgbaStr(lerpColor(a.cloudMid, b.cloudMid, u));
+  const cSh = rgbaStr(lerpColor(a.cloudSh, b.cloudSh, u));
+  const cClear = "rgba(255,255,255,0)";
+  const vSpan = h + 320;
+  for (const c of clouds) {
+    const hSpan = w + 560;
+    const cx = (((c.x * hSpan + t * c.drift) % hSpan) + hSpan) % hSpan - 280;
+    const cy = (((c.yNorm * vSpan + camAlt * c.vParallax) % vSpan) + vSpan) % vSpan - 160;
+    drawCloud(cx, cy, c.w, c.h, c.puffs, cTop, cMid, cSh, cClear);
+  }
+
+  // 4. Far alpine mountain peaks sinking downward smoothly as you climb
+  const farShift = camAlt * 0.14;
+  drawRidge(
+    h * 0.80 + farShift, 108, 0.0024, 0.9,
+    rgbaStr(lerpColor(a.farTop, b.farTop, u), 1),
+    rgbaStr(lerpColor(a.farBot, b.farBot, u), 1),
+    rgbaStr(lerpColor(a.farHi, b.farHi, u)),
+    h, true
+  );
+
+  // 5. Distant miniature festival balloons across altitude strata
+  const dbAlpha = lerp(0.56, 0.86, envT);
+  const glowStrength = clamp((envT - 0.35) / 0.65, 0, 1);
+  for (const db of distantBalloons) {
+    const bx = db.x * (w - 40) + 20 + Math.sin(t * 0.35 + db.phase) * 14;
+    const by = (((db.yBase * (h + 260) + camAlt * 0.24 - Math.sin(t * db.speed + db.phase) * 6) % (h + 260)) + (h + 260)) % (h + 260) - 100;
+    const r = db.size;
     ctx.save();
     ctx.globalAlpha = dbAlpha;
-    if (sky === "nightglow") {
-      const gg = ctx.createRadialGradient(bx, by + r * 0.15, 1, bx, by + r * 0.15, r * 2.8);
-      gg.addColorStop(0, "rgba(255, 194, 92, 0.72)");
+    if (glowStrength > 0.05) {
+      const gg = ctx.createRadialGradient(bx, by + r * 0.15, 1, bx, by + r * 0.15, r * 3.0);
+      gg.addColorStop(0, `rgba(255, 194, 92, ${(0.76 * glowStrength).toFixed(2)})`);
       gg.addColorStop(1, "rgba(255, 160, 60, 0)");
       ctx.fillStyle = gg;
       ctx.beginPath();
-      ctx.arc(bx, by + r * 0.15, r * 2.8, 0, Math.PI * 2);
+      ctx.arc(bx, by + r * 0.15, r * 3.0, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.fillStyle = b.c1;
+    ctx.fillStyle = db.c1;
     ctx.beginPath();
     ctx.arc(bx, by, r, Math.PI * 0.85, Math.PI * 2.15);
     ctx.lineTo(bx + r * 0.28, by + r * 1.15);
     ctx.lineTo(bx - r * 0.28, by + r * 1.15);
     ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = b.c2;
+    ctx.fillStyle = db.c2;
     ctx.beginPath();
     ctx.ellipse(bx, by, r * 0.36, r * 0.96, 0, 0, Math.PI * 2);
     ctx.fill();
@@ -569,73 +661,67 @@ function renderSky() {
     ctx.restore();
   }
 
-  // 6. Midground sunlit foothills
-  const midTop = sky === "morning" ? "#4e897f" : sky === "golden" ? "#5f3e44" : "#0f1c34";
-  const midBot = sky === "morning" ? "#6da68e" : sky === "golden" ? "#7e4b42" : "#15233c";
-  const midHi = sky === "morning" ? "rgba(224,246,216,0.42)" : sky === "golden" ? "rgba(255,188,108,0.40)" : "rgba(180,150,110,0.12)";
-  drawRidge(h * 0.855, 62, 0.0032, 2.3, midTop, midBot, midHi, 0.14, h, true);
+  // 6. Midground foothills sinking faster
+  const midShift = camAlt * 0.30;
+  drawRidge(
+    h * 0.86 + midShift, 64, 0.0032, 2.3,
+    rgbaStr(lerpColor(a.midTop, b.midTop, u), 1),
+    rgbaStr(lerpColor(a.midBot, b.midBot, u), 1),
+    rgbaStr(lerpColor(a.midHi, b.midHi, u)),
+    h, true
+  );
 
-  // 7. Foreground festival meadow & tiny launch tents
-  const fgTop = sky === "morning" ? "#3f824e" : sky === "golden" ? "#3b3a2b" : "#0a1526";
-  const fgBot = sky === "morning" ? "#265734" : sky === "golden" ? "#1e1a16" : "#050b16";
-  const fgHi = sky === "morning" ? "rgba(196,238,142,0.48)" : sky === "golden" ? "rgba(248,184,96,0.48)" : "rgba(245,176,84,0.22)";
-  const fgPts = drawRidge(h * 0.915, 28, 0.0041, 4.1, fgTop, fgBot, fgHi, 0.24, h, false);
+  // 7. Foreground Launch Meadow & festival tents dropping away beneath you on liftoff
+  const fgShift = camAlt * 0.56;
+  const fgBase = h * 0.925 + fgShift;
+  const fgPts = drawRidge(
+    fgBase, 28, 0.0041, 4.1,
+    rgbaStr(lerpColor(a.fgTop, b.fgTop, u), 1),
+    rgbaStr(lerpColor(a.fgBot, b.fgBot, u), 1),
+    rgbaStr(lerpColor(a.fgHi, b.fgHi, u)),
+    h, false
+  );
 
-  // Soft meadow gradient veil toward bottom dock
-  const meadowGrad = ctx.createLinearGradient(0, h * 0.86, 0, h);
-  if (sky === "morning") {
-    meadowGrad.addColorStop(0, "rgba(44, 102, 62, 0)");
-    meadowGrad.addColorStop(1, "rgba(28, 68, 44, 0.62)");
-  } else if (sky === "golden") {
-    meadowGrad.addColorStop(0, "rgba(38, 28, 22, 0)");
-    meadowGrad.addColorStop(1, "rgba(24, 14, 12, 0.68)");
-  } else {
-    meadowGrad.addColorStop(0, "rgba(6, 12, 24, 0)");
-    meadowGrad.addColorStop(1, "rgba(3, 7, 16, 0.78)");
-  }
-  ctx.fillStyle = meadowGrad;
-  ctx.fillRect(0, h * 0.86, w, h * 0.14);
-
-  // Tiny festival launch tents & warm lantern lights along foreground ridge
-  for (const item of ridgeSeeds) {
-    const span = w * 1.4;
-    const tx = (((item.x * span - camX * 0.24) % span) + span) % span;
-    const idx = clamp(Math.round((tx + 18) / 18), 0, fgPts.length - 1);
-    const ty = fgPts[idx] ? fgPts[idx].y + 4 : h * 0.91;
-    if (item.isTent) {
-      ctx.save();
-      if (sky === "nightglow") {
-        const lg = ctx.createRadialGradient(tx, ty - 2, 1, tx, ty - 2, 18);
-        lg.addColorStop(0, "rgba(255, 198, 102, 0.45)");
-        lg.addColorStop(1, "rgba(255, 160, 60, 0)");
-        ctx.fillStyle = lg;
+  if (fgPts.length) {
+    for (const item of ridgeSeeds) {
+      const tx = item.x * w;
+      const idx = clamp(Math.round((tx + 14) / 14), 0, fgPts.length - 1);
+      const ty = fgPts[idx] ? fgPts[idx].y + 4 : fgBase;
+      if (ty > h + 24) continue;
+      if (item.isTent) {
+        ctx.save();
+        if (glowStrength > 0.15) {
+          const lg = ctx.createRadialGradient(tx, ty - 2, 1, tx, ty - 2, 18);
+          lg.addColorStop(0, `rgba(255, 198, 102, ${(0.5 * glowStrength).toFixed(2)})`);
+          lg.addColorStop(1, "rgba(255, 160, 60, 0)");
+          ctx.fillStyle = lg;
+          ctx.beginPath();
+          ctx.arc(tx, ty - 2, 18, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = glowStrength > 0.55 ? "#d9a452" : item.c;
         ctx.beginPath();
-        ctx.arc(tx, ty - 2, 18, 0, Math.PI * 2);
+        ctx.moveTo(tx - item.w * 0.55, ty + 2);
+        ctx.lineTo(tx, ty - item.w * 0.55);
+        ctx.lineTo(tx + item.w * 0.55, ty + 2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      } else {
+        ctx.strokeStyle = glowStrength > 0.55 ? "rgba(255,220,160,0.45)" : "rgba(255,255,255,0.65)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty + 2);
+        ctx.lineTo(tx, ty - 11);
+        ctx.stroke();
+        ctx.fillStyle = item.c2;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty - 11);
+        ctx.lineTo(tx + 7, ty - 8);
+        ctx.lineTo(tx, ty - 5);
+        ctx.closePath();
         ctx.fill();
       }
-      ctx.fillStyle = sky === "nightglow" ? "#d9a452" : item.c;
-      ctx.beginPath();
-      ctx.moveTo(tx - item.w * 0.55, ty + 2);
-      ctx.lineTo(tx, ty - item.w * 0.55);
-      ctx.lineTo(tx + item.w * 0.55, ty + 2);
-      ctx.closePath();
-      ctx.fill();
-      ctx.restore();
-    } else {
-      // Pennant bunting pole
-      ctx.strokeStyle = sky === "nightglow" ? "rgba(255,220,160,0.4)" : "rgba(255,255,255,0.6)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(tx, ty + 2);
-      ctx.lineTo(tx, ty - 11);
-      ctx.stroke();
-      ctx.fillStyle = item.c2;
-      ctx.beginPath();
-      ctx.moveTo(tx, ty - 11);
-      ctx.lineTo(tx + 7, ty - 8);
-      ctx.lineTo(tx, ty - 5);
-      ctx.closePath();
-      ctx.fill();
     }
   }
 
@@ -647,7 +733,6 @@ const ENVELOPE_PATH = "M90 10 C42 10 12 46 12 91 C12 132 45 158 68 181 L112 181 
 
 function pickPalette(entry, idx) {
   const h = hashStr(entry.id || entry.title || String(idx));
-  // Cycle cleanly across adjacent indices so neighboring balloons never repeat colors!
   const base = PALETTES[idx % PALETTES.length];
   let personDot = base.c1;
   if (Array.isArray(entry.people) && entry.people.length) {
@@ -677,13 +762,10 @@ function buildBalloonSVG(pal, compact) {
   });
 
   const defs = svgEl("defs");
-
-  // Envelope clip path
   const clip = svgEl("clipPath", { id: uid + "-clip" });
   clip.appendChild(svgEl("path", { d: ENVELOPE_PATH }));
   defs.appendChild(clip);
 
-  // 3D sunlit spherical shading overlay
   const shade = svgEl("radialGradient", { id: uid + "-shade", cx: "32%", cy: "30%", r: "78%" });
   shade.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#ffffff", "stop-opacity": "0.34" }));
   shade.appendChild(svgEl("stop", { offset: "40%", "stop-color": "#ffffff", "stop-opacity": "0.06" }));
@@ -691,7 +773,6 @@ function buildBalloonSVG(pal, compact) {
   shade.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#0b1424", "stop-opacity": "0.52" }));
   defs.appendChild(shade);
 
-  // Internal burner glow from the throat
   const glow = svgEl("radialGradient", { id: uid + "-glow", cx: "50%", cy: "90%", r: "85%" });
   glow.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#fff2b6", "stop-opacity": "0.95" }));
   glow.appendChild(svgEl("stop", { offset: "38%", "stop-color": "#ffb13d", "stop-opacity": "0.68" }));
@@ -699,14 +780,12 @@ function buildBalloonSVG(pal, compact) {
   glow.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#ff4a12", "stop-opacity": "0" }));
   defs.appendChild(glow);
 
-  // Wicker basket gradient
   const wicker = svgEl("linearGradient", { id: uid + "-wicker", x1: "0", y1: "0", x2: "1", y2: "0" });
   wicker.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#c99252" }));
   wicker.appendChild(svgEl("stop", { offset: "45%", "stop-color": "#a87139" }));
   wicker.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#6b431d" }));
   defs.appendChild(wicker);
 
-  // Flame gradient
   const flameG = svgEl("linearGradient", { id: uid + "-flame", x1: "0", y1: "1", x2: "0", y2: "0" });
   flameG.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#5ad2ff" }));
   flameG.appendChild(svgEl("stop", { offset: "24%", "stop-color": "#fff5be" }));
@@ -716,36 +795,28 @@ function buildBalloonSVG(pal, compact) {
 
   svg.appendChild(defs);
 
-  // Clipped Envelope Gores & Patterns
   const env = svgEl("g", { "clip-path": `url(#${uid}-clip)` });
   env.appendChild(svgEl("rect", { x: 0, y: 0, width: 180, height: 190, fill: pal.c1 }));
-
-  // Vertical curved fabric gores (realistic 3D panel illusion)
   env.appendChild(svgEl("path", { d: "M90 10 C60 22 40 56 40 94 C40 132 62 158 78 182 L102 182 C118 158 140 132 140 94 C140 56 120 22 90 10 Z", fill: pal.c2 }));
   env.appendChild(svgEl("path", { d: "M90 10 C75 26 67 58 67 94 C67 132 76 158 84 182 L96 182 C104 158 113 132 113 94 C113 58 105 26 90 10 Z", fill: pal.c3 }));
 
   if (!compact) {
     if (pal.pattern === 1) {
-      // Equatorial festival chevron sash
       env.appendChild(svgEl("path", { d: "M8 78 Q90 96 172 78 L172 106 Q90 124 8 106 Z", fill: pal.trim, opacity: "0.92" }));
       env.appendChild(svgEl("path", { d: "M10 89 L28 79 L46 92 L64 81 L82 94 L100 81 L118 94 L136 81 L154 92 L172 80", fill: "none", stroke: pal.c3, "stroke-width": 4.5, "stroke-linejoin": "round" }));
     } else if (pal.pattern === 2) {
-      // Curved horizontal bands
       env.appendChild(svgEl("path", { d: "M8 52 Q90 66 172 52 L172 68 Q90 82 8 68 Z", fill: pal.c3, opacity: "0.92" }));
       env.appendChild(svgEl("path", { d: "M8 108 Q90 126 172 108 L172 128 Q90 144 8 128 Z", fill: pal.trim, opacity: "0.86" }));
     } else if (pal.pattern === 3) {
-      // Crown band & diamond accents
       env.appendChild(svgEl("path", { d: "M8 38 Q90 54 172 38 L172 56 Q90 72 8 56 Z", fill: pal.trim, opacity: "0.84" }));
       for (const dx of [36, 63, 90, 117, 144]) {
         env.appendChild(svgEl("polygon", { points: `${dx},82 ${dx + 9},95 ${dx},108 ${dx - 9},95`, fill: pal.c3, stroke: pal.trim, "stroke-width": 1.5 }));
       }
     } else {
-      // Classic racing stripe waist
       env.appendChild(svgEl("path", { d: "M8 86 Q90 100 172 86 L172 95 Q90 109 8 95 Z", fill: pal.trim, opacity: "0.9" }));
       env.appendChild(svgEl("path", { d: "M8 99 Q90 113 172 99 L172 104 Q90 118 8 104 Z", fill: pal.c3, opacity: "0.85" }));
     }
 
-    // Subtle gore seam lines for ripstop-nylon structure
     const seamPaths = [
       "M90 10 C75 26 67 58 67 94 C67 132 76 158 84 182",
       "M90 10 C105 26 113 58 113 94 C113 132 104 158 96 182",
@@ -756,7 +827,6 @@ function buildBalloonSVG(pal, compact) {
     for (const d of seamPaths) {
       env.appendChild(svgEl("path", { d, fill: "none", stroke: "rgba(18, 28, 42, 0.2)", "stroke-width": 1 }));
     }
-    // Horizontal stitched ripstop ribs
     for (const ry of [44, 72, 102, 132, 158]) {
       env.appendChild(svgEl("path", {
         d: `M10 ${ry} Q90 ${ry + 12} 170 ${ry}`,
@@ -767,13 +837,8 @@ function buildBalloonSVG(pal, compact) {
     }
   }
 
-  // Internal burner glow overlay (intensifies on hover & Night Glow)
   env.appendChild(svgEl("rect", { class: "burner-glow", x: 0, y: 0, width: 180, height: 190, fill: `url(#${uid}-glow)` }));
-
-  // 3D sunlit spherical terminator shading
   env.appendChild(svgEl("rect", { x: 0, y: 0, width: 180, height: 190, fill: `url(#${uid}-shade)` }));
-
-  // Specular sunlit highlight crescent upper-left
   env.appendChild(svgEl("path", {
     d: "M58 26 C38 40 28 62 28 84 C36 62 49 42 70 28 Z",
     fill: "#ffffff",
@@ -781,11 +846,8 @@ function buildBalloonSVG(pal, compact) {
   }));
   svg.appendChild(env);
 
-  // Outer silhouette crispness + skirt collar
   svg.appendChild(svgEl("path", { d: ENVELOPE_PATH, fill: "none", stroke: "rgba(20, 32, 48, 0.28)", "stroke-width": 1.1 }));
   svg.appendChild(svgEl("rect", { x: 67, y: 178, width: 46, height: 7, rx: 2, fill: pal.trim }));
-
-  // Throat shadow & animated propane burner flame
   svg.appendChild(svgEl("ellipse", { cx: 90, cy: 185.5, rx: 19, ry: 3.5, fill: "#281814" }));
   if (!compact) {
     svg.appendChild(svgEl("path", {
@@ -795,19 +857,15 @@ function buildBalloonSVG(pal, compact) {
     }));
   }
 
-  // 4 suspension ropes converging to the wicker gondola
   const ropeAttrs = { stroke: "#5c4128", "stroke-width": compact ? 1.8 : 1.35, "stroke-linecap": "round" };
   svg.appendChild(svgEl("line", { x1: 71, y1: 185, x2: 76, y2: 204, ...ropeAttrs }));
   svg.appendChild(svgEl("line", { x1: 83, y1: 185, x2: 83, y2: 204, ...ropeAttrs }));
   svg.appendChild(svgEl("line", { x1: 97, y1: 185, x2: 97, y2: 204, ...ropeAttrs }));
   svg.appendChild(svgEl("line", { x1: 109, y1: 185, x2: 104, y2: 204, ...ropeAttrs }));
-
-  // Burner steel frame bar
   if (!compact) {
     svg.appendChild(svgEl("rect", { x: 77, y: 196, width: 26, height: 3, rx: 1, fill: "#4a4e54" }));
   }
 
-  // Woven wicker gondola basket
   svg.appendChild(svgEl("rect", { x: 72, y: 204, width: 36, height: 26, rx: 4, fill: `url(#${uid}-wicker)`, stroke: "#4f3116", "stroke-width": 1.2 }));
   svg.appendChild(svgEl("rect", { x: 70, y: 202, width: 40, height: 5, rx: 2, fill: "#6e441f", stroke: "#452910", "stroke-width": 1 }));
   if (!compact) {
@@ -817,7 +875,6 @@ function buildBalloonSVG(pal, compact) {
     for (const vx of [80, 88, 96, 102]) {
       svg.appendChild(svgEl("line", { x1: vx, y1: 207, x2: vx, y2: 229, stroke: "rgba(255, 222, 178, 0.16)", "stroke-width": 1 }));
     }
-    // Tiny leather sandbags
     svg.appendChild(svgEl("circle", { cx: 71, cy: 215, r: 2.6, fill: "#c8a97e", stroke: "#5c4128", "stroke-width": 0.7 }));
     svg.appendChild(svgEl("circle", { cx: 109, cy: 215, r: 2.6, fill: "#c8a97e", stroke: "#5c4128", "stroke-width": 0.7 }));
   }
@@ -843,9 +900,7 @@ function buildFilterParams(cursor) {
 async function reloadFeed(append) {
   const tok = ++feedToken;
   feedError = null;
-  if (!append) {
-    nextCursor = null;
-  }
+  if (!append) nextCursor = null;
   try {
     const jobs = [call("timeline", buildFilterParams(append ? nextCursor : null))];
     if (!append && opSet.has("summary")) {
@@ -891,7 +946,7 @@ function updateChrome() {
   }
   $("q").value = filters.q;
   $("q-clear").hidden = !filters.q;
-  $("btn-order").textContent = prefs.order === "oldest" ? "Oldest ▾" : "Newest ▾";
+  $("btn-order").textContent = prefs.order === "oldest" ? "Oldest ↓" : "Newest ↓";
   $("btn-load-more").hidden = !nextCursor;
 
   renderPeopleBar();
@@ -906,8 +961,7 @@ function renderPeopleBar() {
   if (!peopleOpen || peopleById.size === 0) { bar.hidden = true; return; }
   clear(bar);
   bar.hidden = false;
-  const allBtn = btn("Everyone", "person-chip" + (!filters.person ? " on" : ""), () => { peopleOpen = false; setFilters({ person: "" }); });
-  bar.appendChild(allBtn);
+  bar.appendChild(btn("Everyone", "person-chip" + (!filters.person ? " on" : ""), () => { peopleOpen = false; setFilters({ person: "" }); }));
   for (const p of peopleById.values()) {
     const b = btn("", "person-chip" + (filters.person === p.id ? " on" : ""), () => { peopleOpen = false; setFilters({ person: filters.person === p.id ? "" : p.id }); });
     const dot = el("span", "person-dot");
@@ -955,14 +1009,17 @@ function renderYearCompass() {
     }
     yearRows = Array.from(map.entries()).map(([year, count]) => ({ year, count }));
   }
-  yearRows.sort((a, b) => (prefs.order === "oldest" ? a.year - b.year : b.year - a.year));
+  // Oldest / highest altitude at TOP, newest / meadow at BOTTOM (matches vertical climb!)
+  yearRows.sort((a, b) => (prefs.order === "oldest" ? b.year - a.year : a.year - b.year));
   if (!yearRows.length) return;
   const maxC = Math.max(1, ...yearRows.map((r) => r.count));
-  const limitRows = yearRows.length > 36 ? yearRows.filter((_, i) => i % Math.ceil(yearRows.length / 28) === 0 || i === yearRows.length - 1) : yearRows;
+  const limitRows = yearRows.length > 22
+    ? yearRows.filter((_, i) => i % Math.ceil(yearRows.length / 18) === 0 || i === yearRows.length - 1)
+    : yearRows;
   for (const r of limitRows) {
     const b = btn("", "year-tick" + (filters.year === r.year ? " on" : ""), () => jumpToYear(r.year));
     const bar = el("span", "year-tick-bar");
-    bar.style.setProperty("--bar-h", Math.round(5 + (r.count / maxC) * 11) + "px");
+    bar.style.setProperty("--bar-w", Math.round(4 + (r.count / maxC) * 9) + "px");
     b.appendChild(bar);
     b.appendChild(el("span", "", String(r.year)));
     b.dataset.year = String(r.year);
@@ -975,23 +1032,24 @@ function jumpToYear(year) {
   const hit = rigs.find((r) => yearOf(r.entry.date) === year);
   if (hit && filters.year === null) {
     dismissHint();
-    targetX = clamp(hit.worldX - stageW * 0.5, 0, maxScrollX);
-    velX = 0;
+    targetAlt = clamp(hit.worldAlt - stageH * 0.52, 0, maxAltPx);
+    velAlt = 0;
     kickLoop();
   } else {
     setFilters({ year: filters.year === year ? null : year });
   }
 }
 
-// ---------- Panoramic Balloon Fleet Layout ----------
+// ---------- Vertical Open-Sky 2D Balloon Layout ----------
 function renderFleet(tok, resetCamera) {
   revokeAll(fleetURLs);
   const fleet = $("balloon-fleet");
-  const eraBox = $("era-markers");
+  const bandsBox = $("era-bands");
   const emptyBox = $("sky-empty");
   clear(fleet);
-  clear(eraBox);
+  clear(bandsBox);
   rigs = [];
+  bands = [];
 
   if (feedError) {
     emptyBox.hidden = false;
@@ -999,7 +1057,8 @@ function renderFleet(tok, resetCamera) {
     emptyBox.appendChild(el("h2", "", "Sky temporarily unreachable"));
     emptyBox.appendChild(el("p", "", feedError.message || "Could not load memories."));
     emptyBox.appendChild(btn("Try again", "hud-accent-btn", () => reloadFeed(false)));
-    updateGlideControls();
+    maxAltPx = 0;
+    updateAltimeterControls();
     return;
   }
 
@@ -1008,84 +1067,80 @@ function renderFleet(tok, resetCamera) {
     clear(emptyBox);
     const mini = el("div", "");
     mini.style.display = "inline-block";
-    mini.appendChild(buildBalloonSVG(PALETTES[0], false).cloneNode(true));
-    mini.firstChild.setAttribute("width", "76");
-    mini.firstChild.setAttribute("height", "100");
+    const s = buildBalloonSVG(PALETTES[0], false);
+    s.setAttribute("width", "76");
+    s.setAttribute("height", "100");
+    mini.appendChild(s);
     emptyBox.appendChild(mini);
 
     const hasFilters = !!(filters.q || filters.type || filters.person || filters.year !== null);
     emptyBox.appendChild(el("h2", "", hasFilters ? "No balloons match this view" : "The morning sky is clear"));
     emptyBox.appendChild(el("p", "", hasFilters
       ? "Try clearing a filter or searching for another word to spot more balloons."
-      : "Launch your first memory into the festival sky and watch your timeline fill with color."));
+      : "Launch your first memory from the meadow and climb upward through time."));
     const acts = el("div", "empty-actions");
     if (hasFilters) acts.appendChild(btn("Clear filters", "hud-btn", clearAllFilters));
     if (caps.can.new) acts.appendChild(btn("+ Launch First Balloon", "hud-accent-btn", () => doAction({ kind: "new" })));
     emptyBox.appendChild(acts);
 
-    worldW = stageW;
-    maxScrollX = 0;
-    camX = 0;
-    targetX = 0;
-    velX = 0;
+    maxAltPx = 0;
+    camAlt = 0;
+    targetAlt = 0;
+    velAlt = 0;
     $("surf-hint").hidden = true;
-    $("sky-scrubber").hidden = true;
+    $("load-ceiling").hidden = true;
+    $("altimeter-rail").hidden = true;
+    $("alt-feet").textContent = "0 FT";
+    $("alt-year").textContent = "Clear Sky";
     updateFleetTransform();
-    updateGlideControls();
-    $("horizon-era").textContent = "Clear Sky";
+    updateAltimeterControls();
+    renderSky();
     return;
   }
 
   emptyBox.hidden = true;
 
-  // Responsive spacing so balloons never collide harshly across desktop or 360px phone
-  const compact = stageW <= 560;
+  const compact = stageW <= 540;
   const count = entries.length;
-  const slotStep = compact ? 168 : 206;
-  const padSide = count === 1 ? Math.round(stageW * 0.5) : (compact ? 112 : 165);
-  worldW = count === 1 ? stageW : Math.max(stageW, padSide * 2 + (count - 1) * slotStep);
-  maxScrollX = Math.max(0, worldW - stageW);
+  const altStep = compact ? 200 : 156;
+  const groundOffset = compact ? 236 : 292; // keeps newest balloon hovering right above Launch Meadow
+  const xCols = compact
+    ? [0.28, 0.72]
+    : [0.18, 0.76, 0.47, 0.82, 0.24, 0.58, 0.14, 0.70];
 
-  const usableTop = compact ? 42 : 52;
-  const usableBottom = Math.max(usableTop + 180, stageH - (compact ? 58 : 74));
-  const laneCount = usableBottom - usableTop > 360 ? 3 : 2;
+  const topMargin = compact ? 248 : 272;
   const lastYearSeen = new Set();
+  let highestAlt = groundOffset;
 
   for (let i = 0; i < count; i++) {
     const e = entries[i];
     const h = hashStr(e.id || String(i));
     const pal = pickPalette(e, i);
-    const hasRich = !!(displayablePhoto(e) || (e.type === "video") || (e.type === "audio"));
+    const hasRich = !!(displayablePhoto(e) || e.type === "video" || e.type === "audio");
     const depth = hasRich ? 1 : (h % 3 === 0 ? 0.86 : 0.94);
 
-    // Subtle organic sizing driven by story richness and depth
     const baseWidth = compact
-      ? (count === 1 ? 156 : (hasRich ? 118 : 102))
-      : (count === 1 ? 188 : (hasRich ? 152 : 128));
+      ? (count === 1 ? 156 : (hasRich ? 114 : 98))
+      : (count === 1 ? 192 : (hasRich ? 148 : 126));
     const bw = Math.round(baseWidth * depth);
 
-    const worldX = count === 1
-      ? Math.round(stageW * 0.5)
-      : padSide + i * slotStep + ((h % 29) - 14);
+    const jitterAlt = count === 1 ? 0 : ((h % 34) - 17);
+    const worldAlt = count === 1
+      ? Math.round(stageH * 0.62)
+      : groundOffset + i * altStep + jitterAlt;
+    if (worldAlt > highestAlt) highestAlt = worldAlt;
 
-    // Staggered vertical altitude wave to keep sky airy, layered & non-overlapping
-    const laneIdx = count === 1 ? 0 : (i % laneCount);
-    const laneSpan = Math.max(36, usableBottom - usableTop - (bw * 1.32 + 54));
-    const baseRatio = count === 1
-      ? 0.34
-      : laneCount === 3
-        ? [0.08, 0.54, 0.28][laneIdx]
-        : [0.12, 0.56][laneIdx];
-    const jitter = ((h >>> 6) % 24) - 12;
-    const baseY = clamp(usableTop + Math.round(laneSpan * baseRatio) + jitter, usableTop, Math.max(usableTop, usableBottom - bw * 1.36 - 48));
+    const baseCol = count === 1 ? 0.5 : xCols[i % xCols.length];
+    const jitterX = count === 1 ? 0 : (((h >>> 7) % 100) / 100 - 0.5) * (compact ? 0.05 : 0.07);
+    const xFrac = clamp(baseCol + jitterX, compact ? 0.22 : 0.11, compact ? 0.78 : 0.88);
 
     const rigBtn = el("button", "balloon-rig");
     rigBtn.type = "button";
     rigBtn.dataset.entryId = e.id;
     rigBtn.style.setProperty("--bw", bw + "px");
-    rigBtn.style.setProperty("--tag-max", (compact ? 148 : 186) + "px");
+    rigBtn.style.setProperty("--tag-max", (compact ? 144 : 182) + "px");
     rigBtn.style.setProperty("--glow-tint", pal.glow);
-    rigBtn.style.zIndex = String(10 + Math.round(depth * 10) + (laneIdx === 1 ? 3 : 0));
+    rigBtn.style.zIndex = String(10 + Math.round(depth * 10));
     rigBtn.setAttribute("aria-label", `${e.title || dateText(e.date)} — ${shortDate(e.date)}`);
 
     const lift = el("div", "balloon-lift");
@@ -1095,7 +1150,7 @@ function renderFleet(tok, resetCamera) {
     if (flame) flame.style.animationDelay = `-${(h % 24) / 10}s`;
     art.appendChild(svg);
 
-    // Photo medallion strictly guarded by has_thumb === true (prevents 404 on external odd photos!)
+    // Strictly guard photo thumbnails on has_thumb === true (prevents 404 on external odd photos!)
     const ph = displayablePhoto(e);
     if (ph) {
       const badge = el("div", "balloon-photo-badge");
@@ -1115,16 +1170,13 @@ function renderFleet(tok, resetCamera) {
 
     lift.appendChild(art);
 
-    // Floating readable flight tag below basket
     const tag = el("div", "flight-tag");
     const meta = el("div", "flight-tag-meta");
     const dot = el("span", "flight-tag-dot");
     dot.style.background = pal.dot || pal.c1;
     meta.appendChild(dot);
     meta.appendChild(el("span", "", shortDate(e.date)));
-    if (e.seal && e.seal.status === "verified") {
-      meta.appendChild(el("span", "", "◆"));
-    }
+    if (e.seal && e.seal.status === "verified") meta.appendChild(el("span", "", "◆"));
     tag.appendChild(meta);
     tag.appendChild(el("div", "flight-tag-title", e.title || dateText(e.date)));
     lift.appendChild(tag);
@@ -1139,117 +1191,129 @@ function renderFleet(tok, resetCamera) {
 
     fleet.appendChild(rigBtn);
 
-    // Floating chronological era marker above first balloon of each year
+    // Horizontal altitude-stratum band when a new year begins (skip redundant 0 FT meadow band)
     const yr = yearOf(e.date);
     if (yr !== null && !lastYearSeen.has(yr) && count > 1) {
       lastYearSeen.add(yr);
-      const em = el("div", "era-marker");
-      em.style.left = worldX + "px";
-      em.appendChild(el("span", "era-marker-label", String(yr)));
-      em.appendChild(el("span", "era-marker-stem"));
-      eraBox.appendChild(em);
+      if (i > 0) {
+        const bandAlt = Math.max(24, worldAlt - 56);
+        const band = el("div", "era-band");
+        band.appendChild(el("span", "era-band-label", `${yr} · ${formatFeet(Math.max(0, bandAlt - groundOffset + 56))}`));
+        bandsBox.appendChild(band);
+        bands.push({ el: band, worldAlt: bandAlt, year: yr });
+      }
     }
 
     rigs.push({
       entry: e,
       el: rigBtn,
       artEl: art,
-      worldX,
-      baseY,
+      xFrac,
+      worldAlt,
       bw,
       phase: (h % 628) / 100,
-      speed: 0.58 + ((h % 55) / 100),
-      amp: 5.5 + (h % 6),
-      tiltAmp: 1.4 + ((h % 14) / 10),
+      speed: 0.56 + ((h % 55) / 100),
+      amp: 5.0 + (h % 6),
+      driftAmp: compact ? 3.5 : 8.5,
+      tiltAmp: 1.3 + ((h % 14) / 10),
       depth,
       pal,
       code,
     });
   }
 
+  maxAltPx = count === 1 ? 0 : Math.max(0, highestAlt + topMargin - stageH);
+
+  // Hide vertical altimeter on single-balloon or empty skies with nothing to climb
+  $("altimeter-rail").hidden = maxAltPx <= 2 && !nextCursor;
+
   if (resetCamera) {
-    camX = 0;
-    targetX = 0;
-    velX = 0;
+    camAlt = 0;
+    targetAlt = 0;
+    velAlt = 0;
   } else {
-    camX = clamp(camX, 0, maxScrollX);
-    targetX = clamp(targetX, 0, maxScrollX);
+    camAlt = clamp(camAlt, 0, maxAltPx);
+    targetAlt = clamp(targetAlt, 0, maxAltPx);
   }
 
-  $("surf-hint").hidden = maxScrollX <= 4;
-  $("sky-scrubber").hidden = maxScrollX <= 4;
+  $("surf-hint").hidden = maxAltPx <= 16;
+  lastEnvT = -1;
+  syncAtmosphereCSS(getAtmosphereT());
   updateFleetTransform();
-  updateGlideControls();
+  updateAltimeterControls();
+  renderSky();
   kickLoop();
 }
 
 function updateFleetTransform() {
-  const rounded = -Math.round(camX * 10) / 10;
-  $("balloon-fleet").style.transform = `translate3d(${rounded}px, 0, 0)`;
-  $("era-markers").style.transform = `translate3d(${rounded}px, 0, 0)`;
-
   const t = animTime;
-  const minVis = camX - 280;
-  const maxVis = camX + stageW + 280;
-
   let centerRig = null;
   let bestDist = Infinity;
-  const camCenter = camX + stageW * 0.5;
+  const centerAlt = camAlt + stageH * 0.48;
 
   for (const r of rigs) {
-    const dist = Math.abs(r.worldX - camCenter);
+    const dist = Math.abs(r.worldAlt - centerAlt);
     if (dist < bestDist) { bestDist = dist; centerRig = r; }
 
-    if (r.worldX < minVis || r.worldX > maxVis) {
+    // Position balloon vertically relative to current altitude (0 = bottom meadow)
+    const screenY = stageH - (r.worldAlt - camAlt);
+    if (screenY < -310 || screenY > stageH + 260) {
       r.el.style.visibility = "hidden";
       continue;
     }
     r.el.style.visibility = "visible";
+
     const bob = reduceMotion ? 0 : Math.sin(t * r.speed + r.phase) * r.amp;
+    const drift = reduceMotion ? 0 : Math.sin(t * 0.38 + r.phase) * r.driftAmp;
     const sway = reduceMotion ? 0 : Math.sin(t * r.speed * 0.62 + r.phase + 1.1) * r.tiltAmp;
-    const offset = r.el.offsetWidth ? r.el.offsetWidth * 0.5 : r.bw * 0.5;
-    // Keep flight tag crisp & level while the balloon envelope sways gently!
-    r.el.style.transform = `translate3d(${(r.worldX - offset).toFixed(1)}px, ${(r.baseY + bob).toFixed(1)}px, 0)`;
+
+    const offsetW = r.el.offsetWidth ? r.el.offsetWidth * 0.5 : r.bw * 0.5;
+    const px = clamp(r.xFrac * stageW + drift - offsetW, 4, Math.max(4, stageW - offsetW * 2 - 4));
+    r.el.style.transform = `translate3d(${px.toFixed(1)}px, ${(screenY + bob).toFixed(1)}px, 0)`;
     if (r.artEl) r.artEl.style.transform = `rotate(${sway.toFixed(2)}deg)`;
   }
 
-  // Update horizon compass era label & active year tick
+  for (const b of bands) {
+    const by = stageH - (b.worldAlt - camAlt);
+    if (by < -60 || by > stageH + 60) {
+      b.el.style.visibility = "hidden";
+    } else {
+      b.el.style.visibility = "visible";
+      b.el.style.transform = `translate3d(0, ${by.toFixed(1)}px, 0)`;
+    }
+  }
+
+  // Live Altimeter readout
+  $("alt-feet").textContent = formatFeet(camAlt);
   if (centerRig) {
     const yr = yearOf(centerRig.entry.date);
-    const label = yr !== null ? String(yr) : shortDate(centerRig.entry.date);
+    const label = camAlt < 40 && maxAltPx > 0
+      ? (yr !== null ? `${yr} · Meadow` : "Meadow")
+      : (yr !== null ? String(yr) : shortDate(centerRig.entry.date));
     if (label !== activeYearLabel) {
       activeYearLabel = label;
-      $("horizon-era").textContent = label + (rigs.length > 1 ? ` · ${rigs.length} aloft` : "");
-      for (const b of $("year-compass").children) {
-        b.classList.toggle("on", b.dataset.year === String(yr));
+      $("alt-year").textContent = label;
+      for (const btnEl of $("year-compass").children) {
+        btnEl.classList.toggle("on", btnEl.dataset.year === String(yr));
       }
     }
   }
 
-  // Update scrubber thumb
-  const thumb = $("sky-thumb");
-  if (maxScrollX <= 2) {
-    thumb.style.width = "100%";
-    thumb.style.left = "0%";
-    $("sky-scrubber").setAttribute("aria-valuenow", "0");
-  } else {
-    const ratio = clamp(stageW / worldW, 0.08, 0.65);
-    const frac = clamp(camX / maxScrollX, 0, 1);
-    const leftPct = frac * (1 - ratio) * 100;
-    thumb.style.width = (ratio * 100).toFixed(2) + "%";
-    thumb.style.left = leftPct.toFixed(2) + "%";
-    $("sky-scrubber").setAttribute("aria-valuenow", String(Math.round(frac * 100)));
-  }
+  // Altimeter needle position (0% bottom meadow -> 100% top stratosphere)
+  const frac = maxAltPx > 0 ? clamp(camAlt / maxAltPx, 0, 1) : 0;
+  $("alt-needle").style.bottom = (frac * 100).toFixed(2) + "%";
+  $("alt-track").setAttribute("aria-valuenow", String(Math.round(frac * 100)));
 
-  updateGlideControls();
+  // Show upper-sky Load Earlier button when near top ceiling
+  $("load-ceiling").hidden = !(nextCursor && (maxAltPx <= 20 || camAlt >= maxAltPx - 180));
+
+  updateAltimeterControls();
 }
 
-function updateGlideControls() {
-  const show = maxScrollX > 8;
-  $("glide-left").hidden = !show;
-  $("glide-right").hidden = !show;
-  $("glide-left").disabled = camX <= 2;
-  $("glide-right").disabled = camX >= maxScrollX - 2;
+function updateAltimeterControls() {
+  const canMove = maxAltPx > 8;
+  $("btn-climb").disabled = !canMove || camAlt >= maxAltPx - 2;
+  $("btn-descend").disabled = !canMove || camAlt <= 2;
 }
 
 function dismissHint() {
@@ -1258,7 +1322,15 @@ function dismissHint() {
   $("surf-hint").classList.add("gone");
 }
 
-// ---------- Unified 60fps Animation & Physics Loop ----------
+function nudgeHint() {
+  const h = $("surf-hint");
+  if (h.hidden) return;
+  h.classList.remove("gone", "nudge");
+  void h.offsetWidth;
+  h.classList.add("nudge");
+}
+
+// ---------- Unified 60fps Flight Physics Loop ----------
 function tick(now) {
   if (!lastFrameT) lastFrameT = now;
   const dt = Math.min(0.05, (now - lastFrameT) / 1000);
@@ -1266,32 +1338,33 @@ function tick(now) {
 
   if (!reduceMotion) animTime += dt;
 
-  // Inertial camera glide
-  const prevCam = camX;
+  const prevAlt = camAlt;
+  if (throttleDir !== 0 && maxAltPx > 0) {
+    dismissHint();
+    targetAlt = clamp(targetAlt + throttleDir * 760 * dt, 0, maxAltPx);
+    velAlt = 0;
+  }
+
   if (!isDragging) {
-    if (Math.abs(velX) > 2) {
-      targetX = clamp(targetX + velX * dt, 0, maxScrollX);
-      velX *= Math.pow(0.08, dt);
-      if (targetX <= 0 || targetX >= maxScrollX) velX *= 0.4;
+    if (Math.abs(velAlt) > 2) {
+      targetAlt = clamp(targetAlt + velAlt * dt, 0, maxAltPx);
+      velAlt *= Math.pow(0.08, dt);
+      if (targetAlt <= 0 || targetAlt >= maxAltPx) velAlt *= 0.35;
     } else {
-      velX = 0;
+      velAlt = 0;
     }
-    const lerp = 1 - Math.exp(-9.5 * dt);
-    camX += (targetX - camX) * lerp;
-    if (Math.abs(targetX - camX) < 0.25) camX = targetX;
+    const lerpK = 1 - Math.exp(-9.5 * dt);
+    camAlt += (targetAlt - camAlt) * lerpK;
+    if (Math.abs(targetAlt - camAlt) < 0.25) camAlt = targetAlt;
   } else {
-    camX = clamp(targetX, 0, maxScrollX);
-  }
-  const camMoved = Math.abs(camX - prevCam) > 0.05;
-
-  if (skyDirty || camMoved || !reduceMotion) {
-    renderSky();
-  }
-  if (camMoved || !reduceMotion) {
-    updateFleetTransform();
+    camAlt = clamp(targetAlt, 0, maxAltPx);
   }
 
-  const stillMoving = Math.abs(targetX - camX) > 0.25 || Math.abs(velX) > 2 || isDragging;
+  const altMoved = Math.abs(camAlt - prevAlt) > 0.05;
+  if (skyDirty || altMoved || !reduceMotion) renderSky();
+  if (altMoved || !reduceMotion) updateFleetTransform();
+
+  const stillMoving = throttleDir !== 0 || Math.abs(targetAlt - camAlt) > 0.25 || Math.abs(velAlt) > 2 || isDragging;
   if (!reduceMotion || stillMoving) {
     rafId = requestAnimationFrame(tick);
   } else {
@@ -1307,44 +1380,49 @@ function kickLoop() {
   }
 }
 
-// ---------- Sky Surfing Inputs ----------
+// ---------- Vertical Flight Inputs ----------
 const stage = $("sky-stage");
 
-// Two-finger trackpad scroll (maps both deltaX & deltaY smoothly into horizontal sky glide!)
+// Scroll UP / two-finger pull climbs UP through time!
 stage.addEventListener("wheel", (ev) => {
-  if (openLogId || maxScrollX <= 2 || ev.ctrlKey) return;
-  const delta = Math.abs(ev.deltaX) >= Math.abs(ev.deltaY) ? ev.deltaX : ev.deltaY;
-  if (Math.abs(delta) < 0.5) return;
+  if (openLogId || maxAltPx <= 2 || ev.ctrlKey) return;
+  const dy = ev.deltaY;
+  if (Math.abs(dy) < 0.5) return;
   ev.preventDefault();
+  const unit = ev.deltaMode === 1 ? 30 : ev.deltaMode === 2 ? stageH * 0.6 : 1;
+  const climbDelta = -dy * unit * 1.15;
+  if (climbDelta < 0 && camAlt <= 2) {
+    nudgeHint();
+    return;
+  }
   dismissHint();
-  const unit = ev.deltaMode === 1 ? 30 : ev.deltaMode === 2 ? stageW * 0.6 : 1;
-  targetX = clamp(targetX + delta * unit * 1.15, 0, maxScrollX);
-  velX = delta * unit * 3.8;
+  targetAlt = clamp(targetAlt + climbDelta, 0, maxAltPx);
+  velAlt = climbDelta * 3.4;
   kickLoop();
 }, { passive: false });
 
-// Click-and-drag & touch-drag sky panning with momentum coast
+// Drag sky down to pull higher altitudes down into view (natural physical sky panning)
 stage.addEventListener("pointerdown", (ev) => {
-  if (openLogId || ev.button !== 0 || maxScrollX <= 2) return;
-  if (ev.target.closest(".glide-arrow, .sky-empty")) return;
+  if (openLogId || ev.button !== 0 || maxAltPx <= 2) return;
+  if (ev.target.closest(".load-ceiling-btn, .sky-empty")) return;
   isDragging = true;
   dragMoved = false;
   dragPointerId = ev.pointerId;
-  dragStartX = ev.clientX;
-  dragLastX = ev.clientX;
+  dragStartY = ev.clientY;
+  dragLastY = ev.clientY;
   dragLastT = performance.now();
-  velX = 0;
+  velAlt = 0;
 });
 
 addEventListener("pointermove", (ev) => {
   if (scrubDragging) {
-    updateScrubFromClientX(ev.clientX);
+    updateAltimeterFromClientY(ev.clientY);
     return;
   }
   if (!isDragging || ev.pointerId !== dragPointerId) return;
-  const dx = ev.clientX - dragLastX;
-  const totalDx = ev.clientX - dragStartX;
-  if (!dragMoved && Math.abs(totalDx) > 7) {
+  const dy = ev.clientY - dragLastY;
+  const totalDy = ev.clientY - dragStartY;
+  if (!dragMoved && Math.abs(totalDy) > 7) {
     dragMoved = true;
     dismissHint();
     stage.classList.add("dragging");
@@ -1352,18 +1430,16 @@ addEventListener("pointermove", (ev) => {
   if (dragMoved) {
     const now = performance.now();
     const dt = Math.max(0.008, (now - dragLastT) / 1000);
-    targetX = clamp(targetX - dx * 1.08, 0, maxScrollX);
-    velX = clamp((-dx * 1.08) / dt, -2600, 2600);
+    targetAlt = clamp(targetAlt + dy * 1.15, 0, maxAltPx);
+    velAlt = clamp((dy * 1.15) / dt, -2600, 2600);
     dragLastT = now;
     kickLoop();
   }
-  dragLastX = ev.clientX;
+  dragLastY = ev.clientY;
 });
 
 function endDrag(ev) {
-  if (scrubDragging) {
-    scrubDragging = false;
-  }
+  if (scrubDragging) scrubDragging = false;
   if (!isDragging || (ev && ev.pointerId !== dragPointerId)) return;
   isDragging = false;
   dragPointerId = null;
@@ -1376,35 +1452,61 @@ function endDrag(ev) {
 addEventListener("pointerup", endDrag);
 addEventListener("pointercancel", endDrag);
 
-// Scrubber bar drag/click
-const scrubber = $("sky-scrubber");
-function updateScrubFromClientX(clientX) {
-  const rect = scrubber.getBoundingClientRect();
-  if (!rect.width || maxScrollX <= 0) return;
-  const frac = clamp((clientX - rect.left) / rect.width, 0, 1);
+// Hold-to-fly Burner & Vent buttons
+function bindThrottle(buttonEl, dir) {
+  const start = (ev) => {
+    if (buttonEl.disabled) return;
+    ev.preventDefault();
+    throttleDir = dir;
+    buttonEl.classList.add("firing");
+    kickLoop();
+  };
+  const stop = () => {
+    if (throttleDir === dir) throttleDir = 0;
+    buttonEl.classList.remove("firing");
+  };
+  buttonEl.addEventListener("pointerdown", start);
+  buttonEl.addEventListener("pointerup", stop);
+  buttonEl.addEventListener("pointerleave", stop);
+  buttonEl.addEventListener("pointercancel", stop);
+  buttonEl.addEventListener("click", (ev) => {
+    if (buttonEl.disabled) return;
+    // Quick tap nudges altitude smoothly by ~45% viewport height
+    ev.preventDefault();
+    climbBy(dir * stageH * 0.45);
+  });
+}
+bindThrottle($("btn-climb"), 1);
+bindThrottle($("btn-descend"), -1);
+
+// Vertical Altimeter Track Drag
+const altTrack = $("alt-track");
+function updateAltimeterFromClientY(clientY) {
+  const rect = altTrack.getBoundingClientRect();
+  if (!rect.height || maxAltPx <= 0) return;
+  const frac = clamp(1 - (clientY - rect.top) / rect.height, 0, 1);
   dismissHint();
-  targetX = frac * maxScrollX;
-  velX = 0;
+  targetAlt = frac * maxAltPx;
+  velAlt = 0;
   kickLoop();
 }
-scrubber.addEventListener("pointerdown", (ev) => {
+altTrack.addEventListener("pointerdown", (ev) => {
   ev.preventDefault();
   scrubDragging = true;
-  updateScrubFromClientX(ev.clientX);
+  updateAltimeterFromClientY(ev.clientY);
 });
-scrubber.addEventListener("keydown", (ev) => {
-  if (ev.key === "ArrowLeft") { ev.preventDefault(); glideBy(-stageW * 0.4); }
-  else if (ev.key === "ArrowRight") { ev.preventDefault(); glideBy(stageW * 0.4); }
+altTrack.addEventListener("keydown", (ev) => {
+  if (ev.key === "ArrowUp") { ev.preventDefault(); climbBy(stageH * 0.4); }
+  else if (ev.key === "ArrowDown") { ev.preventDefault(); climbBy(-stageH * 0.4); }
 });
 
-function glideBy(delta) {
+function climbBy(delta) {
+  if (maxAltPx <= 2) return;
   dismissHint();
-  targetX = clamp(targetX + delta, 0, maxScrollX);
-  velX = 0;
+  targetAlt = clamp(targetAlt + delta, 0, maxAltPx);
+  velAlt = 0;
   kickLoop();
 }
-$("glide-left").addEventListener("click", () => glideBy(-stageW * 0.7));
-$("glide-right").addEventListener("click", () => glideBy(stageW * 0.7));
 
 // ---------- Flight Log / Gondola Memory Inspector ----------
 function closeFlightLog() {
@@ -1420,8 +1522,8 @@ function closeFlightLog() {
 function centerBalloonOn(entryId) {
   const rig = rigs.find((r) => r.entry.id === entryId);
   if (!rig) return;
-  targetX = clamp(rig.worldX - stageW * 0.5, 0, maxScrollX);
-  velX = 0;
+  targetAlt = clamp(rig.worldAlt - stageH * 0.56, 0, maxAltPx);
+  velAlt = 0;
   kickLoop();
 }
 
@@ -1440,7 +1542,6 @@ async function openFlightLog(entryId, codeOverride, palOverride, sourceEl) {
   const tok = ++logToken;
   revokeAll(logURLs);
 
-  // Paint awning stripe header to match THIS exact balloon's ripstop palette
   $("flight-awning").style.background = `repeating-linear-gradient(90deg, ${pal.c1} 0 32px, ${pal.c2} 32px 64px, ${pal.c3} 64px 96px)`;
   const miniBox = $("flight-mini-balloon");
   clear(miniBox);
@@ -1747,6 +1848,7 @@ $("btn-order").addEventListener("click", () => {
 $("btn-record").addEventListener("click", () => doAction({ kind: "record" }));
 $("btn-new").addEventListener("click", () => doAction({ kind: "new" }));
 $("btn-load-more").addEventListener("click", () => reloadFeed(true));
+$("load-ceiling").addEventListener("click", () => reloadFeed(true));
 
 $("q").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter") { ev.preventDefault(); setFilters({ q: $("q").value.trim() }); $("q").blur(); }
@@ -1771,7 +1873,6 @@ $("flight-next").addEventListener("click", () => {
   if (idx >= 0 && idx < rigs.length - 1) openFlightLog(rigs[idx + 1].entry.id);
 });
 
-// Two-finger trackpad swipe inside Flight Log
 let logWheelAcc = 0;
 let logWheelAt = 0;
 let logWheelLock = 0;
@@ -1810,10 +1911,10 @@ document.addEventListener("keydown", (ev) => {
     else if (ev.key === "ArrowRight" && idx >= 0 && idx < rigs.length - 1) { ev.preventDefault(); openFlightLog(rigs[idx + 1].entry.id); }
     else if ((ev.key === "z" || ev.key === "Z") && !$("flight-zoom").hidden) { ev.preventDefault(); $("flight-zoom").click(); }
   } else {
-    if (ev.key === "ArrowLeft") { ev.preventDefault(); glideBy(-stageW * 0.45); }
-    else if (ev.key === "ArrowRight") { ev.preventDefault(); glideBy(stageW * 0.45); }
-    else if (ev.key === "Home") { ev.preventDefault(); targetX = 0; velX = 0; kickLoop(); }
-    else if (ev.key === "End") { ev.preventDefault(); targetX = maxScrollX; velX = 0; kickLoop(); }
+    if (ev.key === "ArrowUp" || ev.key === "PageUp") { ev.preventDefault(); climbBy(stageH * 0.45); }
+    else if (ev.key === "ArrowDown" || ev.key === "PageDown") { ev.preventDefault(); climbBy(-stageH * 0.45); }
+    else if (ev.key === "Home") { ev.preventDefault(); targetAlt = 0; velAlt = 0; kickLoop(); }
+    else if (ev.key === "End") { ev.preventDefault(); targetAlt = maxAltPx; velAlt = 0; kickLoop(); }
   }
 });
 
@@ -1871,12 +1972,11 @@ async function init() {
     }
   } catch (_) {}
 
-  // Default atmosphere matches host mode cleanly (dark -> Night Glow, light -> Morning)
   if (savedSky) {
     skyPinnedByUser = true;
     applySky(savedSky);
   } else {
-    applySky(mode === "dark" ? "nightglow" : "morning");
+    applySky(mode === "dark" ? "nightglow" : "auto");
   }
 
   resizeCanvas();
