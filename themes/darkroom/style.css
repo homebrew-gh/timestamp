@@ -717,75 +717,216 @@ html[data-scale="s"] .reel-quote { display: none; }
 .studio-notice p { margin: 0 0 18px; color: var(--muted); font-size: 13.5px; }
 .notice-actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; }
 
-/* ---------- Loupe Lightbox Overlay ---------- */
+/* Unclip from the line & re-clip settle animations */
+.print-slot.unclipping .clothespin {
+  transform: translateX(-50%) translateY(-6px) rotate(-11deg);
+  transition: transform .22s ease-out;
+}
+.print-slot.unclipping .hanging-print {
+  z-index: 8;
+  animation: pullOffLine .3s cubic-bezier(.32, .05, .24, 1) forwards;
+}
+.print-slot.taken .hanging-print {
+  opacity: 0;
+  pointer-events: none;
+}
+.print-slot.reclipping .hanging-print {
+  animation: reclipSettle .56s ease-out forwards;
+}
+@keyframes pullOffLine {
+  0%   { transform: rotate(var(--tilt, 0deg)); opacity: 1; }
+  32%  { transform: translateY(10px) rotate(0deg) scale(1.03); opacity: 1; }
+  100% { transform: translateY(-28px) rotate(0deg) scale(1.12); opacity: 0; }
+}
+@keyframes reclipSettle {
+  0%   { opacity: 0; transform: translateY(-14px) scale(1.05) rotate(0deg); }
+  40%  { opacity: 1; transform: translateY(2px) rotate(calc(var(--tilt, 0deg) + 2.4deg)); }
+  72%  { opacity: 1; transform: rotate(calc(var(--tilt, 0deg) - 1.2deg)); }
+  100% { opacity: 1; transform: rotate(var(--tilt, 0deg)); }
+}
+
+/* ---------- Darkroom Proofing Bench & 35mm Filmstrip Loupe ---------- */
 .loupe-overlay {
   position: fixed; inset: 0; z-index: 40;
   display: flex; flex-direction: column;
-  background: color-mix(in srgb, var(--bg) 96%, transparent);
+  background: color-mix(in srgb, var(--bg) 97%, transparent);
   backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
   overscroll-behavior-x: none;
+  animation: loupeFadeIn .24s ease-out;
+}
+@keyframes loupeFadeIn {
+  0%   { opacity: 0; }
+  100% { opacity: 1; }
+}
+.loupe-lamp-glow {
+  position: absolute; inset: 0; pointer-events: none; z-index: 0;
+  background:
+    radial-gradient(62% 48% at 38% 0%, var(--glow-a), transparent 72%),
+    radial-gradient(80% 55% at 45% 100%, var(--glow-b), transparent 66%),
+    radial-gradient(120% 95% at 42% 48%, transparent 42%, var(--wall-vig) 100%);
 }
 .loupe-bar {
+  position: relative; z-index: 2;
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-  gap: 8px; padding: 10px 18px;
-  border-bottom: 1px solid var(--border); background: var(--panel);
+  gap: 8px; padding: 9px 18px;
+  border-bottom: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
 }
 .loupe-bar-left, .loupe-bar-right { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.safelight-led {
+  width: 8px; height: 8px; border-radius: 50%; flex: none;
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent), 0 0 2px #fff;
+}
 .loupe-code {
-  font-family: var(--font-mono); font-size: 12px; font-weight: 700;
-  letter-spacing: 0.1em; color: var(--edge-ink); margin-right: 4px;
+  font-family: var(--font-mono); font-size: 11.5px; font-weight: 700;
+  letter-spacing: 0.12em; color: var(--edge-ink); margin-right: 6px;
 }
 
 .loupe-body {
+  position: relative; z-index: 1;
   flex: 1; min-height: 0;
-  display: grid; grid-template-columns: minmax(0, 1fr) 340px;
+  display: grid; grid-template-columns: minmax(0, 1fr) 348px;
 }
 .loupe-stage {
   min-width: 0; min-height: 0;
   display: flex; flex-direction: column; justify-content: space-between; overflow: hidden;
 }
+
+/* Proofing easel crop marks framing the print */
+.easel-wrap {
+  position: relative;
+  flex: 1; min-height: 0;
+  display: flex;
+  margin: 14px 18px 10px;
+}
+.crop-mark {
+  position: absolute; width: 16px; height: 16px; pointer-events: none; z-index: 2;
+  border-color: color-mix(in srgb, var(--edge-ink) 55%, transparent);
+  border-style: solid; border-width: 0;
+}
+.crop-mark.tl { top: 0; left: 0; border-top-width: 1.5px; border-left-width: 1.5px; }
+.crop-mark.tr { top: 0; right: 0; border-top-width: 1.5px; border-right-width: 1.5px; }
+.crop-mark.bl { bottom: 0; left: 0; border-bottom-width: 1.5px; border-left-width: 1.5px; }
+.crop-mark.br { bottom: 0; right: 0; border-bottom-width: 1.5px; border-right-width: 1.5px; }
+
 .loupe-media-slot {
   flex: 1; min-height: 0;
   display: flex; align-items: center; justify-content: center;
-  padding: 18px; overflow: auto;
+  padding: 18px 22px; overflow: auto;
 }
 @keyframes developIn {
-  0%   { opacity: .35; filter: contrast(1.2) brightness(.72); transform: scale(.985); }
+  0%   { opacity: .35; filter: contrast(1.2) brightness(.72); transform: scale(.975); }
   100% { opacity: 1; filter: contrast(1) brightness(1); transform: scale(1); }
 }
-.loupe-photo-wrap {
-  max-width: 100%; max-height: 100%; overflow: hidden;
-  border-radius: 2px; border: 8px solid var(--print-paper);
-  background: #0a0a0c; box-shadow: var(--print-shadow-lift);
-  display: flex; align-items: center; justify-content: center;
+
+/* Fiber-base darkroom print mount for photos */
+.loupe-print-mount {
+  position: relative;
+  max-width: 100%; max-height: 100%;
+  background: var(--print-paper);
+  color: var(--print-ink);
+  border: 1px solid var(--print-border);
+  border-radius: 2px;
+  padding: 12px 12px 14px;
+  box-shadow: var(--print-shadow-lift);
+  display: flex; flex-direction: column;
   animation: developIn .42s ease-out;
 }
+.loupe-photo-wrap {
+  position: relative;
+  max-width: 100%; overflow: hidden;
+  background: #0a0a0c;
+  border: 1px solid rgba(20, 16, 12, 0.22);
+  display: flex; align-items: center; justify-content: center;
+}
+.loupe-photo-wrap::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(128deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 32%, transparent 50%);
+}
 .loupe-photo-wrap img {
-  display: block; max-width: 100%; max-height: calc(100vh - 220px); object-fit: contain;
+  display: block; max-width: 100%; max-height: calc(100vh - 285px); object-fit: contain;
   cursor: zoom-in; transition: transform .16s ease-out; transform-origin: center center;
 }
 .loupe-photo-wrap.zoomed img { transform: scale(2.15); cursor: zoom-out; }
+.mount-footer {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  padding-top: 10px;
+}
+.mount-title { font-size: 14px; font-weight: 700; color: var(--print-ink); overflow-wrap: anywhere; }
+.mount-code {
+  font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.08em;
+  color: var(--print-muted); white-space: nowrap;
+}
 
-.loupe-av-box {
-  width: min(680px, 100%); padding: 18px;
-  background: var(--surface); border: 1px solid var(--border-strong);
-  border-radius: var(--radius); display: flex; flex-direction: column; gap: 12px;
+/* 35mm projection gate for video */
+.loupe-cine-gate {
+  width: min(720px, 100%);
+  padding: 16px 26px;
+  background:
+    repeating-linear-gradient(180deg, rgba(255, 255, 255, 0.18) 0 10px, transparent 10px 24px) left 7px top 8px / 10px calc(100% - 16px) no-repeat,
+    repeating-linear-gradient(180deg, rgba(255, 255, 255, 0.18) 0 10px, transparent 10px 24px) right 7px top 8px / 10px calc(100% - 16px) no-repeat,
+    #0e0f12;
+  color: #eee9de;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  box-shadow: var(--print-shadow-lift);
+  display: flex; flex-direction: column; gap: 12px;
   animation: developIn .36s ease-out;
 }
-.loupe-av-box audio, .loupe-av-box video { width: 100%; display: block; }
-.loupe-av-box video { max-height: 55vh; background: #000; border-radius: 2px; }
+.gate-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.12em;
+  text-transform: uppercase; color: #e6a96a;
+}
+.loupe-cine-gate video { width: 100%; max-height: 52vh; background: #000; border-radius: 2px; display: block; }
 
+/* Studio tape console for audio */
+.loupe-tape-deck {
+  width: min(680px, 100%);
+  padding: 18px 20px;
+  background: linear-gradient(165deg, #25211e, #151311);
+  color: #efeae0;
+  border: 1px solid rgba(255, 232, 200, 0.18);
+  border-radius: 4px;
+  box-shadow: var(--print-shadow-lift);
+  display: flex; flex-direction: column; gap: 12px;
+  animation: developIn .36s ease-out;
+}
+.loupe-tape-deck .reel-svg { max-width: 180px; margin: 4px auto; }
+.loupe-tape-deck audio { width: 100%; display: block; }
+.loupe-tape-deck .words span.todo { color: #9c9487; }
+.loupe-tape-deck .words span.said { color: #f1ece2; }
+
+/* Exposure Log / ruled fiber proof sheet for notes, topped with binder clip */
 .loupe-proof-sheet {
-  width: min(660px, 100%); max-height: 100%; overflow-y: auto; padding: 28px 30px;
+  position: relative;
+  width: min(640px, 100%); max-height: 100%; overflow-y: auto;
+  padding: 30px 30px 26px;
   background:
-    repeating-linear-gradient(180deg, transparent 0 25px, var(--note-rule) 25px 26px),
+    repeating-linear-gradient(180deg, transparent 0 25px, var(--note-rule) 25px 26px) 0 58px / 100% calc(100% - 58px) no-repeat,
     var(--note-bg);
   color: var(--print-ink);
   border: 1px solid var(--print-border); border-radius: 2px;
   box-shadow: var(--print-shadow-lift);
   animation: developIn .38s ease-out;
 }
-.loupe-proof-sheet h2 { margin: 4px 0 12px; font-size: clamp(20px, 2.6vw, 28px); line-height: 1.18; color: var(--print-ink); }
+.sheet-clip {
+  position: absolute; top: 0; left: 50%; transform: translateX(-50%);
+  width: 44px; height: 14px;
+  border-radius: 0 0 3px 3px;
+  background: linear-gradient(90deg, var(--pin-b), var(--pin-a) 35%, var(--pin-a) 65%, var(--pin-b));
+  border: 1px solid var(--pin-edge); border-top: 0;
+  box-shadow: 0 3px 6px rgba(0, 0, 0, 0.28);
+}
+.sheet-log-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.1em;
+  text-transform: uppercase; color: #b8381d;
+  padding-bottom: 6px; margin-bottom: 12px;
+  border-bottom: 1.5px solid rgba(184, 56, 29, 0.36);
+}
+.loupe-proof-sheet h2 { margin: 0 0 12px; font-size: clamp(20px, 2.6vw, 28px); line-height: 1.18; color: var(--print-ink); }
 .entry-text { font-size: 15px; line-height: 1.72; white-space: pre-wrap; margin: 0; overflow-wrap: anywhere; }
 .entry-rich { font-size: 15px; line-height: 1.7; overflow-wrap: anywhere; }
 .entry-rich p { margin: 0 0 .75em; }
@@ -798,35 +939,99 @@ html[data-scale="s"] .reel-quote { display: none; }
 .words span.said { color: var(--text); }
 .words span.now { background: var(--accent-soft); color: var(--accent); font-weight: 700; padding: 0 2px; }
 
+/* 35mm Celluloid Perforated Filmstrip Scrubber */
+.filmstrip-housing {
+  background: #0b0c0e;
+  border-top: 1px solid var(--border-strong);
+  padding: 11px 0;
+  background-image:
+    repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.2) 0 10px, transparent 10px 22px),
+    repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.2) 0 10px, transparent 10px 22px);
+  background-size: 100% 6px, 100% 6px;
+  background-position: 8px 3px, 8px calc(100% - 3px);
+  background-repeat: no-repeat;
+}
 .loupe-strip {
-  display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: thin;
-  padding: 8px 14px 10px; border-top: 1px solid var(--border); background: var(--panel);
+  display: flex; align-items: center; gap: 8px; overflow-x: auto; scrollbar-width: thin;
+  padding: 2px 14px;
+}
+.strip-item {
+  flex: none;
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+}
+.strip-code {
+  font-family: var(--font-mono); font-size: 8.5px; letter-spacing: 0.1em;
+  color: rgba(240, 178, 106, 0.78);
 }
 .strip-btn {
-  flex: none; width: 64px; height: 46px; padding: 2px;
-  border: 1.5px solid var(--border); border-radius: 2px;
-  background: var(--frame-bg); color: #d8d3c8;
-  font-family: var(--font-mono); font-size: 9px;
+  flex: none; width: 66px; height: 46px; padding: 2px;
+  border: 1.5px solid rgba(255, 255, 255, 0.2); border-radius: 1px;
+  background: #17181c; color: #d8d3c8;
+  font-family: var(--font-mono); font-size: 8.5px;
   display: flex; align-items: center; justify-content: center; overflow: hidden;
+  transition: border-color .12s, transform .12s;
 }
 .strip-btn img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.strip-btn:hover { border-color: var(--border-strong); color: #fff; }
-.strip-btn.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-
-.loupe-rail {
-  border-left: 1px solid var(--border); background: var(--panel);
-  overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 16px;
+.strip-btn:hover { border-color: rgba(255, 255, 255, 0.6); color: #fff; transform: translateY(-1px); }
+.strip-btn.on {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--accent), 0 0 10px color-mix(in srgb, var(--accent) 45%, transparent);
 }
-.rail-title { margin: 0; font-size: 19px; line-height: 1.24; overflow-wrap: anywhere; }
-.rail-date { font-family: var(--font-mono); font-size: 11px; color: var(--accent); letter-spacing: 0.04em; }
+
+/* Negative Job Envelope Right Rail */
+.loupe-rail {
+  position: relative;
+  border-left: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--panel) 94%, var(--bg));
+  overflow-y: auto; padding: 16px 18px 20px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.envelope-header {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  padding-bottom: 10px; border-bottom: 1px solid var(--border-strong);
+}
+.envelope-tag {
+  font-family: var(--font-mono); font-size: 9.5px; font-weight: 700;
+  letter-spacing: 0.14em; text-transform: uppercase; color: var(--edge-ink);
+}
+.envelope-stamp {
+  padding: 2px 7px;
+  border: 2px solid var(--accent);
+  border-radius: 2px;
+  font-family: var(--font-mono); font-size: 9.5px; font-weight: 800;
+  letter-spacing: 0.16em; text-transform: uppercase;
+  color: var(--accent);
+  transform: rotate(-6deg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.spec-grid {
+  display: grid; grid-template-columns: 74px minmax(0, 1fr);
+  gap: 5px 10px; font-size: 11.5px;
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+}
+.spec-k {
+  font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.1em;
+  text-transform: uppercase; color: var(--muted); padding-top: 2px;
+}
+.spec-v { color: var(--text); overflow-wrap: anywhere; }
+
+.rail-title { margin: 0; font-size: 18px; line-height: 1.24; overflow-wrap: anywhere; }
+.rail-date { font-family: var(--font-mono); font-size: 10.5px; color: var(--accent); letter-spacing: 0.04em; }
 .rail-byline { font-size: 12px; color: var(--muted); }
-.rail-sec { padding-top: 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+.rail-sec { padding-top: 12px; border-top: 1px dashed var(--border-strong); display: flex; flex-direction: column; gap: 8px; }
 .rail-sec h3 {
   margin: 0; font-family: var(--font-mono); font-size: 9.5px; font-weight: 700;
   letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted);
 }
-.wire-item { padding: 7px 0; border-top: 1px dashed var(--border); }
-.wire-item:first-of-type { border-top: 0; padding-top: 0; }
+.wire-item {
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  border-left: 2px solid var(--accent);
+  border-radius: 0 2px 2px 0;
+}
 .wire-kicker {
   font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.08em;
   text-transform: uppercase; color: var(--accent);
@@ -854,9 +1059,10 @@ html[data-scale="s"] .reel-quote { display: none; }
 @media (max-width: 860px) {
   .loupe-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; overflow-y: auto; }
   .loupe-stage { overflow: visible; }
-  .loupe-media-slot { min-height: 240px; overflow: visible; padding: 12px; }
+  .easel-wrap { margin: 10px 10px 8px; }
+  .loupe-media-slot { min-height: 220px; overflow: visible; padding: 12px; }
   .loupe-photo-wrap img { max-height: 55vh; }
-  .loupe-rail { border-left: 0; border-top: 1px solid var(--border); overflow: visible; }
+  .loupe-rail { border-left: 0; border-top: 1px solid var(--border-strong); overflow: visible; }
 }
 
 @media (max-width: 640px) {
@@ -883,11 +1089,19 @@ html[data-scale="s"] .reel-quote { display: none; }
   .print-slot::before { left: -12px; right: -12px; }
   .hanging-print { padding: 6px 6px 8px; }
   .loupe-bar { padding: 8px 10px; }
-  .loupe-proof-sheet { padding: 18px 16px; }
+  .loupe-proof-sheet { padding: 24px 16px 18px; }
+  .loupe-cine-gate { padding: 14px 18px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .print-slot:hover .hanging-print { animation: none !important; }
-  .loupe-photo-wrap, .loupe-av-box, .loupe-proof-sheet { animation: none !important; }
-  .hanging-print, .pick-mark-btn, .loupe-photo-wrap img { transition: none !important; }
+  .print-slot:hover .hanging-print,
+  .print-slot.unclipping .hanging-print,
+  .print-slot.reclipping .hanging-print,
+  .loupe-overlay,
+  .loupe-print-mount,
+  .loupe-cine-gate,
+  .loupe-tape-deck,
+  .loupe-proof-sheet { animation: none !important; }
+  .print-slot.unclipping .clothespin,
+  .hanging-print, .pick-mark-btn, .loupe-photo-wrap img, .strip-btn { transition: none !important; }
 }

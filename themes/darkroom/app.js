@@ -114,6 +114,9 @@ let feedToken = 0;
 let loupeToken = 0;
 let gridURLs = [];
 let loupeURLs = [];
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let unclipTimer = 0;
+let takenSlotId = null;
 let openLoupeId = null;
 let loupeZoomed = false;
 let peopleOpen = false;
@@ -495,7 +498,7 @@ function makeFrameCard(entry, code, tok, globalIdx) {
   const card = el("article", "hanging-print" + (picked ? " picked" : ""));
   card.style.setProperty("--tilt", `${TILTS[(globalIdx || 0) % TILTS.length]}deg`);
 
-  const openBtn = btn("", "frame-open", () => openLoupe(entry.id));
+  const openBtn = btn("", "frame-open", () => unclipAndOpenLoupe(entry.id, slot));
   const vp = el("div", "frame-viewport");
 
   const phThumb = displayablePhoto(entry);
@@ -567,24 +570,61 @@ function makeFrameCard(entry, code, tok, globalIdx) {
   const bottomRow = el("div", "print-margin");
   bottomRow.appendChild(cap);
   bottomRow.appendChild(pickBtn);
-  cap.addEventListener("click", () => openLoupe(entry.id));
+  cap.addEventListener("click", () => unclipAndOpenLoupe(entry.id, slot));
   cap.style.cursor = "pointer";
   card.appendChild(bottomRow);
   slot.appendChild(card);
   return slot;
 }
 
-// ---------- Loupe Lightbox ----------
+// ---------- Unclip / Re-clip & Darkroom Proofing Bench Loupe ----------
+function slotElById(id) {
+  if (!id) return null;
+  return document.querySelector(`.print-slot[data-entry-id="${CSS.escape(id)}"]`);
+}
+function markSlotTaken(id) {
+  if (takenSlotId && takenSlotId !== id) {
+    const prev = slotElById(takenSlotId);
+    if (prev) prev.classList.remove("taken", "unclipping");
+  }
+  takenSlotId = id;
+  const cur = slotElById(id);
+  if (cur) {
+    cur.classList.remove("unclipping");
+    cur.classList.add("taken");
+  }
+}
+function unclipAndOpenLoupe(entryId, slotEl) {
+  clearTimeout(unclipTimer);
+  // Clear any previously unclipping slot so rapid clicks never strand one invisible
+  for (const n of document.querySelectorAll(".print-slot.unclipping")) n.classList.remove("unclipping");
+  if (reduceMotion || !slotEl) {
+    markSlotTaken(entryId);
+    openLoupe(entryId);
+    return;
+  }
+  slotEl.classList.add("unclipping");
+  unclipTimer = setTimeout(() => {
+    markSlotTaken(entryId);
+    openLoupe(entryId);
+  }, 260);
+}
+
 function syncLoupePickButton(id) {
   const b = $("loupe-pick-btn");
   const picked = picksSet.has(id);
   b.classList.toggle("active", picked);
   b.textContent = picked ? "● Circled Select" : "○ Circle Select";
+  const stamp = $("loupe-meta-slot").querySelector(".envelope-stamp");
+  if (stamp) stamp.hidden = !picked;
 }
 
 function closeLoupe() {
+  clearTimeout(unclipTimer);
   loupeToken++;
+  const returningId = takenSlotId || openLoupeId;
   openLoupeId = null;
+  takenSlotId = null;
   loupeZoomed = false;
   revokeURLs(loupeURLs);
   for (const m of $("loupe-overlay").querySelectorAll("audio, video")) m.pause();
@@ -592,19 +632,34 @@ function closeLoupe() {
   clear($("loupe-media-slot"));
   clear($("loupe-meta-slot"));
   clear($("loupe-strip"));
+
+  for (const n of document.querySelectorAll(".print-slot.taken, .print-slot.unclipping")) {
+    n.classList.remove("taken", "unclipping");
+  }
+  if (!reduceMotion && returningId) {
+    const slot = slotElById(returningId);
+    if (slot) {
+      slot.classList.remove("reclipping");
+      void slot.offsetWidth;
+      slot.classList.add("reclipping");
+      setTimeout(() => slot.classList.remove("reclipping"), 580);
+    }
+  }
 }
 
 async function openLoupe(entryId) {
   const tok = ++loupeToken;
   openLoupeId = entryId;
   loupeZoomed = false;
+  markSlotTaken(entryId);
   revokeURLs(loupeURLs);
   for (const m of $("loupe-overlay").querySelectorAll("audio, video")) m.pause();
 
   const overlay = $("loupe-overlay");
   overlay.hidden = false;
   const idx = visibleEntries.findIndex((e) => e.id === entryId);
-  $("loupe-frame-code").textContent = frameCodes.get(entryId) || "FRAME";
+  const fCode = frameCodes.get(entryId) || "01A";
+  $("loupe-frame-code").textContent = `FRAME ${fCode}`;
   $("loupe-prev").disabled = idx <= 0;
   $("loupe-next").disabled = idx < 0 || idx >= visibleEntries.length - 1;
   $("loupe-zoom-btn").hidden = true;
@@ -615,7 +670,7 @@ async function openLoupe(entryId) {
   const metaSlot = $("loupe-meta-slot");
   clear(mediaSlot);
   clear(metaSlot);
-  mediaSlot.appendChild(el("p", "muted-note", "Illuminating frame…"));
+  mediaSlot.appendChild(el("p", "muted-note", "Developing print on proofing easel…"));
 
   let ent;
   try {
@@ -629,12 +684,13 @@ async function openLoupe(entryId) {
   if (tok !== loupeToken) return;
   clear(mediaSlot);
 
-  // Media Stage
+  // Media Stage (tactile physical darkroom mounts)
   const primaryPhoto = (ent.media || []).find((m) => m.kind === "photo");
   const primaryAudio = (ent.media || []).find((m) => m.kind === "audio");
   const primaryVideo = (ent.media || []).find((m) => m.kind === "video");
 
   if (primaryPhoto) {
+    const mount = el("div", "loupe-print-mount");
     const wrap = el("div", "loupe-photo-wrap");
     const img = el("img");
     img.alt = ent.caption || ent.title || "Photograph";
@@ -666,7 +722,13 @@ async function openLoupe(entryId) {
     $("loupe-zoom-btn").onclick = () => toggleZoom(null);
 
     wrap.appendChild(img);
-    mediaSlot.appendChild(wrap);
+    mount.appendChild(wrap);
+    const mf = el("div", "mount-footer");
+    mf.appendChild(el("span", "mount-title", ent.title || dateText(ent.date)));
+    mf.appendChild(el("span", "mount-code", `${fCode} · ${ent.date && ent.date.sort ? ent.date.sort : dateText(ent.date)}`));
+    mount.appendChild(mf);
+    mediaSlot.appendChild(mount);
+
     const p = primaryPhoto.has_thumb
       ? call("media", { mediaId: primaryPhoto.id, kind: "thumb", size: 1080 })
       : call("media", { mediaId: primaryPhoto.id, kind: "original" });
@@ -674,30 +736,61 @@ async function openLoupe(entryId) {
       .catch(() => {
         if (tok === loupeToken) {
           $("loupe-zoom-btn").hidden = true;
-          wrap.replaceWith(el("p", "muted-note", "This photograph couldn't be displayed here (open it in Reader)."));
+          mount.replaceWith(el("p", "muted-note", "This photograph couldn't be displayed here (open it in Reader)."));
         }
       });
-  } else if (primaryAudio || primaryVideo) {
-    const m = primaryVideo || primaryAudio;
-    const box = el("div", "loupe-av-box");
-    const player = el(m.kind);
+  } else if (primaryVideo) {
+    const gate = el("div", "loupe-cine-gate");
+    const gh = el("div", "gate-head");
+    gh.appendChild(el("span", "", `35MM FILM GATE · FRAME ${fCode}`));
+    gh.appendChild(el("span", "", primaryVideo.duration_sec ? dur(primaryVideo.duration_sec) : "REEL"));
+    gate.appendChild(gh);
+    const player = el("video");
     player.controls = true; player.preload = "metadata";
-    box.appendChild(player);
-    call("media", { mediaId: m.id, kind: "proxy" })
-      .catch(() => call("media", { mediaId: m.id, kind: "original" }))
+    gate.appendChild(player);
+    call("media", { mediaId: primaryVideo.id, kind: "proxy" })
+      .catch(() => call("media", { mediaId: primaryVideo.id, kind: "original" }))
+      .then((b) => { if (tok === loupeToken) player.src = trackURL(b, loupeURLs); })
+      .catch(() => { if (tok === loupeToken) player.replaceWith(el("p", "muted-note", "This film reel couldn't be played here.")); });
+    const tr = primaryVideo.transcript || {};
+    if (tr.status === "ready") karaoke(player, primaryVideo, gate, tr.text, tok);
+    else if (tr.status === "pending") gate.appendChild(el("p", "muted-note", "Transcript pending."));
+    else if (tr.status === "failed") gate.appendChild(el("p", "muted-note", "No transcript available."));
+    if (ent.can && ent.can.correct_transcript && tr.status === "ready") {
+      gate.appendChild(btn("Correct transcript", "linkish", () => doAction({ kind: "correct_transcript", entryId: ent.id, mediaId: primaryVideo.id })));
+    }
+    mediaSlot.appendChild(gate);
+  } else if (primaryAudio) {
+    const deck = el("div", "loupe-tape-deck");
+    const dh = el("div", "gate-head");
+    dh.appendChild(el("span", "", `STUDIO TAPE DECK · FRAME ${fCode}`));
+    dh.appendChild(el("span", "", primaryAudio.duration_sec ? dur(primaryAudio.duration_sec) : "AUDIO"));
+    deck.appendChild(dh);
+    deck.appendChild(makeTapeReelSVG());
+    const player = el("audio");
+    player.controls = true; player.preload = "metadata";
+    deck.appendChild(player);
+    call("media", { mediaId: primaryAudio.id, kind: "proxy" })
+      .catch(() => call("media", { mediaId: primaryAudio.id, kind: "original" }))
       .then((b) => { if (tok === loupeToken) player.src = trackURL(b, loupeURLs); })
       .catch(() => { if (tok === loupeToken) player.replaceWith(el("p", "muted-note", "This recording couldn't be played here.")); });
-    const tr = m.transcript || {};
-    if (tr.status === "ready") karaoke(player, m, box, tr.text, tok);
-    else if (tr.status === "pending") box.appendChild(el("p", "muted-note", "Transcript pending."));
-    else if (tr.status === "failed") box.appendChild(el("p", "muted-note", "No transcript available."));
+    const tr = primaryAudio.transcript || {};
+    if (tr.status === "ready") karaoke(player, primaryAudio, deck, tr.text, tok);
+    else if (tr.status === "pending") deck.appendChild(el("p", "muted-note", "Transcript pending."));
+    else if (tr.status === "failed") deck.appendChild(el("p", "muted-note", "No transcript available."));
     if (ent.can && ent.can.correct_transcript && tr.status === "ready") {
-      box.appendChild(btn("Correct transcript", "linkish", () => doAction({ kind: "correct_transcript", entryId: ent.id, mediaId: m.id })));
+      deck.appendChild(btn("Correct transcript", "linkish", () => doAction({ kind: "correct_transcript", entryId: ent.id, mediaId: primaryAudio.id })));
     }
-    mediaSlot.appendChild(box);
+    mediaSlot.appendChild(deck);
   } else {
     const sheet = el("div", "loupe-proof-sheet");
-    sheet.appendChild(el("div", "note-proof-date", dateText(ent.date)));
+    const clip = el("div", "sheet-clip");
+    clip.setAttribute("aria-hidden", "true");
+    sheet.appendChild(clip);
+    const lh = el("div", "sheet-log-head");
+    lh.appendChild(el("span", "", `Exposure Log · Frame ${fCode}`));
+    lh.appendChild(el("span", "", ent.date && ent.date.sort ? ent.date.sort : "UNDATED"));
+    sheet.appendChild(lh);
     sheet.appendChild(el("h2", "", ent.title || dateText(ent.date)));
     if (ent.body_html) {
       const rich = el("div", "entry-rich");
@@ -711,14 +804,28 @@ async function openLoupe(entryId) {
     mediaSlot.appendChild(sheet);
   }
 
-  // Right Inspector Rail
-  metaSlot.appendChild(el("div", "rail-date", dateText(ent.date)));
-  metaSlot.appendChild(el("h2", "rail-title", ent.title || dateText(ent.date)));
-  const by = [];
-  if (ent.owner && ent.owner.display_name) by.push("By " + ent.owner.display_name);
-  if (ent.place) by.push(ent.place);
-  if (ent.filed_by_agent) by.push("Filed by agent");
-  if (by.length) metaSlot.appendChild(el("div", "rail-byline", by.join(" · ")));
+  // Right Rail: Negative Job Envelope
+  const envHead = el("div", "envelope-header");
+  const envInfo = el("div");
+  envInfo.appendChild(el("div", "envelope-tag", `Job Envelope · ${fCode}`));
+  envInfo.appendChild(el("h2", "rail-title", ent.title || dateText(ent.date)));
+  envHead.appendChild(envInfo);
+  const stamp = el("span", "envelope-stamp", "Select");
+  stamp.hidden = !picksSet.has(entryId);
+  envHead.appendChild(stamp);
+  metaSlot.appendChild(envHead);
+
+  const spec = el("div", "spec-grid");
+  const addSpec = (k, v) => {
+    spec.appendChild(el("div", "spec-k", k));
+    spec.appendChild(el("div", "spec-v", v));
+  };
+  addSpec("Date", dateText(ent.date));
+  if (ent.owner && ent.owner.display_name) addSpec("By", ent.owner.display_name);
+  if (ent.place) addSpec("Place", ent.place);
+  if (ent.filed_by_agent) addSpec("Origin", "Filed by agent");
+  addSpec("Access", VIS_WORD[ent.visibility] || ent.visibility || "Private");
+  metaSlot.appendChild(spec);
 
   if ((primaryPhoto || primaryAudio || primaryVideo) && (ent.text || ent.caption)) {
     const sec = el("div", "rail-sec");
@@ -809,6 +916,9 @@ function renderLoupeStrip(activeIdx, tok) {
   const end = Math.min(visibleEntries.length, start + 15);
   for (let i = start; i < end; i++) {
     const e = visibleEntries[i];
+    const item = el("div", "strip-item");
+    const code = frameCodes.get(e.id) || String(i + 1).padStart(2, "0") + "A";
+    item.appendChild(el("span", "strip-code", code));
     const b = btn("", "strip-btn" + (i === activeIdx ? " on" : ""), () => openLoupe(e.id));
     b.title = e.title || dateText(e.date);
     const ph = displayablePhoto(e);
@@ -820,9 +930,10 @@ function renderLoupeStrip(activeIdx, tok) {
         .then((blob) => { if (tok === loupeToken) img.src = trackURL(blob, loupeURLs); })
         .catch(() => {});
     } else {
-      b.textContent = frameCodes.get(e.id) || TYPE_SHORT[e.type] || "—";
+      b.textContent = TYPE_SHORT[e.type] || "—";
     }
-    strip.appendChild(b);
+    item.appendChild(b);
+    strip.appendChild(item);
   }
 }
 

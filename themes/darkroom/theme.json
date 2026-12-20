@@ -1,7 +1,7 @@
 {
   "id": "darkroom",
   "name": "Darkroom",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "api": 1,
   "entry": "index.html",
   "description": "An analog darkroom drying line and Loupe lightbox. Photos, voice tape sleeves, film strips, and field-note slips hang from wall-to-wall wires by wooden clothespins under a warm safelight, swaying as you browse.",
