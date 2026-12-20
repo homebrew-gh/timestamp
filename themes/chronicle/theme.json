@@ -1,0 +1,31 @@
+{
+  "id": "chronicle",
+  "name": "Chronicle",
+  "version": "0.1.0",
+  "api": 1,
+  "entry": "index.html",
+  "description": "A Sunday broadsheet newspaper for your archive. Lead stories above the fold, The Daily Wire from the world that day, multi-column archived editions, and a full-sheet article reader.",
+  "tokens": {
+    "mode": "light",
+    "color.bg": "#ece5d5",
+    "color.surface": "#f7f3e8",
+    "color.text": "#181512",
+    "color.muted": "#595146",
+    "color.accent": "#8c1d18",
+    "color.on_accent": "#ffffff",
+    "color.danger": "#a61c1c",
+    "font.body": "'Georgia', 'Iowan Old Style', 'Times New Roman', serif",
+    "font.heading": "'Georgia', 'Iowan Old Style', 'Times New Roman', serif",
+    "radius": 2,
+    "space": 10,
+    "dark": {
+      "color.bg": "#11100e",
+      "color.surface": "#1b1916",
+      "color.text": "#ede7da",
+      "color.muted": "#a89e8f",
+      "color.accent": "#d98e46",
+      "color.on_accent": "#18120a",
+      "color.danger": "#f27c72"
+    }
+  }
+}

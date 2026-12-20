@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en" data-mode="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Chronicle</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="press-desk">
+    <div class="broadsheet">
+      <header class="masthead">
+        <div class="masthead-top">
+          <div id="ear-left" class="ear-box">
+            <div class="ear-label">Archive Ledger</div>
+            <div id="ear-left-val" class="ear-value">—</div>
+            <div id="ear-left-sub" class="ear-sub">Preparing press</div>
+          </div>
+
+          <div class="masthead-center">
+            <div id="masthead-kicker" class="masthead-kicker">Archive Broadsheet</div>
+            <h1 id="masthead-title" class="masthead-title">Chronicle</h1>
+          </div>
+
+          <div id="ear-right" class="ear-box">
+            <div class="ear-label">Edition</div>
+            <div id="ear-right-val" class="ear-value">Sunday</div>
+            <div id="ear-right-sub" class="ear-sub">Latest first</div>
+          </div>
+        </div>
+
+        <div class="dateline-bar">
+          <span id="dateline-text" class="dateline-text">Loading dispatches…</span>
+          <div class="dateline-actions">
+            <button id="btn-order" type="button" class="press-btn subtle">Newest first</button>
+            <button id="btn-surprise" type="button" class="press-btn subtle">✦ Surprise Story</button>
+            <button id="btn-record" type="button" class="press-btn accent" hidden>● Record</button>
+            <button id="btn-new" type="button" class="press-btn" hidden>+ File Story</button>
+          </div>
+        </div>
+
+        <div class="desk-nav">
+          <nav id="sections" class="section-tabs" aria-label="Newspaper sections">
+            <button type="button" data-type="" class="on">Front Page</button>
+            <button type="button" data-type="text">Dispatches</button>
+            <button type="button" data-type="audio">Voice Wire</button>
+            <button type="button" data-type="photo">Photo Desk</button>
+            <button type="button" data-type="video">Newsreel</button>
+          </nav>
+
+          <div class="search-wrap" role="search">
+            <span class="search-icon" aria-hidden="true">⌕</span>
+            <input id="q" type="search" placeholder="Search the morgue… (/)" aria-label="Search archive" autocomplete="off">
+            <button id="q-clear" type="button" class="search-clear" aria-label="Clear search" hidden>✕</button>
+          </div>
+
+          <button id="btn-people-dir" type="button" class="dir-btn" aria-expanded="false" aria-controls="people-drawer">People Index ▾</button>
+        </div>
+
+        <div id="people-drawer" class="people-drawer" hidden></div>
+        <div id="active-filters" class="active-filters" hidden></div>
+        <nav id="year-strip" class="year-strip" aria-label="Browse by year" hidden></nav>
+      </header>
+
+      <main id="front-page" class="front-page">
+        <section id="lead-zone" class="lead-zone" aria-live="polite"></section>
+
+        <section id="editions-zone" class="editions-zone" hidden>
+          <div class="section-banner">
+            <span id="editions-banner-title">Archived Editions</span>
+            <span id="editions-banner-count" class="section-banner-count"></span>
+          </div>
+          <div id="editions-grid" class="editions-grid"></div>
+          <div id="editions-more" class="editions-more" hidden>
+            <button id="btn-load-more" type="button" class="press-btn">Load Earlier Editions</button>
+          </div>
+        </section>
+      </main>
+
+      <section id="article-view" class="article-view" hidden aria-live="polite"></section>
+
+      <footer class="colophon">
+        <span id="colophon-text">TimeStamp Chronicle</span>
+      </footer>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
