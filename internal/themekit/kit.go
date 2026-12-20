@@ -136,6 +136,9 @@ func (in *Instance) Close() {
 		_ = in.srv.Shutdown(ctx)
 		cancel()
 	}
+	if in.api != nil {
+		_ = in.api.Close()
+	}
 	if in.db != nil {
 		_ = in.db.Close()
 	}

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -265,7 +266,10 @@ func runServe(args []string) int {
 	} else if ran {
 		fmt.Printf("startup backup written: %s\n", p)
 	}
+	var backupWg sync.WaitGroup
+	backupWg.Add(1)
 	go func() {
+		defer backupWg.Done()
 		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
 		for {
@@ -286,19 +290,22 @@ func runServe(args []string) int {
 		errCh <- srv.ListenAndServe()
 	}()
 
+	exitCode := 0
 	select {
 	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutCtx)
-		return 0
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintf(os.Stderr, "server error: %v\n", err)
-			return 1
+			exitCode = 1
 		}
-		return 0
 	}
+	stop()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutCtx)
+	backupWg.Wait()
+	_ = handler.Close()
+	return exitCode
 }
 
 func runBootstrap(args []string) int {

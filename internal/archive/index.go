@@ -455,18 +455,18 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 			}
 			opts.KnownMediaIDs[med.ID] = true
 		}
-		medRole := med.Role
-		if medRole == "" {
-			medRole = "primary"
+		medRole, okRole := normalizeMediaRole(med.Role)
+		if !okRole && opts.Warnings != nil {
+			*opts.Warnings = append(*opts.Warnings, fmt.Sprintf("unknown media role %q on %s/%s; indexing as %s", med.Role, m.ID, med.ID, medRole))
 		}
 		medOrigin := med.Origin
 		if medOrigin == "" {
 			medOrigin = "local"
 		}
 		mst := st.Media[med.ID]
-		trStatus := mst.Transcript.Status
-		if trStatus == "" {
-			trStatus = "none"
+		trStatus, okTr := normalizeTranscriptStatus(mst.Transcript.Status)
+		if !okTr && opts.Warnings != nil {
+			*opts.Warnings = append(*opts.Warnings, fmt.Sprintf("unknown transcript_status %q on %s/%s; indexing as %s", mst.Transcript.Status, m.ID, med.ID, trStatus))
 		}
 		var trText *string
 		if corr, ok := m.TranscriptCorrections[med.ID]; ok {
@@ -475,10 +475,8 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 		} else if mst.Transcript.Text != nil {
 			trText = mst.Transcript.Text
 		}
-		if encMode == "none" && trText != nil {
-			transcriptsSB.WriteString(*trText)
-			transcriptsSB.WriteByte(' ')
-		} else if encMode != "none" {
+		origTrText := trText
+		if encMode != "none" {
 			trText = nil
 		}
 		dur := med.DurationSec
@@ -495,19 +493,29 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 				height = mst.Probe.Height
 			}
 		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO media_assets (
-				id, entry_id, role, origin, external_ref, original_relpath,
-				proxy_relpath, thumb_400_relpath, thumb_1080_relpath, words_relpath, vtt_relpath,
-				transcript_status, transcript_model, transcript_text, mime, bytes, sha256,
-				duration_sec, width, height, capture_note
-			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			med.ID, m.ID, medRole, medOrigin, med.ExternalRef, med.OriginalRelpath,
-			mst.ProxyRelpath, mst.Thumb400Relpath, mst.Thumb1080Relpath, mst.Transcript.WordsRelpath, mst.Transcript.VTTRelpath,
-			trStatus, mst.Transcript.Model, trText, med.Mime, med.Bytes, med.SHA256,
-			dur, width, height, med.CaptureNote,
-		); err != nil {
-			return fmt.Errorf("insert media_asset %s: %w", med.ID, err)
+		if spErr := withSavepoint(ctx, tx, "sp_media_asset", func() error {
+			_, e := tx.ExecContext(ctx,
+				`INSERT INTO media_assets (
+					id, entry_id, role, origin, external_ref, original_relpath,
+					proxy_relpath, thumb_400_relpath, thumb_1080_relpath, words_relpath, vtt_relpath,
+					transcript_status, transcript_model, transcript_text, mime, bytes, sha256,
+					duration_sec, width, height, capture_note
+				) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				med.ID, m.ID, medRole, medOrigin, med.ExternalRef, med.OriginalRelpath,
+				mst.ProxyRelpath, mst.Thumb400Relpath, mst.Thumb1080Relpath, mst.Transcript.WordsRelpath, mst.Transcript.VTTRelpath,
+				trStatus, mst.Transcript.Model, trText, med.Mime, med.Bytes, med.SHA256,
+				dur, width, height, med.CaptureNote,
+			)
+			return e
+		}); spErr != nil {
+			if opts.Warnings != nil {
+				*opts.Warnings = append(*opts.Warnings, fmt.Sprintf("skipped media_asset %s on %s: %v", med.ID, m.ID, spErr))
+			}
+			continue
+		}
+		if encMode == "none" && origTrText != nil {
+			transcriptsSB.WriteString(*origTrText)
+			transcriptsSB.WriteByte(' ')
 		}
 		if opts.MediaAssetsIndexed != nil {
 			*opts.MediaAssetsIndexed++

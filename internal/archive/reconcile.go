@@ -113,13 +113,18 @@ func ReconcileStartup(ctx context.Context, dataDir string, sqlDB *sql.DB, locker
 			} else if pc != ParseCaseValid || ValidateUUID(archManifest.ID) != nil || strings.TrimSpace(archManifest.Slug) == "" {
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("undecodable archive.json in %s (kept on disk)", de.Name()))
 			}
-			if pc != ParseCaseValid || ValidateUUID(archManifest.ID) != nil {
+			if pc != ParseCaseValid || ValidateUUID(archManifest.ID) != nil || strings.TrimSpace(archManifest.Slug) == "" {
 				var dbID string
 				if qErr := sqlDB.QueryRowContext(ctx, `SELECT id FROM archives WHERE slug = ?`, de.Name()).Scan(&dbID); qErr == nil && dbID != "" {
 					archManifest = ArchiveManifest{ID: dbID, Slug: de.Name()}
 				} else {
 					continue
 				}
+			} else if normKind, okKind := normalizeArchiveKind(archManifest.Kind); !okKind {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("unknown archive.json kind %q in %s; indexing as %s", archManifest.Kind, de.Name(), normKind))
+				archManifest.Kind = normKind
+			} else {
+				archManifest.Kind = normKind
 			}
 		}
 
@@ -248,16 +253,21 @@ func ReconcileStartup(ctx context.Context, dataDir string, sqlDB *sql.DB, locker
 		seenExternalExt := map[string]string{}
 		for i := range winners {
 			m := winners[i].cand.parsed.Manifest
-			if m.ExternalID != nil && *m.ExternalID != "" && winners[i].state.DeletedUTC == nil {
-				extKey := m.OwnerUsername + "\x00" + *m.ExternalID
-				if winID, dup := seenExternalExt[extKey]; dup {
-					winners[i].extCollisionWinner = winID
-					winners[i].rawExternalID = *m.ExternalID
-					winners[i].wantExternalID = nil
-				} else {
-					seenExternalExt[extKey] = m.ID
+			if m.ExternalID != nil && *m.ExternalID != "" {
+				if winners[i].state.DeletedUTC != nil {
 					extVal := *m.ExternalID
 					winners[i].wantExternalID = &extVal
+				} else {
+					extKey := m.OwnerUsername + "\x00" + *m.ExternalID
+					if winID, dup := seenExternalExt[extKey]; dup {
+						winners[i].extCollisionWinner = winID
+						winners[i].rawExternalID = *m.ExternalID
+						winners[i].wantExternalID = nil
+					} else {
+						seenExternalExt[extKey] = m.ID
+						extVal := *m.ExternalID
+						winners[i].wantExternalID = &extVal
+					}
 				}
 			}
 			for _, med := range m.Media {
@@ -485,7 +495,9 @@ func reconcileArchiveCatalog(ctx context.Context, dataDir, archDir, archiveID st
 	}
 	desiredEntIDs := map[string]bool{}
 	desiredEvIDs := map[string]bool{}
-	// Keep DB entity/event IDs belonging to skipped catalog files untouched.
+	skippedEntIDs := map[string]bool{}
+	skippedEvIDs := map[string]bool{}
+	// Keep DB entity/event IDs (and their record_links) belonging to skipped catalog files untouched.
 	if skipArchCat || len(skipPrivUIDs) > 0 {
 		if er, eErr := tx.QueryContext(ctx, `SELECT id, visibility, COALESCE(owner_user_id, '') FROM entities WHERE archive_id = ?`, archiveID); eErr == nil {
 			for er.Next() {
@@ -494,6 +506,7 @@ func reconcileArchiveCatalog(ctx context.Context, dataDir, archDir, archiveID st
 					if (vis == "archive" && skipArchCat) || (vis == "private" && skipPrivUIDs[oid]) {
 						validEntIDs[id] = true
 						desiredEntIDs[id] = true
+						skippedEntIDs[id] = true
 					}
 				}
 			}
@@ -505,6 +518,7 @@ func reconcileArchiveCatalog(ctx context.Context, dataDir, archDir, archiveID st
 				if sr.Scan(&id, &vis, &oid) == nil {
 					if (vis == "archive" && skipArchCat) || (vis == "private" && skipPrivUIDs[oid]) {
 						desiredEvIDs[id] = true
+						skippedEvIDs[id] = true
 					}
 				}
 			}
@@ -688,7 +702,7 @@ func reconcileArchiveCatalog(ctx context.Context, dataDir, archDir, archiveID st
 			parts := strings.SplitN(k, "|", 4)
 			entF, evF := parts[0], parts[1]
 			// Preserve links whose owning entity/event belonged to a skipped undecodable catalog file!
-			if (entF != "" && desiredEntIDs[entF]) || (evF != "" && desiredEvIDs[evF]) {
+			if (entF != "" && skippedEntIDs[entF]) || (evF != "" && skippedEvIDs[evF]) {
 				continue
 			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM record_links WHERE id = ?`, rid); err != nil {
@@ -1316,10 +1330,7 @@ func entryMediaStateMatchesDB(ctx context.Context, sqlDB *sql.DB, m EntryManifes
 			return false
 		}
 		mst := st.Media[med.ID]
-		trStatus := mst.Transcript.Status
-		if trStatus == "" {
-			trStatus = "none"
-		}
+		trStatus, _ := normalizeTranscriptStatus(mst.Transcript.Status)
 		var trText *string
 		if corr, okC := m.TranscriptCorrections[med.ID]; okC {
 			c := corr

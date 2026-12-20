@@ -303,9 +303,13 @@ func (w *Worker) RunOne(ctx context.Context, j Job) error {
 	cancel()
 	<-hbDone
 
+	// Finalize job status with a short detached context so graceful shutdown does not strand running jobs.
+	finCtx, finCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer finCancel()
+
 	if runErr == nil {
 		// Handler may have already committed done via FinishFencedDoneTx; if still running, finalize here.
-		_, err := w.db.ExecContext(ctx,
+		_, err := w.db.ExecContext(finCtx,
 			`UPDATE jobs SET status = 'done', leased_by = NULL, lease_expires_utc = NULL, last_error = NULL
 			  WHERE id = ? AND status = 'running' AND leased_by = ?`,
 			j.ID, w.id,
@@ -315,6 +319,21 @@ func (w *Worker) RunOne(ctx context.Context, j Job) error {
 
 	if errors.Is(runErr, ErrLeaseLost) {
 		return nil
+	}
+
+	if ctx.Err() != nil && errors.Is(runErr, context.Canceled) {
+		nowStr := w.now().UTC().Format(time.RFC3339)
+		_, err := w.db.ExecContext(finCtx,
+			`UPDATE jobs
+			    SET status = 'queued',
+			        attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+			        run_after_utc = ?,
+			        leased_by = NULL,
+			        lease_expires_utc = NULL
+			  WHERE id = ? AND status = 'running' AND leased_by = ?`,
+			nowStr, j.ID, w.id,
+		)
+		return err
 	}
 
 	var def *DeferError
@@ -328,7 +347,7 @@ func (w *Worker) RunOne(ctx context.Context, j Job) error {
 		if len(msg) > 1000 {
 			msg = msg[:1000]
 		}
-		_, err := w.db.ExecContext(ctx,
+		_, err := w.db.ExecContext(finCtx,
 			`UPDATE jobs
 			    SET status = 'queued',
 			        attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
@@ -350,7 +369,7 @@ func (w *Worker) RunOne(ctx context.Context, j Job) error {
 	}
 
 	if isPerm || j.Attempts >= j.MaxAttempts {
-		_, err := w.db.ExecContext(ctx,
+		_, err := w.db.ExecContext(finCtx,
 			`UPDATE jobs SET status = 'failed', leased_by = NULL, lease_expires_utc = NULL, last_error = ?
 			  WHERE id = ? AND status = 'running' AND leased_by = ?`,
 			errMsg, j.ID, w.id,
@@ -360,7 +379,7 @@ func (w *Worker) RunOne(ctx context.Context, j Job) error {
 
 	delay := BackoffDelay(j.Attempts)
 	nextRun := w.now().UTC().Add(delay).Format(time.RFC3339)
-	_, err := w.db.ExecContext(ctx,
+	_, err := w.db.ExecContext(finCtx,
 		`UPDATE jobs SET status = 'queued', run_after_utc = ?, leased_by = NULL, lease_expires_utc = NULL, last_error = ?
 		  WHERE id = ? AND status = 'running' AND leased_by = ?`,
 		nextRun, errMsg, j.ID, w.id,

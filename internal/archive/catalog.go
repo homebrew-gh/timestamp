@@ -154,11 +154,19 @@ func readEntitiesFileWithRaw(path string) (EntitiesFile, map[string]any, error) 
 }
 
 func writeEntitiesFilePreservingUnknown(path string, curRaw map[string]any, ef EntitiesFile) error {
-	out, err := mergeStructOverRaw(curRaw, ef, nil, nil, map[string][]string{
+	out, err := mergeStructOverRawWithNested(curRaw, ef, nil, nil, map[string][]string{
 		"entities":       {"id"},
 		"entity_links":   {"id"},
 		"entity_same_as": {"entity_id+same_as_entity_id"},
 		"shared_events":  {"id"},
+	}, map[string]nestedArrayMergeSpec{
+		"entities": {
+			exactNumKeys:  map[string]bool{"extensions": true},
+			arrayItemKeys: map[string][]string{"links": {"ref+relation", "ref"}},
+		},
+		"shared_events": {
+			arrayItemKeys: map[string][]string{"links": {"ref+relation", "ref"}},
+		},
 	})
 	if err != nil {
 		return err
@@ -431,7 +439,7 @@ func PromoteSharedEventOnDisk(locker *EntryLocker, archiveDir, ownerUsername, ev
 }
 
 func carryPromotedRawArrayItem(archRaw, privRaw map[string]any, field, id string) map[string]any {
-	if archRaw == nil || privRaw == nil {
+	if privRaw == nil {
 		return archRaw
 	}
 	pArr, ok := privRaw[field].([]any)
@@ -441,8 +449,11 @@ func carryPromotedRawArrayItem(archRaw, privRaw map[string]any, field, id string
 	for _, item := range pArr {
 		m, ok := item.(map[string]any)
 		if ok && m["id"] == id {
+			if archRaw == nil {
+				archRaw = map[string]any{}
+			}
 			aArr, _ := archRaw[field].([]any)
-			archRaw[field] = append(aArr, m)
+			archRaw[field] = append(aArr, cloneJSONValue(m))
 			break
 		}
 	}

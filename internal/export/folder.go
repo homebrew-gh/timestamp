@@ -110,16 +110,29 @@ func ExportFolder(
 		opts.Now = time.Now().UTC()
 	}
 
+	if strings.TrimSpace(archiveSlug) == "" || strings.ContainsAny(archiveSlug, `/\`) || archiveSlug == "." || archiveSlug == ".." || strings.Contains(archiveSlug, "..") {
+		return nil, fmt.Errorf("%w: unsafe archive slug %q", archive.ErrInvalid, archiveSlug)
+	}
+	if callerUsername != "" && (strings.ContainsAny(callerUsername, `/\`) || callerUsername == "." || callerUsername == ".." || strings.Contains(callerUsername, "..")) {
+		return nil, fmt.Errorf("%w: unsafe caller username %q", archive.ErrInvalid, callerUsername)
+	}
+
 	absDataDir, err := filepath.Abs(filepath.Clean(dataDir))
 	if err != nil {
 		return nil, err
 	}
 	dataDir = absDataDir
-	archiveDir := filepath.Join(dataDir, "archives", archiveSlug)
+	archiveDir, err := archive.SafeJoinInside(filepath.Join(dataDir, "archives"), archiveSlug)
+	if err != nil {
+		return nil, fmt.Errorf("%w: unsafe archive slug %q", archive.ErrInvalid, archiveSlug)
+	}
 	exportsParent := filepath.Join(archiveDir, "exports")
 	dirPerm := os.FileMode(0o755)
 	if privateOnly && callerUsername != "" {
-		exportsParent = filepath.Join(archiveDir, "exports", "private", callerUsername)
+		exportsParent, err = archive.SafeJoinInside(filepath.Join(archiveDir, "exports", "private"), callerUsername)
+		if err != nil {
+			return nil, fmt.Errorf("%w: unsafe caller username %q", archive.ErrInvalid, callerUsername)
+		}
 		dirPerm = 0o700
 	}
 	if err := os.MkdirAll(exportsParent, dirPerm); err != nil {
@@ -153,11 +166,42 @@ func ExportFolder(
 			}
 		}
 	}
-	if !privateOnly || opts.IncludeOwnLegacy {
+	var warnings []string
+	if !privateOnly {
 		src := filepath.Join(archiveDir, "legacy.json")
 		if _, err := os.Stat(src); err == nil {
 			if err := archive.CopyFileAtomic(src, filepath.Join(stagingDir, "legacy.json"), 0o644); err != nil {
 				return nil, err
+			}
+		}
+	} else if opts.IncludeOwnLegacy && callerUsername != "" {
+		src := filepath.Join(archiveDir, "legacy.json")
+		if rawLeg, err := os.ReadFile(src); err == nil {
+			var leg archive.LegacyFile
+			if pc, pcErr := archive.ParseCatalogJSON(rawLeg, &leg); pc != archive.ParseCaseValid {
+				warnings = append(warnings, fmt.Sprintf("skipped undecodable legacy.json: %v", pcErr))
+			} else {
+				filtered := archive.LegacyFile{
+					Configs:  []archive.LegacyConfigManifest{},
+					Requests: []archive.LegacyRequestManifest{},
+				}
+				for _, lc := range leg.Configs {
+					if lc.Username == callerUsername {
+						filtered.Configs = append(filtered.Configs, lc)
+					}
+				}
+				for _, lr := range leg.Requests {
+					if lr.TargetUsername == callerUsername {
+						filtered.Requests = append(filtered.Requests, lr)
+					}
+				}
+				outLeg, err := archive.MarshalCanonical(filtered)
+				if err != nil {
+					return nil, err
+				}
+				if err := archive.WriteFileAtomic(filepath.Join(stagingDir, "legacy.json"), outLeg, 0o644); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -188,7 +232,6 @@ func ExportFolder(
 	worldDayCount := 0
 	referencedDates := map[string]bool{}
 	var skipped []SkippedEntry
-	var warnings []string
 	exportsRoot := filepath.Join(archiveDir, "exports")
 
 	recordSkip := func(entryPath, eid, reason string) {
@@ -204,7 +247,7 @@ func ExportFolder(
 		warnings = append(warnings, fmt.Sprintf("skipped entry %s: %s", rel, reason))
 	}
 
-	// Collect exact-depth entry directories per allowed root (SCHEMA.md §6, R4-S7).
+	// Collect exact-depth entry directories per bucket root without mutating disk (SCHEMA.md §6, R4-S7).
 	scanExportRoot := func(bucketRoot string) []string {
 		var out []string
 		years, err := os.ReadDir(bucketRoot)
@@ -234,26 +277,67 @@ func ExportFolder(
 		return out
 	}
 
-	var candidateDirs []string
-	if !privateOnly {
-		candidateDirs = append(candidateDirs, scanExportRoot(filepath.Join(archiveDir, "family"))...)
-	}
-	if opts.IncludeOwnPrivate && callerUsername != "" {
-		candidateDirs = append(candidateDirs, scanExportRoot(filepath.Join(archiveDir, "private", callerUsername))...)
-	}
-	if opts.IncludeOwnLegacy && callerUsername != "" {
-		candidateDirs = append(candidateDirs, scanExportRoot(filepath.Join(archiveDir, "legacy", callerUsername))...)
+	allowedDir := map[string]bool{}
+	var allCandidates []string
+	seenCandDir := map[string]bool{}
+	addCandidates := func(dirs []string, allowed bool) {
+		for _, d := range dirs {
+			if !seenCandDir[d] {
+				seenCandDir[d] = true
+				allCandidates = append(allCandidates, d)
+			}
+			if allowed {
+				allowedDir[d] = true
+			}
+		}
 	}
 
-	for _, path := range candidateDirs {
+	// Track which directories are within the caller's allowed roots.
+	addCandidates(scanExportRoot(filepath.Join(archiveDir, "family")), !privateOnly)
+	if opts.IncludeOwnPrivate && callerUsername != "" {
+		if privDir, pErr := archive.SafeJoinInside(filepath.Join(archiveDir, "private"), callerUsername); pErr == nil {
+			addCandidates(scanExportRoot(privDir), true)
+		}
+	}
+	if opts.IncludeOwnLegacy && callerUsername != "" {
+		if legDir, lErr := archive.SafeJoinInside(filepath.Join(archiveDir, "legacy"), callerUsername); lErr == nil {
+			addCandidates(scanExportRoot(legDir), true)
+		}
+	}
+	// Scan remaining private/* and legacy/* buckets purely for duplicate-ID resolution
+	// (so stale family copies left after narrowing are never exported). Never record
+	// skips or warnings for paths outside allowedDir.
+	for _, parentName := range []string{"private", "legacy"} {
+		parentDir := filepath.Join(archiveDir, parentName)
+		users, rErr := os.ReadDir(parentDir)
+		if rErr != nil {
+			continue
+		}
+		for _, u := range users {
+			if !u.IsDir() || strings.HasPrefix(u.Name(), ".") {
+				continue
+			}
+			addCandidates(scanExportRoot(filepath.Join(parentDir, u.Name())), false)
+		}
+	}
+	sort.Strings(allCandidates)
+
+	byID := map[string][]archive.EntryCandidate{}
+	var orderedIDs []string
+	for _, path := range allCandidates {
 		manifestPath := filepath.Join(path, "entry.json")
 		rawM, statErr := os.ReadFile(manifestPath)
 		if statErr != nil {
-			recordSkip(path, "", fmt.Sprintf("read entry.json: %v", statErr))
+			if allowedDir[path] {
+				recordSkip(path, "", fmt.Sprintf("read entry.json: %v", statErr))
+			}
 			continue
 		}
 		parsed := archive.ParseEntryForIndex(rawM)
 		if parsed.Case == archive.ParseCaseUnparseable || parsed.Case == archive.ParseCaseNoIdentity {
+			if !allowedDir[path] {
+				continue
+			}
 			// Also try extracting id string if present so skipped entry manifest names the torn entry ID.
 			var partial struct {
 				ID string `json:"id"`
@@ -274,6 +358,20 @@ func ExportFolder(
 			recordSkip(path, partial.ID, strings.Join(parsed.Warnings, "; "))
 			continue
 		}
+		eid := parsed.Manifest.ID
+		if _, seen := byID[eid]; !seen {
+			orderedIDs = append(orderedIDs, eid)
+		}
+		byID[eid] = append(byID[eid], archive.EntryCandidate{Dir: path, Parsed: parsed, Raw: rawM})
+	}
+
+	for _, eid := range orderedIDs {
+		winner := archive.ChooseWinningEntryCandidate(byID[eid], nil)
+		path := winner.Dir
+		if !allowedDir[path] {
+			continue
+		}
+		parsed := winner.Parsed
 		m := parsed.Manifest
 		if !allowsVis(parsed.EffectiveVisibility) {
 			continue
@@ -310,7 +408,7 @@ func ExportFolder(
 			continue
 		}
 		entryCount++
-		if len(m.Times.DateAbout.DateSort) >= 10 {
+		if archive.ValidateDateYYYYMMDD(m.Times.DateAbout.DateSort) == nil {
 			referencedDates[m.Times.DateAbout.DateSort] = true
 		}
 	}
@@ -320,14 +418,25 @@ func ExportFolder(
 
 	// Copy referenced world snapshots when exporting family timeline.
 	if !privateOnly {
+		dates := make([]string, 0, len(referencedDates))
 		for dateStr := range referencedDates {
-			if len(dateStr) < 4 {
+			dates = append(dates, dateStr)
+		}
+		sort.Strings(dates)
+		srcWorldRoot := filepath.Join(archiveDir, "world")
+		dstWorldRoot := filepath.Join(stagingDir, "world")
+		for _, dateStr := range dates {
+			relW := filepath.Join(dateStr[:4], dateStr+".json")
+			srcW, sErr := archive.SafeJoinInside(srcWorldRoot, relW)
+			if sErr != nil {
 				continue
 			}
-			relW := filepath.Join("world", dateStr[:4], dateStr+".json")
-			srcW := filepath.Join(archiveDir, relW)
+			dstW, dErr := archive.SafeJoinInside(dstWorldRoot, relW)
+			if dErr != nil {
+				continue
+			}
 			if _, err := os.Stat(srcW); err == nil {
-				if err := archive.CopyFileAtomic(srcW, filepath.Join(stagingDir, relW), 0o644); err != nil {
+				if err := archive.CopyFileAtomic(srcW, dstW, 0o644); err != nil {
 					return nil, err
 				}
 				worldDayCount++
@@ -420,6 +529,31 @@ func copyEntryBundle(ctx context.Context, srcDir, dstDir string, m archive.Entry
 			}
 		}
 	}
+	// Copy custom encrypted payload_relpath and verify SHA-256 when provided.
+	if m.Encryption != nil && strings.TrimSpace(m.Encryption.PayloadRelpath) != "" {
+		srcPayload, err := archive.SafeJoinInside(srcDir, m.Encryption.PayloadRelpath)
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(srcPayload); err == nil {
+			if m.Encryption.PayloadSHA256 != "" {
+				gotSHA, err := archive.SHA256File(srcPayload)
+				if err != nil {
+					return err
+				}
+				if gotSHA != m.Encryption.PayloadSHA256 {
+					return fmt.Errorf("sha256 mismatch on %s: got %s want %s", srcPayload, gotSHA, m.Encryption.PayloadSHA256)
+				}
+			}
+			dstPayload, err := archive.SafeJoinInside(dstDir, m.Encryption.PayloadRelpath)
+			if err != nil {
+				return err
+			}
+			if err := archive.CopyFileAtomic(srcPayload, dstPayload, 0o644); err != nil {
+				return err
+			}
+		}
+	}
 	// Copy any additional *.age encrypted files inside the entry directory (e.g. encrypted attachments).
 	if topEntries, err := os.ReadDir(srcDir); err == nil {
 		for _, de := range topEntries {
@@ -429,6 +563,36 @@ func copyEntryBundle(ctx context.Context, srcDir, dstDir string, m archive.Entry
 			if err := archive.CopyFileAtomic(filepath.Join(srcDir, de.Name()), filepath.Join(dstDir, de.Name()), 0o644); err != nil {
 				return err
 			}
+		}
+	}
+	// Copy encrypted *.age files under media/ for opt-in encrypted entries.
+	if m.Encryption != nil && m.Encryption.Mode != "" && m.Encryption.Mode != "none" {
+		mediaSrcRoot := filepath.Join(srcDir, "media")
+		if err := filepath.WalkDir(mediaSrcRoot, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				if errors.Is(wErr, os.ErrNotExist) {
+					return nil
+				}
+				return wErr
+			}
+			if d.IsDir() || d.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(d.Name(), ".age") {
+				return nil
+			}
+			rel, err := archive.RelSlash(srcDir, p)
+			if err != nil {
+				return err
+			}
+			safeSrc, err := archive.SafeJoinInside(srcDir, rel)
+			if err != nil {
+				return err
+			}
+			safeDst, err := archive.SafeJoinInside(dstDir, rel)
+			if err != nil {
+				return err
+			}
+			return archive.CopyFileAtomic(safeSrc, safeDst, 0o644)
+		}); err != nil {
+			return err
 		}
 	}
 

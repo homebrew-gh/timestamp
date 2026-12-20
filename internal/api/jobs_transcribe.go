@@ -135,32 +135,64 @@ func (s *Server) handleJobWhisper(ctx context.Context, j jobs.Job) error {
 		return jobs.ErrLeaseLost
 	}
 
-	// Re-check disk gate once more before committing transcript outputs.
-	entryRaw, err := os.ReadFile(filepath.Join(lm.entryDir, "entry.json"))
+	// Re-check entry liveness and fresh directory under lock inside tx before committing transcript outputs.
+	var archiveSlug, entryRel, encMode string
+	var delUTC sql.NullString
+	var readOnly, mediaCnt int
+	err = tx.QueryRowContext(ctx,
+		`SELECT a.slug, e.manifest_relpath, e.encryption_mode, e.deleted_utc, e.read_only,
+		        (SELECT COUNT(*) FROM media_assets m WHERE m.id = ? AND m.entry_id = e.id AND m.origin = 'local')
+		   FROM entries e
+		   JOIN archives a ON a.id = e.archive_id
+		  WHERE e.id = ?`,
+		p.MediaID, p.EntryID,
+	).Scan(&archiveSlug, &entryRel, &encMode, &delUTC, &readOnly, &mediaCnt)
+	if err != nil || delUTC.Valid || readOnly != 0 || mediaCnt == 0 {
+		if fErr := s.worker.FinishFencedDoneTx(ctx, tx, j.ID); fErr != nil {
+			return fErr
+		}
+		return tx.Commit()
+	}
+	manifestAbs, jErr := archive.SafeJoinInside(filepath.Join(s.cfg.DataDir, "archives", archiveSlug), filepath.FromSlash(entryRel))
+	if jErr != nil {
+		return jobs.Permanent(jErr)
+	}
+	entryDir := filepath.Dir(manifestAbs)
+	if encMode != "none" {
+		return s.commitWhisperDecisionTx(ctx, tx, j.ID, p.EntryID, p.MediaID, entryDir, "skipped_encrypted")
+	}
+
+	entryRaw, err := os.ReadFile(manifestAbs)
 	if err != nil {
-		return jobs.ErrLeaseLost
+		if fErr := s.worker.FinishFencedDoneTx(ctx, tx, j.ID); fErr != nil {
+			return fErr
+		}
+		return tx.Commit()
 	}
 	parsed := archive.ParseEntryForIndex(entryRaw)
 	if parsed.Case != archive.ParseCaseValid || parsed.ReadOnly {
-		_ = s.finishWhisperDecisionTx(ctx, tx, j.ID, p.EntryID, p.MediaID, lm.entryDir, "none")
-		return tx.Commit()
+		return s.commitWhisperDecisionTx(ctx, tx, j.ID, p.EntryID, p.MediaID, entryDir, "none")
 	}
 	var em archive.EntryManifest
 	if archive.DecodeJSONUseNumber(entryRaw, &em) != nil {
-		_ = s.finishWhisperDecisionTx(ctx, tx, j.ID, p.EntryID, p.MediaID, lm.entryDir, "none")
-		return tx.Commit()
+		return s.commitWhisperDecisionTx(ctx, tx, j.ID, p.EntryID, p.MediaID, entryDir, "none")
 	}
 	if em.Encryption != nil && em.Encryption.Mode != "" && em.Encryption.Mode != "none" {
-		_ = s.finishWhisperDecisionTx(ctx, tx, j.ID, p.EntryID, p.MediaID, lm.entryDir, "skipped_encrypted")
-		return tx.Commit()
+		return s.commitWhisperDecisionTx(ctx, tx, j.ID, p.EntryID, p.MediaID, entryDir, "skipped_encrypted")
 	}
 
-	statePath := filepath.Join(lm.entryDir, "entry.state.json")
+	statePath := filepath.Join(entryDir, "entry.state.json")
 	prevStateBytes, rErr := os.ReadFile(statePath)
 	hadPrevState := rErr == nil
 	if hadPrevState {
 		var curSt archive.EntryState
 		curSt, _, _ = archive.ParseEntryStateForIndex(prevStateBytes)
+		if curSt.DeletedUTC != nil {
+			if fErr := s.worker.FinishFencedDoneTx(ctx, tx, j.ID); fErr != nil {
+				return fErr
+			}
+			return tx.Commit()
+		}
 		if ms, ok := curSt.Media[p.MediaID]; ok && ms.Transcript.Status == "ready" && ms.Transcript.Model != nil && strings.HasPrefix(*ms.Transcript.Model, "client:") {
 			if err := s.worker.FinishFencedDoneTx(ctx, tx, j.ID); err != nil {
 				return err
@@ -169,11 +201,11 @@ func (s *Server) handleJobWhisper(ctx context.Context, j jobs.Job) error {
 		}
 	}
 
-	wordsAbs, err := archive.SafeJoinInside(lm.entryDir, filepath.FromSlash(wordsRel))
+	wordsAbs, err := archive.SafeJoinInside(entryDir, filepath.FromSlash(wordsRel))
 	if err != nil {
 		return jobs.Permanent(err)
 	}
-	vttAbs, err := archive.SafeJoinInside(lm.entryDir, filepath.FromSlash(vttRel))
+	vttAbs, err := archive.SafeJoinInside(entryDir, filepath.FromSlash(vttRel))
 	if err != nil {
 		return jobs.Permanent(err)
 	}
@@ -185,6 +217,8 @@ func (s *Server) handleJobWhisper(ctx context.Context, j jobs.Job) error {
 		_ = os.Remove(vttAbs)
 		if hadPrevState {
 			_ = archive.WriteFileAtomic(statePath, prevStateBytes, 0o644)
+		} else {
+			_ = os.Remove(statePath)
 		}
 	}
 
@@ -197,7 +231,7 @@ func (s *Server) handleJobWhisper(ctx context.Context, j jobs.Job) error {
 		return jobs.Transient(err)
 	}
 
-	if err := archive.UpdateEntryStateAtomic(nil, lm.entryDir, p.EntryID, func(st *archive.EntryState) error {
+	if err := archive.UpdateEntryStateAtomic(nil, entryDir, p.EntryID, func(st *archive.EntryState) error {
 		ms := st.Media[p.MediaID]
 		ms.Transcript = archive.TranscriptState{
 			Status:       "ready",
@@ -323,13 +357,17 @@ func (s *Server) prepareWhisperSend(
 	// mutations are always respected even before a restart.
 	entryRaw, rErr := os.ReadFile(entryManifestAbs)
 	if rErr != nil {
-		_ = s.worker.FinishFencedDoneTx(ctx, tx, jobID)
+		if err := s.worker.FinishFencedDoneTx(ctx, tx, jobID); err != nil {
+			return nil, "", nil, false, err
+		}
 		return nil, "", nil, true, tx.Commit()
 	}
 	parsed := archive.ParseEntryForIndex(entryRaw)
 	var em archive.EntryManifest
 	if archive.DecodeJSONUseNumber(entryRaw, &em) != nil {
-		_ = s.worker.FinishFencedDoneTx(ctx, tx, jobID)
+		if err := s.worker.FinishFencedDoneTx(ctx, tx, jobID); err != nil {
+			return nil, "", nil, false, err
+		}
 		return nil, "", nil, true, tx.Commit()
 	}
 
@@ -349,10 +387,10 @@ func (s *Server) prepareWhisperSend(
 
 	// Encrypted entries are never transcribed by server -> skipped_encrypted.
 	if encMode != "none" || (em.Encryption != nil && em.Encryption.Mode != "" && em.Encryption.Mode != "none") {
-		if err := s.finishWhisperDecisionTx(ctx, tx, jobID, entryID, mediaID, entryDir, "skipped_encrypted"); err != nil {
+		if err := s.commitWhisperDecisionTx(ctx, tx, jobID, entryID, mediaID, entryDir, "skipped_encrypted"); err != nil {
 			return nil, "", nil, false, err
 		}
-		return nil, "", nil, true, tx.Commit()
+		return nil, "", nil, true, nil
 	}
 
 	// Soft-deleted, fail-closed, non-local, or missing source -> finish done without sending.
@@ -383,10 +421,10 @@ func (s *Server) prepareWhisperSend(
 			}
 		}
 		if !allowed {
-			if err := s.finishWhisperDecisionTx(ctx, tx, jobID, entryID, mediaID, entryDir, "none"); err != nil {
+			if err := s.commitWhisperDecisionTx(ctx, tx, jobID, entryID, mediaID, entryDir, "none"); err != nil {
 				return nil, "", nil, false, err
 			}
-			return nil, "", nil, true, tx.Commit()
+			return nil, "", nil, true, nil
 		}
 	}
 
@@ -495,29 +533,51 @@ func (s *Server) finishWhisperNoSound(ctx context.Context, jobID, entryID, media
 	if jErr != nil {
 		return jobs.Permanent(jErr)
 	}
-	if err := s.finishWhisperDecisionTx(ctx, tx, jobID, entryID, mediaID, filepath.Dir(manifestAbs), "none"); err != nil {
+	if err := s.commitWhisperDecisionTx(ctx, tx, jobID, entryID, mediaID, filepath.Dir(manifestAbs), "none"); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
-func (s *Server) finishWhisperDecisionTx(ctx context.Context, tx *sql.Tx, jobID, entryID, mediaID, entryDir, newStatus string) error {
-	_ = archive.UpdateEntryStateAtomic(nil, entryDir, entryID, func(st *archive.EntryState) error {
+func (s *Server) commitWhisperDecisionTx(ctx context.Context, tx *sql.Tx, jobID, entryID, mediaID, entryDir, newStatus string) error {
+	statePath := filepath.Join(entryDir, "entry.state.json")
+	prevStateBytes, readErr := os.ReadFile(statePath)
+	hadPrevState := readErr == nil
+	rollbackState := func() {
+		if hadPrevState {
+			_ = archive.WriteFileAtomic(statePath, prevStateBytes, 0o644)
+		} else {
+			_ = os.Remove(statePath)
+		}
+	}
+	if err := archive.UpdateEntryStateAtomic(nil, entryDir, entryID, func(st *archive.EntryState) error {
 		ms := st.Media[mediaID]
 		ms.Transcript.Status = newStatus
 		st.Media[mediaID] = ms
 		return nil
-	})
+	}); err != nil {
+		return jobs.Transient(err)
+	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE media_assets SET transcript_status = ? WHERE id = ? AND entry_id = ?`,
 		newStatus, mediaID, entryID,
 	); err != nil {
+		rollbackState()
 		return jobs.Transient(err)
 	}
 	if err := archive.BumpEntryChangeTx(ctx, tx, entryID); err != nil { // SCHEMA §12.2
+		rollbackState()
 		return jobs.Transient(err)
 	}
-	return s.worker.FinishFencedDoneTx(ctx, tx, jobID)
+	if err := s.worker.FinishFencedDoneTx(ctx, tx, jobID); err != nil {
+		rollbackState()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		rollbackState()
+		return jobs.Transient(err)
+	}
+	return nil
 }
 
 func (s *Server) sendToTranscriptionEndpoint(ctx context.Context, endpoint, reqModel string, audioBytes []byte, ext string) (wordsJSON []byte, vttStr, modelName, transcriptText string, err error) {

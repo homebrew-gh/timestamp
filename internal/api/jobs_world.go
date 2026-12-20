@@ -63,6 +63,21 @@ func (s *Server) RunSchedulerOnce(ctx context.Context) error {
 			return err
 		}
 	}
+	cleanupKey := "cleanup:" + now.Format("2006-01-02T15")
+	var cleanupCnt int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE dedupe_key = ?`, cleanupKey).Scan(&cleanupCnt); err != nil {
+		return err
+	}
+	if cleanupCnt == 0 {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO jobs (id, kind, dedupe_key, payload_json, status, attempts, max_attempts, run_after_utc, created_utc)
+			 VALUES (?, 'cleanup', ?, '{}', 'queued', 0, 3, ?, ?)
+			 ON CONFLICT DO NOTHING`,
+			uuid.NewString(), cleanupKey, nowStr, nowStr,
+		); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -223,6 +238,7 @@ func (s *Server) handleJobWorldCapture(ctx context.Context, j jobs.Job) error {
 }
 
 func (s *Server) stageWorldDay(archiveID, utcDate, tz string, newItems []archive.WorldItemManifest) error {
+	defer s.locker.Lock("world_stage:" + archiveID + ":" + utcDate)()
 	stageAbs, err := archive.SafeJoinInside(s.cfg.StagingWorldDir(), filepath.Join(utcDate, archiveID+".json"))
 	if err != nil {
 		return jobs.Permanent(err)
@@ -232,7 +248,8 @@ func (s *Server) stageWorldDay(archiveID, utcDate, tz string, newItems []archive
 		_ = archive.DecodeJSONUseNumber(prevRaw, &curDay)
 	}
 	merged := mergeWorldItems(curDay.Items, newItems)
-	nowStr := s.now().UTC().Format(time.RFC3339)
+	now := s.now().UTC()
+	nowStr := now.Format(time.RFC3339)
 	dayFile := archive.WorldDayFile{
 		UTCDate:    utcDate,
 		Timezone:   worldDayZone(prevExists(stageAbs), curDay.Timezone, tz),
@@ -249,6 +266,7 @@ func (s *Server) stageWorldDay(archiveID, utcDate, tz string, newItems []archive
 	if err := archive.WriteFileAtomic(stageAbs, dayBytes, 0o644); err != nil {
 		return jobs.Transient(err)
 	}
+	_ = os.Chtimes(stageAbs, now, now)
 	return nil
 }
 
@@ -279,6 +297,8 @@ func (s *Server) handleJobWorldPromote(ctx context.Context, j jobs.Job) error {
 		}
 	}
 
+	// Strict lock order: world_stage -> LockArchive -> SQLite tx.
+	defer s.locker.Lock("world_stage:" + p.ArchiveID + ":" + p.UTCDate)()
 	stageAbs, err := archive.SafeJoinInside(s.cfg.StagingWorldDir(), filepath.Join(p.UTCDate, p.ArchiveID+".json"))
 	if err != nil {
 		return jobs.Permanent(err)

@@ -68,6 +68,8 @@ type Server struct {
 	embedStoreMu        sync.Mutex      // guards embedStore
 	embedStore          *semantic.Store // the vector cache, opened on first use
 	embedSyncMu         sync.Mutex      // one sync round at a time
+	embedWriteMu        sync.Mutex      // serializes Forget vs SyncEmbeddings flush
+	bgWg                sync.WaitGroup  // tracks scheduler, worker, and embedder goroutines
 	mailerFn            func(to, subject, body string) error
 	StartupWarnings     []string
 }
@@ -845,4 +847,18 @@ func allowedVisibilitySet(in []string) []string {
 		}
 	}
 	return valid
+}
+
+// Close waits for background worker/scheduler/embedder goroutines started by
+// StartWorker/StartEmbedder to exit, then closes the embedding cache DB.
+func (s *Server) Close() error {
+	s.bgWg.Wait()
+	s.embedStoreMu.Lock()
+	defer s.embedStoreMu.Unlock()
+	if s.embedStore != nil {
+		err := s.embedStore.Close()
+		s.embedStore = nil
+		return err
+	}
+	return nil
 }

@@ -247,6 +247,24 @@ func candidateLaterCreated(a, b string) bool {
 	return a > b
 }
 
+// EntryCandidate describes a parsed on-disk entry folder for duplicate resolution.
+type EntryCandidate struct {
+	Dir    string
+	Parsed ParsedEntry
+	Raw    []byte
+}
+
+// ChooseWinningEntryCandidate picks highest revision.version, then narrowest visibility
+// (fail-closed < private < after_death < family < public), then latest revision.created_utc.
+func ChooseWinningEntryCandidate(cands []EntryCandidate, warnings *[]string) EntryCandidate {
+	internal := make([]entryCandidate, len(cands))
+	for i, c := range cands {
+		internal[i] = entryCandidate{dir: c.Dir, parsed: c.Parsed, raw: c.Raw}
+	}
+	best := chooseWinningEntryCandidate(internal, warnings)
+	return EntryCandidate{Dir: best.dir, Parsed: best.parsed, Raw: best.raw}
+}
+
 // chooseWinningEntryCandidate picks highest revision.version, then narrowest visibility
 // (fail-closed < private < after_death < family < public), then latest revision.created_utc (R4-S8).
 func chooseWinningEntryCandidate(cands []entryCandidate, warnings *[]string) entryCandidate {
@@ -338,6 +356,11 @@ func loadArchiveFromDisk(dataDir, archDir, slug string, existingDB ArchiveManife
 			}
 			archManifest = existingDB
 			preserveArchMeta = true
+		} else if normKind, okKind := normalizeArchiveKind(archManifest.Kind); !okKind {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("unknown archive.json kind %q in %s; indexing as %s", archManifest.Kind, slug, normKind))
+			archManifest.Kind = normKind
+		} else {
+			archManifest.Kind = normKind
 		}
 	}
 
@@ -889,20 +912,24 @@ func applyReindexTransaction(ctx context.Context, sqlDB *sql.DB, archives []load
 	for _, a := range archives {
 		report.Archives++
 		if !a.preserveArchiveMeta {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO archives (id, slug, title, kind, disk_dir, world_context_enabled, created_utc)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)
-				 ON CONFLICT(id) DO UPDATE SET
-					slug = excluded.slug,
-					title = excluded.title,
-					kind = excluded.kind,
-					disk_dir = excluded.disk_dir,
-					world_context_enabled = excluded.world_context_enabled`,
-				a.manifest.ID, a.manifest.Slug, a.manifest.Title, a.manifest.Kind,
-				filepath.ToSlash(filepath.Join("archives", a.manifest.Slug)),
-				boolToInt(a.manifest.WorldContextEnabled), a.manifest.CreatedUTC,
-			); err != nil {
-				return fmt.Errorf("upsert archive %s: %w", a.manifest.Slug, err)
+			if spErr := withSavepoint(ctx, tx, "sp_archive", func() error {
+				_, e := tx.ExecContext(ctx,
+					`INSERT INTO archives (id, slug, title, kind, disk_dir, world_context_enabled, created_utc)
+					 VALUES (?, ?, ?, ?, ?, ?, ?)
+					 ON CONFLICT(id) DO UPDATE SET
+						slug = excluded.slug,
+						title = excluded.title,
+						kind = excluded.kind,
+						disk_dir = excluded.disk_dir,
+						world_context_enabled = excluded.world_context_enabled`,
+					a.manifest.ID, a.manifest.Slug, a.manifest.Title, a.manifest.Kind,
+					filepath.ToSlash(filepath.Join("archives", a.manifest.Slug)),
+					boolToInt(a.manifest.WorldContextEnabled), a.manifest.CreatedUTC,
+				)
+				return e
+			}); spErr != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("skipped archive %s: %v", a.manifest.Slug, spErr))
+				continue
 			}
 
 			seenMembers := map[string]bool{}

@@ -308,3 +308,203 @@ func TestExportFolder_FailureLeavesNoPartialDir(t *testing.T) {
 		}
 	}
 }
+
+func TestExportFolder_Batch3SecurityDedupAndEncryptedMedia(t *testing.T) {
+	dataDir, archDir, archID := setupExportArchive(t)
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	// 1. Reject traversal archiveSlug and callerUsername.
+	if _, err := ExportFolder(context.Background(), dataDir, nil, "../escape", "sam", true, Options{Now: now}); err == nil {
+		t.Errorf("expected ExportFolder to reject traversal archiveSlug")
+	}
+	if _, err := ExportFolder(context.Background(), dataDir, nil, "family", "../escape", false, Options{IncludeOwnPrivate: true, Now: now}); err == nil {
+		t.Errorf("expected ExportFolder to reject traversal callerUsername")
+	}
+
+	// 2. date_sort traversal on a read-only entry must NOT copy files outside world/.
+	travID := uuid.Must(uuid.NewV7()).String()
+	travDir := filepath.Join(archDir, "family", "2026", "2026-05-10_"+travID)
+	travManifest := map[string]any{
+		"schema_version": 1,
+		"id":             travID,
+		"archive_id":     archID,
+		"type":           "text",
+		"provenance":     "typed",
+		"owner_username": "sam",
+		"visibility":     "family",
+		"times": map[string]any{
+			"recorded_utc":      "2026-05-10T10:00:00Z",
+			"recorded_timezone": "UTC",
+			"date_about": map[string]any{
+				"date_sort":  "2024/../../../archive",
+				"date_start": "2026-05-10",
+				"date_end":   "2026-05-10",
+				"precision":  "exact",
+				"timezone":   "UTC",
+			},
+		},
+		"revision": map[string]any{"version": 1, "created_utc": "2026-05-10T10:00:00Z", "created_by_username": "sam"},
+		"title":    "Traversal Probe",
+	}
+	tb, _ := archive.MarshalCanonical(travManifest)
+	if err := archive.WriteFileAtomic(filepath.Join(travDir, "entry.json"), tb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. legacy.json privacy leak for non-owner IncludeOwnLegacy export.
+	leg := archive.LegacyFile{
+		Configs: []archive.LegacyConfigManifest{
+			{Username: "sam", VetoWindowDays: 21, RequiredApprovals: 1, ReleaseToVisibility: "family", StewardUsernames: []string{"alex"}, UpdatedUTC: "2026-01-01T00:00:00Z"},
+			{Username: "alex", VetoWindowDays: 30, RequiredApprovals: 1, ReleaseToVisibility: "family", StewardUsernames: []string{"sam"}, UpdatedUTC: "2026-01-01T00:00:00Z"},
+		},
+		Requests: []archive.LegacyRequestManifest{
+			{ID: uuid.Must(uuid.NewV7()).String(), TargetUsername: "sam", RequestedByUsername: "alex", Status: "awaiting_approvals", Round: 1, CreatedUTC: "2026-01-01T00:00:00Z"},
+			{ID: uuid.Must(uuid.NewV7()).String(), TargetUsername: "alex", RequestedByUsername: "sam", Status: "awaiting_approvals", Round: 1, CreatedUTC: "2026-01-01T00:00:00Z"},
+		},
+	}
+	lb, _ := archive.MarshalCanonical(leg)
+	if err := archive.WriteFileAtomic(filepath.Join(archDir, "legacy.json"), lb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Duplicate entry across family/ (v1, family) and private/sam/ (v2, private).
+	dupID := uuid.Must(uuid.NewV7()).String()
+	_, _, err := archive.WriteNewEntry(archDir, archive.EntryManifest{
+		ID:            dupID,
+		ArchiveID:     archID,
+		Type:          "text",
+		Provenance:    "typed",
+		OwnerUsername: "sam",
+		Visibility:    "family",
+		Times: archive.TimesInfo{
+			RecordedUTC:      "2026-05-05T10:00:00Z",
+			RecordedTimezone: "UTC",
+			DateAbout:        archive.DateAbout{DateSort: "2026-05-05", DateStart: "2026-05-05", DateEnd: "2026-05-05", Precision: "exact", Timezone: "UTC"},
+		},
+		Revision: archive.RevisionInfo{CreatedUTC: "2026-05-05T10:00:00Z", CreatedByUsername: "sam"},
+		Title:    strPtrExp("Old Family Copy"),
+	}, archive.EntryState{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupPrivDir, _, err := archive.WriteNewEntry(archDir, archive.EntryManifest{
+		ID:            dupID,
+		ArchiveID:     archID,
+		Type:          "text",
+		Provenance:    "typed",
+		OwnerUsername: "sam",
+		Visibility:    "private",
+		Times: archive.TimesInfo{
+			RecordedUTC:      "2026-05-05T10:00:00Z",
+			RecordedTimezone: "UTC",
+			DateAbout:        archive.DateAbout{DateSort: "2026-05-05", DateStart: "2026-05-05", DateEnd: "2026-05-05", Precision: "exact", Timezone: "UTC"},
+		},
+		Revision: archive.RevisionInfo{CreatedUTC: "2026-05-05T10:00:00Z", CreatedByUsername: "sam"},
+		Title:    strPtrExp("Stale v1"),
+	}, archive.EntryState{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dupV2 archive.EntryManifest
+	rawDupP, _ := os.ReadFile(filepath.Join(dupPrivDir, "entry.json"))
+	_ = json.Unmarshal(rawDupP, &dupV2)
+	dupV2.Title = strPtrExp("New Private Copy v2")
+	if _, err := archive.ReviseEntry(dupPrivDir, dupV2, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Encrypted entry with custom payload_relpath and media/<id>/original.jpg.age.
+	encID := uuid.Must(uuid.NewV7()).String()
+	medID := uuid.Must(uuid.NewV7()).String()
+	customPayload := "enc/custom.age"
+	encMedia := "media/" + medID + "/original.jpg.age"
+	payloadBytes := []byte("custom-age-payload")
+	encDir, _, err := archive.WriteNewEntry(archDir, archive.EntryManifest{
+		ID:            encID,
+		ArchiveID:     archID,
+		Type:          "photo",
+		Provenance:    "typed",
+		OwnerUsername: "sam",
+		Visibility:    "private",
+		Encryption:    &archive.EncryptionInfo{Mode: "age-scrypt-v1", PayloadRelpath: customPayload, PayloadSHA256: archive.SHA256Bytes(payloadBytes)},
+		Times: archive.TimesInfo{
+			RecordedUTC:      "2026-05-06T10:00:00Z",
+			RecordedTimezone: "UTC",
+			DateAbout:        archive.DateAbout{DateSort: "2026-05-06", DateStart: "2026-05-06", DateEnd: "2026-05-06", Precision: "exact", Timezone: "UTC"},
+		},
+		Revision: archive.RevisionInfo{CreatedUTC: "2026-05-06T10:00:00Z", CreatedByUsername: "sam"},
+	}, archive.EntryState{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = archive.WriteFileAtomic(filepath.Join(encDir, customPayload), payloadBytes, 0o644)
+	_ = archive.WriteFileAtomic(filepath.Join(encDir, encMedia), []byte("encrypted-photo-bytes"), 0o644)
+
+	// Non-owner Alex legacy export: must only include alex's config and request (never sam's).
+	resAlex, err := ExportFolder(context.Background(), dataDir, nil, "family", "alex", false, Options{IncludeOwnLegacy: true, Now: now})
+	if err != nil {
+		t.Fatalf("ExportFolder(alex legacy): %v", err)
+	}
+	alexLegRaw, err := os.ReadFile(filepath.Join(dataDir, filepath.FromSlash(resAlex.ExportDir), "legacy.json"))
+	if err != nil {
+		t.Fatalf("read alex exported legacy.json: %v", err)
+	}
+	var alexLeg archive.LegacyFile
+	if err := json.Unmarshal(alexLegRaw, &alexLeg); err != nil {
+		t.Fatal(err)
+	}
+	if len(alexLeg.Configs) != 1 || alexLeg.Configs[0].Username != "alex" {
+		t.Errorf("alex legacy.json leaked other configs: %+v", alexLeg.Configs)
+	}
+	if len(alexLeg.Requests) != 1 || alexLeg.Requests[0].TargetUsername != "alex" {
+		t.Errorf("alex legacy.json leaked other requests: %+v", alexLeg.Requests)
+	}
+
+	// Owner family-only export: stale family v1 of dupID MUST NOT be exported; traversal entry has no world day copied.
+	resFam, err := ExportFolder(context.Background(), dataDir, nil, "family", "sam", true, Options{Scope: "family", Now: now})
+	if err != nil {
+		t.Fatalf("ExportFolder(sam family): %v", err)
+	}
+	if resFam.WorldDayCount != 0 {
+		t.Errorf("expected WorldDayCount=0 (no traversal copy), got %d", resFam.WorldDayCount)
+	}
+	famExpDir := filepath.Join(dataDir, filepath.FromSlash(resFam.ExportDir))
+	if entries, _ := os.ReadDir(filepath.Join(famExpDir, "family", "2026")); len(entries) > 1 {
+		t.Errorf("expected stale family copy of dupID to be skipped, got %d entries in family/2026", len(entries))
+	}
+	// Check duplicate entry is NOT in fam export manifest.
+	famManRaw, _ := os.ReadFile(filepath.Join(famExpDir, "export.manifest.json"))
+	if strings.Contains(string(famManRaw), dupID) {
+		t.Errorf("family export leaked narrowed duplicate entry %s", dupID)
+	}
+
+	// Owner full export: dupID appears once (v2 private), encrypted custom payload + media/*.age included.
+	resFull, err := ExportFolder(context.Background(), dataDir, nil, "family", "sam", true, Options{IncludeOwnPrivate: true, Now: now})
+	if err != nil {
+		t.Fatalf("ExportFolder(sam full): %v", err)
+	}
+	fullManRaw, _ := os.ReadFile(filepath.Join(dataDir, filepath.FromSlash(resFull.ExportDir), "export.manifest.json"))
+	var fullMan ExportManifest
+	_ = json.Unmarshal(fullManRaw, &fullMan)
+	var sawDupFam, sawDupPriv, sawCustomPayload, sawEncMedia bool
+	for _, f := range fullMan.Files {
+		if strings.Contains(f.Path, "family/") && strings.Contains(f.Path, dupID) {
+			sawDupFam = true
+		}
+		if strings.Contains(f.Path, "private/sam/") && strings.Contains(f.Path, dupID) && strings.HasSuffix(f.Path, "/entry.json") {
+			sawDupPriv = true
+		}
+		if strings.HasSuffix(f.Path, "/"+customPayload) {
+			sawCustomPayload = true
+		}
+		if strings.HasSuffix(f.Path, "/"+encMedia) {
+			sawEncMedia = true
+		}
+	}
+	if sawDupFam || !sawDupPriv {
+		t.Errorf("expected only private v2 of dupID in full export: fam=%v priv=%v", sawDupFam, sawDupPriv)
+	}
+	if !sawCustomPayload || !sawEncMedia {
+		t.Errorf("expected custom encrypted payload (%v) and media/*.age (%v) in full export", sawCustomPayload, sawEncMedia)
+	}
+}

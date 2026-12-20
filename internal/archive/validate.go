@@ -24,14 +24,47 @@ var (
 )
 
 var (
-	validEntryTypes = map[string]bool{"text": true, "audio": true, "video": true, "photo": true}
-	validProvenance = map[string]bool{"typed": true, "dictated": true, "recorded": true, "transcribed_letter": true, "imported": true}
-	validVisibility = map[string]bool{"private": true, "family": true, "after_death": true, "public": true}
-	validPrecisions = map[string]bool{"exact": true, "month": true, "season": true, "year": true, "range": true, "approx": true}
-	validBirthPrec  = map[string]bool{"exact": true, "month": true, "season": true, "year": true, "range": true, "approx": true, "before": true, "after": true}
-	validEntityKind = map[string]bool{"person": true, "organization": true, "place": true, "project": true}
-	validEntityVis  = map[string]bool{"archive": true, "private": true}
+	validEntryTypes       = map[string]bool{"text": true, "audio": true, "video": true, "photo": true}
+	validProvenance       = map[string]bool{"typed": true, "dictated": true, "recorded": true, "transcribed_letter": true, "imported": true}
+	validVisibility       = map[string]bool{"private": true, "family": true, "after_death": true, "public": true}
+	validPrecisions       = map[string]bool{"exact": true, "month": true, "season": true, "year": true, "range": true, "approx": true}
+	validBirthPrec        = map[string]bool{"exact": true, "month": true, "season": true, "year": true, "range": true, "approx": true, "before": true, "after": true}
+	validEntityKind       = map[string]bool{"person": true, "organization": true, "place": true, "project": true}
+	validEntityVis        = map[string]bool{"archive": true, "private": true}
+	validArchiveKind      = map[string]bool{"family": true, "personal": true, "research": true, "case": true}
+	validTranscriptStatus = map[string]bool{"none": true, "pending": true, "ready": true, "failed": true, "skipped_encrypted": true}
+	validMediaRole        = map[string]bool{"primary": true, "attachment": true}
 )
+
+func normalizeArchiveKind(kind string) (string, bool) {
+	if kind == "" {
+		return "family", true
+	}
+	if validArchiveKind[kind] {
+		return kind, true
+	}
+	return "family", false
+}
+
+func normalizeTranscriptStatus(status string) (string, bool) {
+	if status == "" {
+		return "none", true
+	}
+	if validTranscriptStatus[status] {
+		return status, true
+	}
+	return "none", false
+}
+
+func normalizeMediaRole(role string) (string, bool) {
+	if role == "" {
+		return "primary", true
+	}
+	if validMediaRole[role] {
+		return role, true
+	}
+	return "attachment", false
+}
 
 // ValidateUUID checks that s is a valid UUID string.
 func ValidateUUID(s string) error {

@@ -37,7 +37,9 @@ func (s *Server) RunJobsUntilIdle(ctx context.Context) error {
 // StartWorker runs the scheduler (startup + every minute) and background job worker loop
 // until ctx is cancelled (cmd/timestamp serve only).
 func (s *Server) StartWorker(ctx context.Context) {
+	s.bgWg.Add(2)
 	go func() {
+		defer s.bgWg.Done()
 		if err := s.RunSchedulerOnce(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "startup scheduler error: %v\n", err)
 		}
@@ -54,7 +56,10 @@ func (s *Server) StartWorker(ctx context.Context) {
 			}
 		}
 	}()
-	go s.worker.RunLoop(ctx, 2*time.Second)
+	go func() {
+		defer s.bgWg.Done()
+		s.worker.RunLoop(ctx, 2*time.Second)
+	}()
 	s.StartEmbedder(ctx) // search by meaning (SCHEMA §11.10); idle when off
 }
 
@@ -312,15 +317,17 @@ func (s *Server) commitDerivedMedia(
 	if !s.worker.VerifyLeaseTx(ctx, tx, jobID) {
 		return jobs.ErrLeaseLost
 	}
-	var encMode string
+	var archiveSlug, entryRel, encMode string
 	var delUTC sql.NullString
 	var readOnly, mediaCnt int
 	err = tx.QueryRowContext(ctx,
-		`SELECT e.encryption_mode, e.deleted_utc, e.read_only,
+		`SELECT a.slug, e.manifest_relpath, e.encryption_mode, e.deleted_utc, e.read_only,
 		        (SELECT COUNT(*) FROM media_assets m WHERE m.id = ? AND m.entry_id = e.id AND m.origin = 'local')
-		   FROM entries e WHERE e.id = ?`,
+		   FROM entries e
+		   JOIN archives a ON a.id = e.archive_id
+		  WHERE e.id = ?`,
 		mediaID, entryID,
-	).Scan(&encMode, &delUTC, &readOnly, &mediaCnt)
+	).Scan(&archiveSlug, &entryRel, &encMode, &delUTC, &readOnly, &mediaCnt)
 	if err != nil || delUTC.Valid || encMode != "none" || readOnly != 0 || mediaCnt == 0 {
 		// Entry vanished/deleted/encrypted/fail-closed while worker ran -> finish done without writing files.
 		if fErr := s.worker.FinishFencedDoneTx(ctx, tx, jobID); fErr != nil {
@@ -329,8 +336,14 @@ func (s *Server) commitDerivedMedia(
 		return tx.Commit()
 	}
 
+	manifestAbs, jErr := archive.SafeJoinInside(filepath.Join(s.cfg.DataDir, "archives", archiveSlug), filepath.FromSlash(entryRel))
+	if jErr != nil {
+		return jobs.Permanent(jErr)
+	}
+	entryDir := filepath.Dir(manifestAbs)
+
 	// Step 2: Snapshot prior entry.state.json for rollback if DB fenced update returns 0 rows.
-	statePath := filepath.Join(lm.entryDir, "entry.state.json")
+	statePath := filepath.Join(entryDir, "entry.state.json")
 	prevStateBytes, readErr := os.ReadFile(statePath)
 	hadPrevState := readErr == nil
 
@@ -341,11 +354,13 @@ func (s *Server) commitDerivedMedia(
 		}
 		if hadPrevState {
 			_ = archive.WriteFileAtomic(statePath, prevStateBytes, 0o644)
+		} else {
+			_ = os.Remove(statePath)
 		}
 	}
 
 	for rel, content := range files {
-		destAbs, jErr := archive.SafeJoinInside(lm.entryDir, filepath.FromSlash(rel))
+		destAbs, jErr := archive.SafeJoinInside(entryDir, filepath.FromSlash(rel))
 		if jErr != nil {
 			rollbackDisk()
 			return jobs.Permanent(jErr)
@@ -361,7 +376,7 @@ func (s *Server) commitDerivedMedia(
 		writtenFiles = append(writtenFiles, destAbs)
 	}
 
-	if err := archive.UpdateEntryStateAtomic(nil, lm.entryDir, entryID, func(st *archive.EntryState) error {
+	if err := archive.UpdateEntryStateAtomic(nil, entryDir, entryID, func(st *archive.EntryState) error {
 		mutateState(st)
 		return nil
 	}); err != nil {

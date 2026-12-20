@@ -50,6 +50,9 @@ func InitArchive(dataDir string, m ArchiveManifest) (string, error) {
 	if strings.TrimSpace(m.Slug) == "" {
 		return "", fmt.Errorf("%w: archive slug is required", ErrInvalid)
 	}
+	if strings.ContainsAny(m.Slug, `/\`) || m.Slug == "." || m.Slug == ".." || strings.Contains(m.Slug, "..") {
+		return "", fmt.Errorf("%w: unsafe archive slug %q", ErrInvalid, m.Slug)
+	}
 	if m.ID == "" {
 		u, err := uuid.NewV7()
 		if err != nil {
@@ -74,7 +77,10 @@ func InitArchive(dataDir string, m ArchiveManifest) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	archiveDir := filepath.Join(absDataDir, "archives", m.Slug)
+	archiveDir, err := SafeJoinInside(filepath.Join(absDataDir, "archives"), m.Slug)
+	if err != nil {
+		return "", fmt.Errorf("%w: unsafe archive slug %q", ErrInvalid, m.Slug)
+	}
 	for _, sub := range []string{"family", "private", "legacy", "world", "exports"} {
 		if err := os.MkdirAll(filepath.Join(archiveDir, sub), 0o755); err != nil {
 			return "", fmt.Errorf("create archive subdir %s: %w", sub, err)
@@ -255,6 +261,11 @@ func reviseEntryWithBaseRaw(entryDir string, baseRawOverride map[string]any, nex
 
 	// Rule 9: merge next over baseRaw using UseNumber so unknown top-level/nested
 	// fields and exact 64-bit integer precision in extensions are preserved.
+	statePath := filepath.Join(entryDir, "entry.state.json")
+	st, curStateRaw, err := readEntryStateForMutation(statePath)
+	if err != nil {
+		return "", err
+	}
 	mergeBase := curRaw
 	if baseRawOverride != nil {
 		mergeBase = baseRawOverride
@@ -317,13 +328,6 @@ func reviseEntryWithBaseRaw(entryDir string, baseRawOverride map[string]any, nex
 	syncDir(entryDir)
 
 	// Step 4: Update derived entry.state.json.
-	statePath := filepath.Join(entryDir, "entry.state.json")
-	var st EntryState
-	var curStateRaw map[string]any
-	if rawSt, err := os.ReadFile(statePath); err == nil {
-		_ = DecodeJSONUseNumber(rawSt, &curStateRaw)
-		_ = DecodeJSONUseNumber(rawSt, &st)
-	}
 	normalizeEntryState(&st, next.ID, next.Revision.Version, nextSHA)
 	st.OTS.Status = "none"
 	st.OTS.ProofRelpath = nil
@@ -491,9 +495,9 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 	}
 	copied.AuthorEntityID, copied.EntityIDs, copied.SharedEventID, copied.Links = filterSharedMetadata(src, opts)
 
-	var srcState EntryState
-	if rawSt, err := os.ReadFile(filepath.Join(srcDir, "entry.state.json")); err == nil {
-		_ = DecodeJSONUseNumber(rawSt, &srcState)
+	srcState, _, err := readEntryStateForMutation(filepath.Join(srcDir, "entry.state.json"))
+	if err != nil {
+		return "", EntryManifest{}, "", err
 	}
 	destState := EntryState{
 		EntryID:     copied.ID,
@@ -503,11 +507,6 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 	}
 
 	// Build copied media metadata and validate local source paths BEFORE touching destDir (R4-S3).
-	type mediaCopyPlan struct {
-		srcOrig  string
-		destRel  string
-		destOrig string
-	}
 	var plans []mediaCopyPlan
 	var inheritedLegacy []MediaManifest
 	newMedia := make([]MediaManifest, 0, len(src.Media))
@@ -568,8 +567,13 @@ func ShareEntryCopy(archiveDir, srcDir string, opts ShareOptions) (string, Entry
 		newMedia = append(newMedia, nm)
 
 		if oldSt, ok := srcState.Media[m.ID]; ok {
+			tr, trPlans, trErr := prepareSharedMediaTranscript(srcDir, destDir, newMID, oldSt.Transcript, false, TranscriptState{})
+			if trErr != nil {
+				return "", EntryManifest{}, "", trErr
+			}
+			plans = append(plans, trPlans...)
 			destState.Media[newMID] = MediaState{
-				Transcript: oldSt.Transcript,
+				Transcript: tr,
 			}
 		}
 	}
@@ -687,14 +691,13 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 		createdBy = src.OwnerUsername
 	}
 
-	var srcState, dstState EntryState
-	var dstStateRaw map[string]any
-	if rawSt, err := os.ReadFile(filepath.Join(srcDir, "entry.state.json")); err == nil {
-		_ = DecodeJSONUseNumber(rawSt, &srcState)
+	srcState, _, err := readEntryStateForMutation(filepath.Join(srcDir, "entry.state.json"))
+	if err != nil {
+		return EntryManifest{}, "", nil, err
 	}
-	if rawDstSt, err := os.ReadFile(filepath.Join(sharedDir, "entry.state.json")); err == nil {
-		_ = DecodeJSONUseNumber(rawDstSt, &dstStateRaw)
-		_ = DecodeJSONUseNumber(rawDstSt, &dstState)
+	dstState, dstStateRaw, err := readEntryStateForMutation(filepath.Join(sharedDir, "entry.state.json"))
+	if err != nil {
+		return EntryManifest{}, "", nil, err
 	}
 	if dstState.Media == nil {
 		dstState.Media = map[string]MediaState{}
@@ -708,11 +711,6 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 		}
 	}
 
-	type mediaCopyPlan struct {
-		srcOrig  string
-		destOrig string
-		rel      string
-	}
 	var linkPlans []mediaCopyPlan
 	newMedia := make([]MediaManifest, 0, len(src.Media))
 	mediaNewIDs := make([]string, len(src.Media))
@@ -759,15 +757,20 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 				return EntryManifest{}, "", nil, err
 			}
 			if _, stErr := os.Stat(destOrig); errors.Is(stErr, os.ErrNotExist) {
-				linkPlans = append(linkPlans, mediaCopyPlan{srcOrig: srcOrig, destOrig: destOrig, rel: rel})
+				linkPlans = append(linkPlans, mediaCopyPlan{srcOrig: srcOrig, destOrig: destOrig, destRel: rel})
 			}
 			nm.OriginalRelpath = &rel
 		}
 		newMedia = append(newMedia, nm)
 
-		ms := dstState.Media[newMID]
+		ms, hasExisting := dstState.Media[newMID]
 		if oldSt, ok := srcState.Media[m.ID]; ok {
-			ms.Transcript = oldSt.Transcript
+			tr, trPlans, trErr := prepareSharedMediaTranscript(srcDir, sharedDir, newMID, oldSt.Transcript, hasExisting, ms.Transcript)
+			if trErr != nil {
+				return EntryManifest{}, "", nil, trErr
+			}
+			linkPlans = append(linkPlans, trPlans...)
+			ms.Transcript = tr
 		}
 		newDestMediaState[newMID] = ms
 	}
@@ -810,7 +813,7 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 
 	for _, pl := range linkPlans {
 		if err := LinkOrCopy(pl.srcOrig, pl.destOrig); err != nil {
-			return EntryManifest{}, "", nil, fmt.Errorf("copy/link media %s: %w", pl.rel, err)
+			return EntryManifest{}, "", nil, fmt.Errorf("copy/link media %s: %w", pl.destRel, err)
 		}
 	}
 
@@ -825,10 +828,12 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 	dstState.OTS.ProofRelpath = nil
 	dstState.OTS.BTCBlock = nil
 	dstState.OTS.VerifiedUTC = nil
-	if stateBytes, mErr := mergeEntryStatePreservingUnknown(dstStateRaw, dstState); mErr == nil {
-		if err := WriteFileAtomic(filepath.Join(sharedDir, "entry.state.json"), stateBytes, 0o644); err != nil {
-			return EntryManifest{}, "", nil, err
-		}
+	stateBytes, mErr := mergeEntryStatePreservingUnknown(dstStateRaw, dstState)
+	if mErr != nil {
+		return EntryManifest{}, "", nil, mErr
+	}
+	if err := WriteFileAtomic(filepath.Join(sharedDir, "entry.state.json"), stateBytes, 0o644); err != nil {
+		return EntryManifest{}, "", nil, err
 	}
 	rawOut, err := os.ReadFile(filepath.Join(sharedDir, "entry.json"))
 	if err != nil {
@@ -933,7 +938,7 @@ func mergeEntryManifestPreservingUnknown(curRaw map[string]any, next EntryManife
 	return mergeStructOverRaw(
 		curRaw,
 		next,
-		map[string]bool{"location": true, "unlock": true, "times": true, "revision": true},
+		map[string]bool{"location": true, "unlock": true, "times": true, "revision": true, "shared_from": true, "encryption": true},
 		map[string]bool{"extensions": true},
 		map[string][]string{
 			"media":   {"id"},
@@ -1072,12 +1077,28 @@ func remapMediaSliceRaw(rawMedia any, mediaNewIDs []string, mediaIDMap map[strin
 	return out
 }
 
+type nestedArrayMergeSpec struct {
+	exactNumKeys  map[string]bool
+	arrayItemKeys map[string][]string
+}
+
 func mergeStructOverRaw(
 	curRaw map[string]any,
 	nextStruct any,
 	nestedMergeKeys map[string]bool,
 	exactNumKeys map[string]bool,
 	arrayItemKeys map[string][]string,
+) ([]byte, error) {
+	return mergeStructOverRawWithNested(curRaw, nextStruct, nestedMergeKeys, exactNumKeys, arrayItemKeys, nil)
+}
+
+func mergeStructOverRawWithNested(
+	curRaw map[string]any,
+	nextStruct any,
+	nestedMergeKeys map[string]bool,
+	exactNumKeys map[string]bool,
+	arrayItemKeys map[string][]string,
+	nestedArraySpecs map[string]nestedArrayMergeSpec,
 ) ([]byte, error) {
 	nextRawBytes, err := MarshalCanonical(nextStruct)
 	if err != nil {
@@ -1116,7 +1137,11 @@ func mergeStructOverRaw(
 			oldArr, okOld := curRaw[k].([]any)
 			newArr, okNew := newVal.([]any)
 			if okOld && okNew {
-				merged[k] = mergeArrayByKeyPreservingUnknown(oldArr, newArr, keys)
+				var nested *nestedArrayMergeSpec
+				if spec, ok := nestedArraySpecs[k]; ok {
+					nested = &spec
+				}
+				merged[k] = mergeArrayByKeyPreservingUnknownWithNested(oldArr, newArr, keys, nested)
 				continue
 			}
 		}
@@ -1146,6 +1171,10 @@ func compositeArrayKey(m map[string]any, keySpec string) (string, bool) {
 }
 
 func mergeArrayByKeyPreservingUnknown(oldArr, newArr []any, idKeys []string) []any {
+	return mergeArrayByKeyPreservingUnknownWithNested(oldArr, newArr, idKeys, nil)
+}
+
+func mergeArrayByKeyPreservingUnknownWithNested(oldArr, newArr []any, idKeys []string, nested *nestedArrayMergeSpec) []any {
 	byKey := map[string]map[string]any{}
 	for _, item := range oldArr {
 		m, ok := item.(map[string]any)
@@ -1181,7 +1210,24 @@ func mergeArrayByKeyPreservingUnknown(oldArr, newArr []any, idKeys []string) []a
 			}
 		}
 		if matched != nil {
-			out[i] = mergeMapPreservingUnknown(matched, newItem)
+			mergedItem := mergeMapPreservingUnknown(matched, newItem)
+			if nested != nil {
+				for nk := range nested.exactNumKeys {
+					oldExt, okOld := matched[nk].(map[string]any)
+					newExt, okNew := newItem[nk].(map[string]any)
+					if okOld && okNew {
+						mergedItem[nk] = preserveExactNumbers(oldExt, newExt)
+					}
+				}
+				for ak, keys := range nested.arrayItemKeys {
+					oldSub, okOld := matched[ak].([]any)
+					newSub, okNew := newItem[ak].([]any)
+					if okOld && okNew {
+						mergedItem[ak] = mergeArrayByKeyPreservingUnknown(oldSub, newSub, keys)
+					}
+				}
+			}
+			out[i] = mergedItem
 		} else {
 			out[i] = newItem
 		}
@@ -1313,6 +1359,79 @@ func mergeEntryStatePreservingUnknown(curRaw map[string]any, next EntryState) ([
 	return MarshalCanonical(merged)
 }
 
+type mediaCopyPlan struct {
+	srcOrig  string
+	destRel  string
+	destOrig string
+}
+
+func readEntryStateForMutation(statePath string) (EntryState, map[string]any, error) {
+	raw, err := os.ReadFile(statePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return EntryState{}, nil, nil
+	}
+	if err != nil {
+		return EntryState{}, nil, fmt.Errorf("read entry.state.json: %w", err)
+	}
+	var curRaw map[string]any
+	if err := DecodeJSONUseNumber(raw, &curRaw); err != nil {
+		return EntryState{}, nil, fmt.Errorf("decode entry.state.json: %w", err)
+	}
+	var st EntryState
+	if err := DecodeJSONUseNumber(raw, &st); err != nil {
+		return EntryState{}, nil, fmt.Errorf("decode entry.state.json: %w", err)
+	}
+	return st, curRaw, nil
+}
+
+func prepareSharedMediaTranscript(
+	srcDir, destDir, newMID string,
+	srcTr TranscriptState,
+	hasExisting bool,
+	existingTr TranscriptState,
+) (TranscriptState, []mediaCopyPlan, error) {
+	if srcTr.Status != "ready" {
+		if hasExisting && existingTr.Status == "ready" {
+			return existingTr, nil, nil
+		}
+		return TranscriptState{Status: "none"}, nil, nil
+	}
+	out := TranscriptState{
+		Status:      "ready",
+		Model:       srcTr.Model,
+		Text:        srcTr.Text,
+		SuppliedUTC: srcTr.SuppliedUTC,
+	}
+	var plans []mediaCopyPlan
+	copyRel := func(srcRelPtr *string) (*string, error) {
+		if srcRelPtr == nil || strings.TrimSpace(*srcRelPtr) == "" {
+			return nil, nil
+		}
+		srcAbs, err := SafeJoinInside(srcDir, *srcRelPtr)
+		if err != nil {
+			return nil, nil
+		}
+		if _, err := os.Stat(srcAbs); err != nil {
+			return nil, nil
+		}
+		rel := filepath.ToSlash(filepath.Join("media", newMID, filepath.Base(srcAbs)))
+		destAbs, err := SafeJoinInside(destDir, rel)
+		if err != nil {
+			return nil, err
+		}
+		plans = append(plans, mediaCopyPlan{srcOrig: srcAbs, destRel: rel, destOrig: destAbs})
+		return &rel, nil
+	}
+	var err error
+	if out.WordsRelpath, err = copyRel(srcTr.WordsRelpath); err != nil {
+		return TranscriptState{}, nil, err
+	}
+	if out.VTTRelpath, err = copyRel(srcTr.VTTRelpath); err != nil {
+		return TranscriptState{}, nil, err
+	}
+	return out, plans, nil
+}
+
 // UpdateEntryStateAtomic serializes read-modify-write updates on entry.state.json
 // using locker so concurrent pin or soft-delete writes cannot clobber each other.
 func UpdateEntryStateAtomic(locker *EntryLocker, entryDir, entryID string, mutate func(*EntryState) error) error {
@@ -1320,11 +1439,9 @@ func UpdateEntryStateAtomic(locker *EntryLocker, entryDir, entryID string, mutat
 		defer locker.Lock(entryID)()
 	}
 	statePath := filepath.Join(entryDir, "entry.state.json")
-	var st EntryState
-	var curRaw map[string]any
-	if raw, err := os.ReadFile(statePath); err == nil {
-		_ = DecodeJSONUseNumber(raw, &curRaw)
-		_ = DecodeJSONUseNumber(raw, &st)
+	st, curRaw, err := readEntryStateForMutation(statePath)
+	if err != nil {
+		return err
 	}
 	if err := mutate(&st); err != nil {
 		return err

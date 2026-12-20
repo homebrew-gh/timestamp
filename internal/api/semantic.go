@@ -226,22 +226,76 @@ func (s *Server) SyncEmbeddings(ctx context.Context) error {
 	var batchTexts, batchHashes []string
 	queued := map[string]bool{}
 	flush := func() error {
+		var put map[string][]float32
 		if len(batchTexts) > 0 {
 			vecs, err := client.Embed(ctx, batchTexts)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "embedding error: %v\n", err)
 				return semantic.ErrUnavailable
 			}
-			put := make(map[string][]float32, len(vecs))
+			put = make(map[string][]float32, len(vecs))
 			for i, v := range vecs {
 				put[batchHashes[i]] = v
 			}
-			if err := store.PutVectors(ctx, key, put); err != nil {
-				return err
-			}
 			batchTexts, batchHashes = batchTexts[:0], batchHashes[:0]
 		}
+		if len(pending) == 0 && len(put) == 0 {
+			return nil
+		}
+		// Hold embedWriteMu only for DB re-check + embeddings store write (never across HTTP).
+		s.embedWriteMu.Lock()
+		defer s.embedWriteMu.Unlock()
+		live := make(map[string]bool, len(pending))
+		if len(pending) > 0 {
+			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(pending)), ",")
+			args := make([]any, len(pending))
+			for i, w := range pending {
+				args[i] = w.entryID
+			}
+			lRows, lErr := s.db.QueryContext(ctx,
+				`SELECT id FROM entries WHERE id IN (`+placeholders+`) AND read_only = 0 AND deleted_utc IS NULL AND encryption_mode = 'none'`,
+				args...,
+			)
+			if lErr != nil {
+				return lErr
+			}
+			for lRows.Next() {
+				var id string
+				if lRows.Scan(&id) == nil {
+					live[id] = true
+				}
+			}
+			if err := lRows.Err(); err != nil {
+				_ = lRows.Close()
+				return err
+			}
+			_ = lRows.Close()
+		}
+		liveHashes := map[string]bool{}
+		var livePending []embedWork
 		for _, w := range pending {
+			if !live[w.entryID] {
+				continue
+			}
+			livePending = append(livePending, w)
+			for _, h := range w.hashes {
+				liveHashes[h] = true
+			}
+		}
+		if len(put) > 0 {
+			filtered := make(map[string][]float32, len(put))
+			for h, v := range put {
+				if liveHashes[h] {
+					filtered[h] = v
+				}
+			}
+			if len(filtered) > 0 {
+				if err := store.PutVectors(ctx, key, filtered); err != nil {
+					return err
+				}
+			}
+		}
+		for _, w := range livePending {
 			if err := store.PutEntry(ctx, key, w.entryID, w.sourceSHA, w.hashes); err != nil {
 				return err
 			}
@@ -290,7 +344,9 @@ func (s *Server) SyncEmbeddings(ctx context.Context) error {
 
 // StartEmbedder runs a sync round every 10 s until ctx ends (serve only).
 func (s *Server) StartEmbedder(ctx context.Context) {
+	s.bgWg.Add(1)
 	go func() {
+		defer s.bgWg.Done()
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		failing := false
@@ -315,6 +371,8 @@ func (s *Server) StartEmbedder(ctx context.Context) {
 // forgetEmbeddings removes an entry's passages and the vectors only it used
 // (hard delete, §11.10). Errors are logged; the next sync prunes anyway.
 func (s *Server) forgetEmbeddings(ctx context.Context, entryID string) {
+	s.embedWriteMu.Lock()
+	defer s.embedWriteMu.Unlock()
 	store, err := s.embedStoreGet(false)
 	if err != nil || store == nil {
 		return
