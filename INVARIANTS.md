@@ -169,6 +169,15 @@ A failure message starts with the finding it guards, e.g. `[R3-N1]`. Look that I
     - A link from a record to one narrower than its audience is refused exactly like a link to a missing record, through the link routes, entry revisions and approved proposals alike.
     - A key with only `draft` changes no link, person or event: its proposals change nothing until the person approves them, and Approve runs every check the direct route runs.
 
+## 9. Hiding an entry from agents (Phase 4)
+
+32. **An entry hidden from agents is missing to every key** (SCHEMA §12.5).
+    - For a `mcp`, `api` or `peer_app` key, including the owner's own, every route answers for a hidden entry, its media and its ID exactly as for one that doesn't exist, and no list, count, search, card, link, day, world day or feed page names it. People who can see it still do, unchanged.
+    - Only the owner, signed in as a person, can set or clear it; a key sending the field writes nothing.
+    - Turning it on sends keys that had the entry a removal in the sync feed; nobody else gets one.
+    - Search by meaning and related entries never rank or name it for a key, though people still find it by meaning.
+    - An unreadable value on disk hides the entry from agents (fail closed), and `live == rebuilt` holds.
+
 ## Which tests enforce which rule
 
 Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting with `TestDrill` or `TestInvAuthDrill` need `-tags drills`.
@@ -206,3 +215,4 @@ Run one rule's tests with `go test ./internal/... -run '<name>'`. Names starting
 | 29 | `TestInvSemSearchNeverRanksHidden`, `TestInvSemRelatedHiddenEqualsMissing`, `TestInvSemOnlyEligibleTextIsSent`, `TestInvSemCacheOutsideRebuild`, `TestInvSemHardDeleteForgetsVectors`, `TestInvSemFallsBackToWords`, `TestInvSemFindsByMeaning`, `TestInvSemStemming` |
 | 30 | `TestInvP4SyncCopyMatchesTheList`, `TestInvP4ChangesRevealNothingHidden`, `TestInvP4ChangesCursors`, `TestInvP4ChangesUnlocking`, `TestInvP4ChangesStartNow`, `TestInvP4EntryWritesTakeChangeNumbers`, `TestInvP4EveryEntryWriteTakesANumber`, `TestInvPrivReadPathsNeverRevealHidden`, `TestInvP4MCPLookupToolsFollowTheKey` |
 | 31 | `TestInvP4CardsHiddenEqualsMissing`, `TestInvP4CardContents`, `TestInvP4LinksNeverNameHidden`, `TestInvP4LinkAudienceRule`, `TestInvP4ProposalsChangeNothingUntilApproved`, `TestInvP4MCPCardAndLinkTools`, `TestInvPrivSweepCoversEveryRoute` |
+| 32 | `TestInvPrivHiddenEqualsMissingSweep`, `TestInvPrivReadPathsNeverRevealHidden`, `TestInvP4AgentHiddenOnlyOwnerSets`, `TestInvP4AgentHiddenFeed`, `TestInvP4AgentHiddenSearchableByMeaning`, `TestInvP4AgentHiddenTranscribedLikeAnyOther`, `TestInvP4AgentHiddenFailsClosedOnDisk`, `TestInvP4AgentHiddenMCP`, `TestShellHideFromAgentsCheckbox` |

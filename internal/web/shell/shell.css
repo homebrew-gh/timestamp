@@ -116,6 +116,9 @@ dialog#action-modal::backdrop { background: rgba(0,0,0,0.45); }
 .field { margin-top: 10px; }
 .field label { display: block; font-size: 0.9em; color: var(--ts-muted); }
 .field input, .field select, .field textarea { width: 100%; margin-top: 4px; }
+.field-check label { color: var(--ts-text, inherit); font-size: 1em; }
+.field-check input[type="checkbox"] { width: auto; margin: 0 6px 0 0; }
+.field-note { margin: 2px 0 0; font-size: 0.85em; color: var(--ts-muted); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 .error-msg { color: var(--ts-danger); margin-top: 8px; }
 .hidden { display: none !important; }

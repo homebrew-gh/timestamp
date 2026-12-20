@@ -530,3 +530,74 @@ func TestInvP4ChangesUnlocking(t *testing.T) {
 		t.Errorf("[§12.2] a later scheduler pass announces the capsule again: %v", items)
 	}
 }
+
+// TestInvP4ChangesStartNow: `start=now` (SCHEMA §12.2, Starting from now)
+// answers an empty page whose cursor follows on exactly like the end of a
+// full listing: later changes arrive, earlier ones don't, hidden ones never.
+func TestInvP4ChangesStartNow(t *testing.T) {
+	e := invPrivSetup(t)
+	before := e.mustEntry(e.sam, map[string]any{"visibility": "family", "title": "before"})
+	e.mustEntry(e.sam, map[string]any{"visibility": "private", "title": "HIDDEN before"})
+
+	code, body := e.raw("GET", "/changes?start=now", e.alex, nil)
+	if code != 200 {
+		t.Fatalf("[§12.2] start=now -> %d %s", code, invPrivTrunc(body))
+	}
+	var res map[string]any
+	if err := json.Unmarshal([]byte(body), &res); err != nil {
+		t.Fatal(err)
+	}
+	if ch, _ := res["changed"].([]any); ch == nil || len(ch) != 0 {
+		t.Errorf("[§12.2] start=now changed = %v, want []", res["changed"])
+	}
+	if rm, _ := res["removed"].([]any); rm == nil || len(rm) != 0 {
+		t.Errorf("[§12.2] start=now removed = %v, want []", res["removed"])
+	}
+	if res["more"] != false || len(res) != 4 {
+		t.Errorf("[§12.2] start=now answer %s, want exactly {changed, removed, next_cursor, more:false}", invPrivTrunc(body))
+	}
+	cur, _ := res["next_cursor"].(string)
+	if raw, err := base64.RawURLEncoding.DecodeString(cur); err != nil || len(raw) != 61 {
+		t.Fatalf("[§12.2] start=now cursor %q is not a sealed cursor", cur)
+	}
+
+	// The same as where a full listing ends: both clients see the same later items.
+	full := e.p4Client("alex full", e.alex)
+	full.run(t, 1)
+	now := e.p4Client("alex now", e.alex)
+	now.cursor = cur
+	after := e.mustEntry(e.sam, map[string]any{"visibility": "family", "title": "after"})
+	e.mustEntry(e.sam, map[string]any{"visibility": "private", "title": "HIDDEN after"})
+	e.mustOK(204, "DELETE", "/entries/"+before+"?hard=true", e.sam, nil)
+	got := now.run(t, 500)
+	want := full.run(t, 500)
+	describe := func(items []p4Item) string {
+		var s []string
+		for _, it := range items {
+			s = append(s, fmt.Sprintf("%s:%s:%d", it.kind, it.id, it.pos))
+		}
+		return strings.Join(s, " ")
+	}
+	if describe(got) != describe(want) {
+		t.Errorf("[§12.2] after start=now got %s; after a full listing %s", describe(got), describe(want))
+	}
+	if len(got) != 2 || got[0].id != after || got[1].kind != "removed" || got[1].id != before {
+		t.Errorf("[§12.2] after start=now got %s, want the new entry then the removal of the old one", describe(got))
+	}
+	for _, b := range now.bodies {
+		if strings.Contains(b, "HIDDEN") {
+			t.Errorf("[rule 10] a start=now client saw a hidden entry: %s", invPrivTrunc(b))
+		}
+	}
+
+	// Bad starts.
+	for _, q := range []string{"start=later", "start=NOW", "start=", "start=now&cursor=" + url.QueryEscape(cur)} {
+		code, body := e.raw("GET", "/changes?"+q, e.alex, nil)
+		if code != 400 || !invPrivExactError(body, "invalid start") {
+			t.Errorf("[§12.2] %s -> %d %s, want 400 invalid start", q, code, invPrivTrunc(body))
+		}
+	}
+	if code, body := e.raw("GET", "/changes?start=now&limit=0", e.alex, nil); code != 400 || !invPrivExactError(body, "invalid limit") {
+		t.Errorf("[§12.2] start=now&limit=0 -> %d %s, want 400 invalid limit", code, invPrivTrunc(body))
+	}
+}

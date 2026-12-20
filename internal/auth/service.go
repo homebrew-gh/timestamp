@@ -2554,3 +2554,17 @@ func (s *Service) ConfirmEmailVerification(ctx context.Context, rawToken string)
 	}
 	return tx.Commit()
 }
+
+// IsAgentKey reports whether the caller uses a key rather than a person's
+// own sign-in (SCHEMA §12.5): mcp, api and peer_app tokens. Sessions, signed
+// requests and paired TVs are people.
+func (p *Principal) IsAgentKey() bool {
+	if p == nil {
+		return false
+	}
+	switch p.TokenKind {
+	case "mcp", "api", "peer_app":
+		return true
+	}
+	return false
+}

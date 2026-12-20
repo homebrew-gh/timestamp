@@ -30,25 +30,45 @@ type createMediaItem struct {
 }
 
 type createEntryPayload struct {
-	Type           string               `json:"type"`
-	Provenance     string               `json:"provenance"`
-	AuthorEntityID *string              `json:"author_entity_id"`
-	Visibility     string               `json:"visibility"`
-	Unlock         archive.UnlockInfo   `json:"unlock"`
-	Times          archive.TimesInfo    `json:"times"`
-	Title          *string              `json:"title"`
-	Body           *string              `json:"body"`
-	BodyFormat     *string              `json:"body_format"`
-	Caption        *string              `json:"caption"`
-	Location       archive.LocationInfo `json:"location"`
-	Tags           []string             `json:"tags"`
-	EntityIDs      []string             `json:"entity_ids"`
-	SharedEventID  *string              `json:"shared_event_id"`
-	Links          []archive.RecordLink `json:"links"`
-	Sources        []archive.SourceRef  `json:"sources"`
-	Media          []createMediaItem    `json:"media"`
-	ExternalID     *string              `json:"external_id"`
-	Extensions     map[string]any       `json:"extensions"`
+	Type             string               `json:"type"`
+	Provenance       string               `json:"provenance"`
+	AuthorEntityID   *string              `json:"author_entity_id"`
+	Visibility       string               `json:"visibility"`
+	Unlock           archive.UnlockInfo   `json:"unlock"`
+	Times            archive.TimesInfo    `json:"times"`
+	Title            *string              `json:"title"`
+	Body             *string              `json:"body"`
+	BodyFormat       *string              `json:"body_format"`
+	HiddenFromAgents *bool                `json:"hidden_from_agents"`
+	Caption          *string              `json:"caption"`
+	Location         archive.LocationInfo `json:"location"`
+	Tags             []string             `json:"tags"`
+	EntityIDs        []string             `json:"entity_ids"`
+	SharedEventID    *string              `json:"shared_event_id"`
+	Links            []archive.RecordLink `json:"links"`
+	Sources          []archive.SourceRef  `json:"sources"`
+	Media            []createMediaItem    `json:"media"`
+	ExternalID       *string              `json:"external_id"`
+	Extensions       map[string]any       `json:"extensions"`
+}
+
+// errAgentHiddenByKey: only a person can hide an entry from agents (SCHEMA §12.5).
+var errAgentHiddenByKey = fmt.Errorf("%w: only a person can hide an entry from agents", auth.ErrValidation)
+
+// refuseAgentHiddenFromKey refuses a key's write that names hidden_from_agents
+// anywhere at the top level of body (SCHEMA §12.5).
+func refuseAgentHiddenFromKey(p *auth.Principal, body []byte) error {
+	if !p.IsAgentKey() {
+		return nil
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil {
+		return nil // the caller's own decode reports it
+	}
+	if _, has := top["hidden_from_agents"]; has {
+		return errAgentHiddenByKey
+	}
+	return nil
 }
 
 func serverDraftedBy(p *auth.Principal) *string {
@@ -331,6 +351,10 @@ func (s *Server) handleCreateEntry(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, auth.ErrForbidden)
 		return
 	}
+	if err := refuseAgentHiddenFromKey(p, body); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	var req createEntryPayload
 	if err := decodeJSON(body, &req); err != nil {
 		s.writeError(w, err)
@@ -372,6 +396,15 @@ func (s *Server) handleCreateEntry(w http.ResponseWriter, r *http.Request, p *au
 		status = http.StatusOK
 	}
 	s.writeJSON(w, status, manifest)
+}
+
+// agentHiddenRaw is the entry.json value for a hidden_from_agents request
+// field: written only when true (SCHEMA §12.5).
+func agentHiddenRaw(v *bool) json.RawMessage {
+	if v != nil && *v {
+		return archive.AgentHiddenTrue
+	}
+	return nil
 }
 
 func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, p *auth.Principal, req createEntryPayload, draftedBy *string, deleteDraftID string) (archive.EntryManifest, archive.EntryState, string, bool, error) {
@@ -625,26 +658,27 @@ func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, 
 			CreatedByUsername: p.Username,
 			DraftedBy:         draftedBy,
 		},
-		Type:           req.Type,
-		Provenance:     req.Provenance,
-		OwnerUsername:  p.Username,
-		AuthorEntityID: req.AuthorEntityID,
-		Visibility:     req.Visibility,
-		Unlock:         req.Unlock,
-		Times:          req.Times,
-		Title:          req.Title,
-		Body:           req.Body,
-		BodyFormat:     req.BodyFormat,
-		Caption:        req.Caption,
-		Location:       req.Location,
-		Tags:           req.Tags,
-		EntityIDs:      req.EntityIDs,
-		SharedEventID:  req.SharedEventID,
-		Links:          req.Links,
-		Sources:        req.Sources,
-		Media:          mediaList,
-		ExternalID:     req.ExternalID,
-		Extensions:     req.Extensions,
+		Type:             req.Type,
+		Provenance:       req.Provenance,
+		OwnerUsername:    p.Username,
+		AuthorEntityID:   req.AuthorEntityID,
+		Visibility:       req.Visibility,
+		Unlock:           req.Unlock,
+		Times:            req.Times,
+		Title:            req.Title,
+		Body:             req.Body,
+		BodyFormat:       req.BodyFormat,
+		HiddenFromAgents: agentHiddenRaw(req.HiddenFromAgents),
+		Caption:          req.Caption,
+		Location:         req.Location,
+		Tags:             req.Tags,
+		EntityIDs:        req.EntityIDs,
+		SharedEventID:    req.SharedEventID,
+		Links:            req.Links,
+		Sources:          req.Sources,
+		Media:            mediaList,
+		ExternalID:       req.ExternalID,
+		Extensions:       req.Extensions,
 	}
 
 	archDir := filepath.Join(s.cfg.DataDir, "archives", acc.Slug)
@@ -970,6 +1004,7 @@ func (s *Server) reviseEntryCore(
 		return archive.EntryManifest{}, fmt.Errorf("%w: encrypted entries cannot be modified via JSON patch in Phase 1", auth.ErrValidation)
 	}
 
+	wasAgentHidden, _ := parsedCur.Manifest.AgentHidden()
 	if err := s.applyEntryPatch(&next, body, rawFields); err != nil {
 		return archive.EntryManifest{}, err
 	}
@@ -1061,10 +1096,19 @@ func (s *Server) reviseEntryCore(
 	).Scan(&afterVis, &afterUnlock, &afterDeleted); err != nil {
 		return archive.EntryManifest{}, err
 	}
-	if archive.OthersCouldSee(meta.Visibility, meta.UnlockAtUTC, meta.DeletedUTC, nowStr) &&
-		!archive.OthersCouldSee(afterVis, afterUnlock, afterDeleted, nowStr) {
-		owner := meta.OwnerUID
+	narrowed := archive.OthersCouldSee(meta.Visibility, meta.UnlockAtUTC, meta.DeletedUTC, nowStr) &&
+		!archive.OthersCouldSee(afterVis, afterUnlock, afterDeleted, nowStr)
+	owner := meta.OwnerUID
+	if narrowed {
 		if err := archive.RecordRemovalTx(ctx, tx, entryID, acc.ArchiveID, &owner, meta.Visibility, "narrowed", false, nowStr); err != nil {
+			return archive.EntryManifest{}, err
+		}
+	}
+	// Hidden from agents (SCHEMA §12.5): a narrowing for keys. One removal row
+	// is enough when the write also narrowed it for everyone else.
+	if nowAgentHidden, _ := next.AgentHidden(); nowAgentHidden && !wasAgentHidden && !narrowed && afterDeleted == "" {
+		locked := !archive.OthersCouldSee(afterVis, afterUnlock, afterDeleted, nowStr)
+		if err := archive.RecordRemovalTx(ctx, tx, entryID, acc.ArchiveID, &owner, afterVis, "narrowed", locked, nowStr); err != nil {
 			return archive.EntryManifest{}, err
 		}
 	}
@@ -1093,6 +1137,10 @@ func (s *Server) handlePatchEntry(w http.ResponseWriter, r *http.Request, p *aut
 
 	rawFields := map[string]json.RawMessage{}
 	if err := decodeJSON(body, &rawFields); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	if err := refuseAgentHiddenFromKey(p, body); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -1635,6 +1683,7 @@ func (s *Server) applyEntryPatch(next *archive.EntryManifest, body []byte, rawFi
 		Title                 *string               `json:"title"`
 		Body                  *string               `json:"body"`
 		BodyFormat            *string               `json:"body_format"`
+		HiddenFromAgents      *bool                 `json:"hidden_from_agents"`
 		Caption               *string               `json:"caption"`
 		Location              *archive.LocationInfo `json:"location"`
 		Tags                  *[]string             `json:"tags"`
@@ -1703,6 +1752,9 @@ func (s *Server) applyEntryPatch(next *archive.EntryManifest, body []byte, rawFi
 	}
 	if _, ok := rawFields["body"]; ok {
 		next.Body = p.Body
+	}
+	if _, ok := rawFields["hidden_from_agents"]; ok {
+		next.HiddenFromAgents = agentHiddenRaw(p.HiddenFromAgents)
 	}
 	_, setFormat := rawFields["body_format"]
 	if setFormat {
@@ -1802,7 +1854,7 @@ func (s *Server) validateEntryRefs(ctx context.Context, archiveID string, p *aut
 			continue
 		}
 		if entryVis == "family" || entryVis == "public" {
-			if !s.isRefArchiveVisible(ctx, archiveID, ln.Ref) {
+			if !s.isRefArchiveVisible(ctx, archiveID, ln.Ref) || s.refHiddenFromKey(ctx, archiveID, p, ln.Ref) {
 				return fmt.Errorf("%w: unknown record reference", auth.ErrValidation)
 			}
 		} else {

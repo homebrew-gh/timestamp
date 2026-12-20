@@ -59,7 +59,8 @@ type EntryManifest struct {
 	Times                 TimesInfo         `json:"times"`
 	Title                 *string           `json:"title"`
 	Body                  *string           `json:"body"`
-	BodyFormat            *string           `json:"body_format,omitempty"` // SCHEMA §11.8: absent = plain text, "html" = rich text v1
+	BodyFormat            *string           `json:"body_format,omitempty"`        // SCHEMA §11.8: absent = plain text, "html" = rich text v1
+	HiddenFromAgents      json.RawMessage   `json:"hidden_from_agents,omitempty"` // SCHEMA §12.5: written only as true; kept as read so an odd value survives
 	Caption               *string           `json:"caption"`
 	Location              LocationInfo      `json:"location"`
 	Tags                  []string          `json:"tags"`
@@ -400,3 +401,20 @@ type WorldItemManifest struct {
 	ArchiveURL  *string        `json:"archive_url"`
 	Provenance  map[string]any `json:"provenance"`
 }
+
+// AgentHidden reports whether the entry is hidden from agents (SCHEMA §12.5)
+// and whether the stored value was one TimeStamp understands. Absent, null
+// and false mean not hidden; true means hidden; anything else is unknown and
+// fails closed (hidden).
+func (m EntryManifest) AgentHidden() (hidden, known bool) {
+	switch strings.TrimSpace(string(m.HiddenFromAgents)) {
+	case "", "null", "false":
+		return false, true
+	case "true":
+		return true, true
+	}
+	return true, false
+}
+
+// AgentHiddenTrue is the stored form of hidden_from_agents when set.
+var AgentHiddenTrue = json.RawMessage("true")

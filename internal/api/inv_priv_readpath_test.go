@@ -125,6 +125,21 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 		}
 		finding[id], finding[d], finding["invpriv-wi-"+d] = f, f, f
 	}
+	// Entries hidden from agents (SCHEMA §12.5): people see them, keys never do.
+	for _, d := range []string{"1980-11-01", "1980-11-02"} {
+		e.world("invpriv-wi-"+d, d, "Headline for "+d)
+	}
+	ahSam := e.mustEntry(e.sam, map[string]any{"visibility": "family", "title": "quokka AGENTHIDDEN-sam", "times": da("1980-11-01"), "hidden_from_agents": true})
+	ahAlex := e.mustEntry(e.alex, map[string]any{"visibility": "family", "title": "quokka AGENTHIDDEN-alex", "times": da("1980-11-02"), "hidden_from_agents": true})
+	agentHidden := invPrivReadHidden{
+		ids:     []string{ahSam, ahAlex, "invpriv-wi-1980-11-01", "invpriv-wi-1980-11-02"},
+		markers: []string{"AGENTHIDDEN"},
+		dates:   []string{"1980-11-01", "1980-11-02"},
+	}
+	for _, x := range agentHidden.ids {
+		finding[x] = "RULE-32"
+	}
+	finding["AGENTHIDDEN"], finding["1980-11-01"], finding["1980-11-02"] = "RULE-32", "RULE-32", "RULE-32"
 	e.restart()
 
 	famTok := e.samFamilyToken()
@@ -161,8 +176,8 @@ func TestInvPrivReadPathsNeverRevealHidden(t *testing.T) {
 		{"alex-contributor", e.alex, false, "", samHiddenAll, 2},
 		{"bob-contributor", e.bob, false, "", invPrivMergeHidden(samHiddenAll, alexHidden), 1},
 		{"rita-reader", e.rita, false, "", invPrivMergeHidden(samHiddenAll, alexHidden), 1},
-		{"sam-family-token", famTok, true, "", invPrivMergeHidden(tokenHidden, alexHidden), 1},
-		{"sam-mcp-read-draft", mcpTok, true, "", invPrivMergeHidden(tokenHidden, alexHidden), 1},
+		{"sam-family-token", famTok, true, "", invPrivMergeHidden(tokenHidden, alexHidden, agentHidden), 1},
+		{"sam-mcp-read-draft", mcpTok, true, "", invPrivMergeHidden(tokenHidden, alexHidden, agentHidden), 1},
 		{"sam-admin-session", e.sam, false, "", invPrivMergeHidden(alexHidden, samSoft), 2},
 		{"carol-other-archive", carol, false, invPrivOtherSlug, invPrivMergeHidden(samHiddenAll, alexHidden), -1},
 	}

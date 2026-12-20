@@ -113,8 +113,77 @@
   if (darkQuery && darkQuery.addEventListener) darkQuery.addEventListener("change", () => applyShown(true));
 
   // Theme API v1 (docs/THEME_API.md): tell the theme its archive changed.
-  function notifyChanged() {
+  function sendChanged() {
     if (themeFrame.contentWindow) themeFrame.contentWindow.postMessage({ v: 1, event: "changed", archive: currentArchive }, "*");
+  }
+
+  // Live updates (SCHEMA §12.2, "The shell follows the feed"): changes made
+  // on other devices or by other people reach the page as one data-free
+  // changed event, held while the action screen is open.
+  const SYNC_EVERY_MS = 20000;
+  let syncArchive = "";
+  let syncCursor = null;
+  let syncQueue = Promise.resolve();
+  let changedHeld = false;
+  function changesPath(slug, query) {
+    return "/api/v1/archives/" + encodeURIComponent(slug) + "/changes?" + query;
+  }
+  async function syncStep(quiet) {
+    const slug = currentArchive;
+    if (!slug || !currentUser) return;
+    if (syncArchive !== slug) {
+      syncArchive = slug;
+      syncCursor = null;
+    }
+    let saw = false;
+    try {
+      if (syncCursor) {
+        for (let pages = 0; pages < 20; pages++) {
+          const res = await api("GET", changesPath(slug, "limit=1000&cursor=" + encodeURIComponent(syncCursor)));
+          if (syncArchive !== slug) return;
+          syncCursor = res.next_cursor;
+          if ((res.changed && res.changed.length) || (res.removed && res.removed.length)) saw = true;
+          if (!res.more) break;
+        }
+      }
+    } catch (err) {
+      if (err.status !== 410) return; // offline or signed out: try again later
+      syncCursor = null;
+      saw = true;
+    }
+    if (!syncCursor) {
+      try {
+        const res = await api("GET", changesPath(slug, "start=now"));
+        if (syncArchive === slug) syncCursor = res.next_cursor;
+      } catch (_) {
+        return;
+      }
+    }
+    if (saw && !quiet && currentArchive === slug) liveChanged();
+  }
+  // Steps run one at a time, so a cursor is never used twice.
+  function syncNow(quiet) {
+    syncQueue = syncQueue.then(() => syncStep(quiet), () => syncStep(quiet));
+    return syncQueue;
+  }
+  function liveChanged() {
+    if (modal.open) {
+      changedHeld = true;
+      return;
+    }
+    changedHeld = false;
+    sendChanged();
+  }
+  modal.addEventListener("close", () => { if (changedHeld) liveChanged(); });
+  setInterval(() => { if (document.visibilityState === "visible") syncNow(false); }, SYNC_EVERY_MS);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") syncNow(false); });
+  window.addEventListener("focus", () => syncNow(false));
+
+  // The person's own action: catch the cursor up past it first, so the feed
+  // doesn't send the same change again, then tell the page once.
+  function notifyChanged() {
+    changedHeld = false;
+    syncNow(true).then(sendChanged, sendChanged);
   }
 
   function setReaderHref(slug) {
@@ -123,6 +192,7 @@
 
   async function loadThemeForArchive(slug) {
     currentArchive = slug;
+    syncNow(true);
     setReaderHref(slug);
     refreshApprovals();
     currentTheme = await api("GET", "/api/v1/archives/" + encodeURIComponent(slug) + "/theme");
@@ -291,6 +361,21 @@
     return inputEl;
   }
 
+  // Hide from AI agents (SCHEMA §12.5): the owner's own switch, under visibility.
+  function addAgentHiddenField(checked) {
+    const wrap = document.createElement("div");
+    wrap.className = "field field-check";
+    const lbl = document.createElement("label");
+    const box = Object.assign(document.createElement("input"), { type: "checkbox", id: "agent-hidden", checked: !!checked });
+    lbl.appendChild(box);
+    lbl.appendChild(document.createTextNode(" Hide from AI agents"));
+    const note = Object.assign(document.createElement("p"), { className: "field-note", textContent: "No agent or connected app can read or find this entry. People who can see it still do." });
+    wrap.appendChild(lbl);
+    wrap.appendChild(note);
+    actionFields.appendChild(wrap);
+    return box;
+  }
+
   function openModal(title, buildFn, submitFn) {
     actionTitle.textContent = title;
     actionError.textContent = "";
@@ -335,7 +420,7 @@
       if (kind === "new" || kind === "record") {
         // Fields are built inside openModal's build step: openModal clears the
         // form first, so anything added before it would be wiped.
-        let titleIn, bodyEditor, visIn, dateIn, fuzzyDate, fuzzyShown;
+        let titleIn, bodyEditor, visIn, agentIn, dateIn, fuzzyDate, fuzzyShown;
         let fileIn = null;
         const build = () => {
         const prefill = (args && args.prefill) || {};
@@ -346,6 +431,7 @@
         for (const v of ["private", "family", "public"]) {
           visIn.appendChild(Object.assign(document.createElement("option"), { value: v, textContent: v }));
         }
+        agentIn = addAgentHiddenField(false);
         // prefill.date is a YYYY-MM-DD day or a FuzzyDate (finding 23). A
         // fuzzy one shows as its label (or its span) and is saved as it
         // came, unless the person types a day over it.
@@ -484,6 +570,7 @@
             type,
             provenance,
             visibility: visIn.value,
+            hidden_from_agents: agentIn.checked,
             title: titleIn.value,
             body: written.body || null,
             body_format: written.body ? written.body_format : null,
@@ -498,7 +585,7 @@
         return;
       }
       if (kind === "edit") {
-        let titleIn, bodyEditor;
+        let titleIn, bodyEditor, agentIn;
         api("GET", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/entries/" + encodeURIComponent(args.entryId)).then((detail) => {
           const ent = detail.entry || detail;
           openModal("Edit Entry", () => {
@@ -507,10 +594,12 @@
             // allowed elements are copied in (SCHEMA §11.8).
             bodyEditor = window.TimeStampEditor.create({ label: "Text", body: ent.body || "", format: ent.body_format });
             addField("Text", bodyEditor.element);
+            agentIn = addAgentHiddenField(ent.hidden_from_agents === true);
           }, async () => {
             const written = bodyEditor.value();
             await api("PATCH", "/api/v1/archives/" + encodeURIComponent(currentArchive) + "/entries/" + encodeURIComponent(args.entryId), {
               expected_revision: ent.revision.version,
+              hidden_from_agents: agentIn.checked,
               title: titleIn.value,
               body: written.body,
               body_format: written.body ? written.body_format : null,

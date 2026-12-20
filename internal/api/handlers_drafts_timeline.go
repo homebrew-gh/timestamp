@@ -212,6 +212,12 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request, p *au
 	if len(req.Content) == 0 {
 		req.Content = json.RawMessage("{}")
 	}
+	if req.RecordType == "entry" {
+		if err := refuseAgentHiddenFromKey(p, req.Content); err != nil {
+			s.writeError(w, err)
+			return
+		}
+	}
 	var targetVis sql.NullString
 	switch {
 	case (req.RecordType == "entity" || req.RecordType == "shared_event") && req.TargetID != nil:

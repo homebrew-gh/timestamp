@@ -151,6 +151,11 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 		locLon = m.Location.Lon
 	}
 
+	agentHidden, agentKnown := m.AgentHidden()
+	if !agentKnown && opts.Warnings != nil {
+		*opts.Warnings = append(*opts.Warnings, fmt.Sprintf("unknown hidden_from_agents %s on %s: hidden from agents", string(m.HiddenFromAgents), m.ID))
+	}
+
 	otsStat := st.OTS.Status
 	if otsStat == "" {
 		otsStat = "none"
@@ -204,8 +209,8 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 			title, body, caption, location_label, location_lat, location_lon,
 			tags_json, sources_json, ots_status, ots_btc_block, ots_verified_utc,
 			external_id, extensions_json, manifest_relpath, manifest_sha256,
-			current_revision, read_only, deleted_utc, change_seq, body_format
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			current_revision, read_only, deleted_utc, change_seq, body_format, hidden_from_agents
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 			owner_user_id = excluded.owner_user_id,
 			author_entity_id = excluded.author_entity_id,
@@ -245,7 +250,8 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 			read_only = excluded.read_only,
 			deleted_utc = excluded.deleted_utc,
 			change_seq = excluded.change_seq,
-			body_format = excluded.body_format`,
+			body_format = excluded.body_format,
+			hidden_from_agents = excluded.hidden_from_agents`,
 		m.ID, opts.ArchiveID, opts.OwnerUserID, authorEntID, sharedEvID,
 		m.Type, m.Provenance, effectiveVis, sharedFromID, sharedFromSHA,
 		m.Unlock.AtUTC, encMode, encPayload,
@@ -255,7 +261,7 @@ func IndexEntryInTx(ctx context.Context, tx *sql.Tx, opts IndexEntryOptions) err
 		titleV, bodyV, captionV, locLabel, locLat, locLon,
 		tagsJ, sourcesJ, otsStat, st.OTS.BTCBlock, st.OTS.VerifiedUTC,
 		m.ExternalID, string(extB), relManifest, opts.ManifestSHA,
-		m.Revision.Version, boolToInt(opts.ReadOnly), st.DeletedUTC, seq, bodyFmtV,
+		m.Revision.Version, boolToInt(opts.ReadOnly), st.DeletedUTC, seq, bodyFmtV, boolToInt(agentHidden),
 	); err != nil {
 		return err
 	}

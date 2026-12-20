@@ -209,6 +209,7 @@ Sharing a private entry with the family, or a legacy release, creates a **new en
 **Field notes**
 - `type`: `text | audio | video | photo`. `provenance` says how it came to exist: `typed | dictated | recorded | transcribed_letter | imported`. A transcribed letter is a `text` entry with `provenance: "transcribed_letter"`.
 - `body_format`: absent (or `null`) for a plain-text `body`; `"html"` when `body` is TimeStamp rich text v1, the strict HTML subset written by the writing editor (§11.8). Only written when it is `"html"`.
+- `hidden_from_agents`: absent unless the owner hid the entry from every agent and program (§12.5); then `true`. Only written when true.
 - `owner_username` is in the manifest so a rebuild knows whose private entry it is without trusting the folder path. Usernames, not user IDs, because user IDs live only in the database (rule 2).
 - `date_about.timezone` is the time zone of the event the entry is about. It defaults to the writer's, and differs when someone recording in New York describes an event elsewhere. Clients send the writer's zone (the shell sends the browser's). An entry created with no `recorded_timezone` gets the server's home zone (§10.9), and one with no `date_about.timezone` gets its `recorded_timezone`. An entry created with no `date_about` dates at all (create, or Done on a new-entry draft) is dated today in its `date_about.timezone`, `precision` `exact`, so an agent filing "now" lands on the person's day, not UTC's. A date that is sent is never changed (PHASE4_PROPOSALS.md P4-1).
 - `transcript_corrections`: `null` until someone corrects the machine transcript; then `{ "<media id>": "<corrected full text>" }`, and that text becomes the authoritative transcript.
@@ -596,6 +597,7 @@ CREATE TABLE entries (
   title TEXT,
   body TEXT,
   body_format TEXT,                              -- migration 0009: 'html' for rich text v1 (§11.8), else NULL
+  hidden_from_agents INTEGER NOT NULL DEFAULT 0 CHECK (hidden_from_agents IN (0, 1)), -- migration 0012: entry.json hidden_from_agents (§12.5); unknown values index as 1
   caption TEXT,
   location_label TEXT,
   location_lat REAL,
@@ -1340,6 +1342,7 @@ TimeStamp is the reference implementation of the suite's interop contract (homeb
   4. Hard deletion is never available over MCP.
   5. A token can never do more than its owner: the same edit rules apply (§2, Who can edit), on top of the token's own scopes.
   6. Text inside records (transcripts, imported letters, invoices) is data, not instructions. Tool results mark it as such, and nothing an agent reads can widen what its token allows.
+  7. An entry its owner hid from agents (§12.5) is invisible to every key, whatever the key's archives, visibilities and scopes, exactly as a missing entry is.
 
 ---
 
@@ -1922,7 +1925,7 @@ Sam chose on 18 Dec 2026 (PHASE4_PROPOSALS.md P4-3, option a) to keep both ways 
 
 Sam, 18 Dec 2026 (ROADMAP Phase 4; the gaps and choices are PHASE4_PROPOSALS.md P4-4). This section makes §8 Sync exact; where they differ, this section wins. A phone, TV or agent keeps a copy of what it may see in one archive and asks only for what changed. Privacy covers the feed's metadata too (rule 10): nothing in an answer, its cursor or its timing reveals an entry, or that something changed, that the caller couldn't see.
 
-**Route.** `GET /api/v1/archives/{slug}/changes?cursor=&limit=` needs the `read` scope and archive membership, like `GET .../entries`. `limit` is a whole number 1–1000, default 500; anything else is `400 {"error":"invalid limit"}`.
+**Route.** `GET /api/v1/archives/{slug}/changes?cursor=&limit=&start=` needs the `read` scope and archive membership, like `GET .../entries`. `limit` is a whole number 1–1000, default 500; anything else is `400 {"error":"invalid limit"}`. `start=now` (no `cursor`) is the only other parameter; see Starting from now. Any other `start`, or `start` with `cursor`, is `400 {"error":"invalid start"}`.
 
 **Change numbers.** `server_meta.change_seq` is one counter for the server. A write that changes anything a client shows for an entry takes a fresh number inside its own transaction (`db.NextChangeSeq`) and stores it in `entries.change_seq`: create, revision (including draft Done), visibility move, share (the new copy), soft delete, restore, a transcript or proxy becoming ready or failing, a transcript correction, sealing and every later seal update, adding or removing a pin, the fail-closed safeguard (§9 invariant 25), and an entry unlocking (below). World days, entities and shared events are not in the feed.
 
@@ -1946,11 +1949,19 @@ Sam, 18 Dec 2026 (ROADMAP Phase 4; the gaps and choices are PHASE4_PROPOSALS.md 
 
 **Cursors are opaque.** A cursor holds, sealed with AES-256-GCM (12-byte random nonce) under the key `SHA-256("timestamp sync cursor v1|" + sync_epoch)`: a format byte (`1`), the position, the listing floor, and the first 16 bytes of `SHA-256(archive id + "|" + user id + "|" + the caller's allowed visibilities, sorted and comma-joined)`. On the wire it is base64url without padding of nonce followed by sealed bytes. `sync_epoch` is never shown to clients, so a cursor reveals nothing, not even how many changes happened elsewhere.
 - No `cursor`: a **full listing**, starting at position 0 with the floor at `S`. Removals and deleted markers at or below the floor are left out (the client never had those entries), so a full listing shows exactly what the entries list shows, and a person never learns of entries deleted before they first synced. Every later cursor keeps that floor; once the listing has reached `S` every position is past it, so the floor only matters while a full listing is being paged.
+- **Starting from now:** `start=now` answers an empty page, `{"changed": [], "removed": [], "next_cursor": <cursor at S, floor S>, "more": false}`. That is exactly the cursor a full listing ends with, so it reveals nothing more; a client that already has what's on screen (the shell, below) follows from there without downloading the archive.
 - A cursor that isn't base64url of the right length is `400 {"error":"invalid cursor"}`.
 - A well-formed cursor that doesn't open under the current epoch (the index was rebuilt), was made for another archive or person, or for different allowed visibilities (the key was edited, §11.9), or whose position is past `S` (a database copy was restored), answers `410 {"error":"resync"}`. The client drops its copy and does a full listing.
 - `server_meta.removals_pruned_seq` (cleanup may prune removal rows older than a year): a cursor whose position is below it also answers `410`.
 
 **Answer.** `200 {"changed": [...], "removed": [...], "next_cursor": "<cursor>", "more": false}`.
+
+**The shell follows the feed (live updates).** Sam, 18 Dec 2026. A page left open, such as the wall on a TV, shows changes made on other devices without a reload.
+- While the shell shows an archive, it takes a `start=now` cursor for it, then asks the feed for changes every 20 seconds while the page is visible, and at once when the page becomes visible again or gets focus. A new archive starts again from now. The feed's own rules decide what counts, so a change the person can't see never reaches the page.
+- When the feed has any item, or answers `410`, the shell sends the theme (or wall) one `changed` event (docs/THEME_API.md §5, events). It carries only the archive's slug: never an entry, id, count or cursor. On `410` it takes a fresh `start=now` cursor first.
+- **Never while the person is working.** While the shell's action screen (record, write, edit, share, delete, transcript correction, approvals, agent keys) is open, events are held. When it closes, the shell sends one `changed` if any were held.
+- **The person's own actions** still send `changed` as they finish (§11.2). The shell first catches its cursor up through those changes without sending another event, so one action reloads the page once, not twice.
+- Errors other than `410` (offline, signed out) are ignored until the next try.
 
 ### 12.3 MCP tools for looking things up
 
@@ -2028,3 +2039,21 @@ Every other ref (missing, hidden, in an archive the caller or token can't use, a
 - The approval card shows a link as `Link: <from title> → <to title> (<relation>)`, titles from the caller's own cards (a ref without one shows as the ref), and an edit as `Change to <name or title>:` with the fields that change.
 
 **MCP.** `get_card` (`{refs}`, `POST /api/v1/cards`, `read`) and `list_links` (`{ref}`, `GET /api/v1/links`, `read`) join §12.3's tools, built the same way. `create_draft` gains an optional `target_id`, so an agent can propose an edit to a person or event.
+
+### 12.5 Hiding an entry from agents
+
+Sam, 19 Dec 2026: some entries are too sensitive for any AI to read, whatever access a person has given their agents. The entry's owner can hide one entry from every agent and program, while the people who can see it still do.
+
+**Who counts as an agent.** Any caller using a key rather than a person's own sign-in: tokens of kind `mcp`, `api` and `peer_app` (§4 `auth_tokens`). A person's session (`session`) and a signed request (`nip98`) are the person. A paired TV (`device_tv`) shows entries to people in the room and is not an agent.
+
+**On disk.** `entry.json` gains `"hidden_from_agents": true`, written only when true (like `body_format`). Absent, `null` or `false` means not hidden. Any other value (a string, a number, an object) is unknown, so it fails closed: the entry is hidden from agents, and reconcile logs a warning; nothing else about the entry changes (§6, fail closed on access). The index keeps `entries.hidden_from_agents INTEGER NOT NULL DEFAULT 0 CHECK (hidden_from_agents IN (0, 1))` (migration 0012); reindex sets it from the file the same way, so `live == rebuilt` holds. Sharing copies it to the new entry.
+
+**Setting it.** `POST .../entries` and `PATCH .../entries/{id}` take `"hidden_from_agents": true | false` (a PATCH without it keeps the current value). Only the entry's owner may change it, through a person's sign-in. A key that sends the field, on any write, create, draft or capture filing, is `400 {"error":"validation error: only a person can hide an entry from agents"}` and nothing is written. Changing it is a revision like any other edit (§2): it is stamped and sealed, and the old value stays in `revisions/`. `false` removes the key from `entry.json`. A person's own draft may carry it and Done writes it; a proposal from a key can't (above).
+
+**What an agent sees.** For a key caller, a hidden entry is treated exactly as one it can't see: the entries-list rule (§8 rule 10) gains `AND hidden_from_agents = 0` for keys. So, byte-identical to a missing entry everywhere (rule 8): every entry route and its media, transcripts, revisions, proofs, pins and world context; lists, timelines, the wall and dial, calendar and day views and their counts; search by words and by meaning, related entries; cards, links in both directions, and counts on people and events; the sync feed; a proposal that targets it (refused as for a missing entry); and every MCP tool, since each one is a call to these routes. The owner's own keys are agents too: hiding works whatever visibilities, archives or scopes a key holds.
+
+**The sync feed (§12.2).** Turning the flag on is a narrowing for agents: in the same transaction the entry takes its fresh change number, then records one `entry_removals` row with `reason = 'narrowed'`, `was_visibility` its visibility, and `was_locked = 1` when the entry is not visible to others at that moment. A key that could see the entry gets `{ref, id, pos}` in `removed` and drops its copy; people who still see it get the entry's new version as usual and no removal (the "caller can't see the entry now" condition). Turning it off is a normal change, so agents allowed to see the entry get it back in `changed`. A soft-deleted entry that is hidden from agents gives keys no deleted marker.
+
+**AI on the server** (Sam, 19 Dec 2026). Hiding is about agents, not the server's own models: a hidden entry is embedded (§11.10) and transcribed (§10.5) exactly like any other entry, so the people who can see it find it by meaning. Search by meaning and related entries score only candidates that passed the visibility filter, so a key never gets it ranked, counted or named.
+
+**In the shell.** The New entry and Edit Entry screens show the owner a checkbox, **Hide from AI agents**, under visibility. The view routes (§11.5) add `hidden_from_agents` (boolean) to `Entry`, so a theme can mark it; it is always `false` for an agent, which never sees a hidden entry.

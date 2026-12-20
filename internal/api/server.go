@@ -821,6 +821,10 @@ func visibleEntryAccessWhere(alias string, p *auth.Principal, nowUTC string, sco
 	)
 	args = append(args, nowUTC, p.UserID)
 
+	if p.IsAgentKey() {
+		// SCHEMA §12.5: an entry hidden from agents is missing to every key.
+		cond += fmt.Sprintf(" AND %s.hidden_from_agents = 0", alias)
+	}
 	switch scope {
 	case "family":
 		cond += fmt.Sprintf(" AND %s.visibility IN ('family', 'public')", alias)

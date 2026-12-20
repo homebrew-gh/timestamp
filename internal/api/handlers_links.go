@@ -467,6 +467,33 @@ func (s *Server) handleGetLinks(w http.ResponseWriter, r *http.Request, p *auth.
 	s.writeJSON(w, http.StatusOK, map[string]any{"ref": t.ref(), "links": links, "linked_from": from})
 }
 
+// refHiddenFromKey: a key caller and an entry ref (or media of an entry)
+// hidden from agents (SCHEMA §12.5). The archive-wide link rule checks what
+// everyone may see; a key must still find such an entry missing.
+func (s *Server) refHiddenFromKey(ctx context.Context, archiveID string, p *auth.Principal, ref string) bool {
+	if !p.IsAgentKey() {
+		return false
+	}
+	app, typ, id, ok := splitRef(ref)
+	if !ok || app != "timestamp" {
+		return false
+	}
+	var q string
+	switch typ {
+	case "entry":
+		q = `SELECT hidden_from_agents FROM entries WHERE id = ? AND archive_id = ?`
+	case "media":
+		q = `SELECT e.hidden_from_agents FROM media_assets m JOIN entries e ON e.id = m.entry_id WHERE m.id = ? AND e.archive_id = ?`
+	default:
+		return false
+	}
+	var h int
+	if err := s.db.QueryRowContext(ctx, q, id, archiveID).Scan(&h); err != nil {
+		return false
+	}
+	return h != 0
+}
+
 // checkLinkTarget applies §12.4's link rule: wide is true when everyone in
 // the archive can see the record the link is on.
 func (s *Server) checkLinkTarget(ctx context.Context, archiveID string, p *auth.Principal, wide bool, fromRef, ref string) error {
@@ -481,7 +508,7 @@ func (s *Server) checkLinkTarget(ctx context.Context, archiveID string, p *auth.
 		return errUnknownRecordRef
 	}
 	if wide {
-		if !s.isRefArchiveVisible(ctx, archiveID, ref) {
+		if !s.isRefArchiveVisible(ctx, archiveID, ref) || s.refHiddenFromKey(ctx, archiveID, p, ref) {
 			return errUnknownRecordRef
 		}
 	} else if !s.isRefCallerVisible(ctx, archiveID, p, ref) {

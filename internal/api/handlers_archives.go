@@ -317,6 +317,7 @@ func (s *Server) handleExportFolder(w http.ResponseWriter, r *http.Request, p *a
 		IncludeOwnLegacy:    req.IncludeOwnLegacy,
 		AllowedVisibilities: allowedVis,
 		Scope:               req.Scope,
+		ExcludeAgentHidden:  p.IsAgentKey(),
 		Now:                 s.now(),
 	})
 	if err != nil {

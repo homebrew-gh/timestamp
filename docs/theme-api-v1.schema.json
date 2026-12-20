@@ -635,6 +635,7 @@
       "required": [
         "text",
         "body_html",
+        "hidden_from_agents",
         "caption",
         "location",
         "sources",
@@ -658,6 +659,10 @@
             "null"
           ],
           "description": "TimeStamp rich text v1 (SCHEMA.md §11.8) when the entry was written in the writing editor, else null."
+        },
+        "hidden_from_agents": {
+          "type": "boolean",
+          "description": "The owner hid this entry from every agent and program (SCHEMA.md §12.5). Always false for an agent, which never sees such an entry."
         },
         "caption": {
           "type": [

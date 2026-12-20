@@ -2863,6 +2863,18 @@
               "minimum": 1,
               "maximum": 1000
             }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "description": "now: an empty page whose next_cursor follows changes from this moment, for a client that already shows what is there. Not with cursor; any other value is 400 {\"error\":\"invalid start\"}.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "now"
+              ]
+            }
           }
         ],
         "responses": {
@@ -7995,7 +8007,7 @@
       "EntryCreate": {
         "type": "object",
         "additionalProperties": true,
-        "description": "The new entry: type, visibility, times (with date_about), and optional title, body, body_format, tags, external_id, entity mentions and media items (by upload_id, with an optional transcript). SCHEMA §2, §8, §10.3, §11.1, §11.3."
+        "description": "The new entry: type, visibility, times (with date_about), and optional title, body, body_format, hidden_from_agents (a person's sign-in only; a key sending it is 400, SCHEMA §12.5), tags, external_id, entity mentions and media items (by upload_id, with an optional transcript). SCHEMA §2, §8, §10.3, §11.1, §11.3."
       },
       "EntryRecord": {
         "type": "object",

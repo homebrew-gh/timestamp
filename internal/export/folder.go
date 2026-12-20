@@ -27,6 +27,7 @@ type Options struct {
 	IncludeOwnLegacy    bool
 	AllowedVisibilities []string // empty means unrestricted (legacy/admin direct callers)
 	Scope               string   // "" | "family" | "private"
+	ExcludeAgentHidden  bool     // a key's export: leave out entries hidden from agents (SCHEMA §12.5)
 	Now                 time.Time
 }
 
@@ -284,6 +285,9 @@ func ExportFolder(
 			continue
 		}
 		if m.OwnerUsername != callerUsername && m.Unlock.AtUTC != nil && *m.Unlock.AtUTC > nowRFC {
+			continue
+		}
+		if hidden, _ := m.AgentHidden(); hidden && opts.ExcludeAgentHidden {
 			continue
 		}
 

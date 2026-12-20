@@ -181,7 +181,7 @@ Check `capabilities.can` (archive-wide) and `entry.can` (per entry) before showi
 |---|---|---|
 | `tokens` | The light or dark look changed: the person picked another mode, or their device switched under "Auto". Carries `mode` and `tokens`. | Re-apply your colours. |
 | `view` | The person switched group by day on or off in the shell. Carries `group_by_day`. Only sent to pages that opted in (section 7). | Reload your feed as day cards or as posts. |
-| `changed` | Something in the archive changed because the person finished an action. Carries `archive`. (Changes made elsewhere don't send it yet: the server's sync feed exists now, `SCHEMA.md` §12.2, and the shell will follow it in a later step.) | Reload what's on screen. |
+| `changed` | Something in the archive changed: the person finished an action, or the shell saw a change from another device or person in the sync feed (`SCHEMA.md` §12.2, live updates). Carries only `archive`. Held while the shell's action screen is open, then sent once. | Reload what's on screen, in place (keep scroll position and anything playing where you can). |
 
 ## 6. Shared shapes
 
@@ -245,6 +245,7 @@ An `EntrySummary` plus:
 {
   "text": "…the full body, as plain text…",
   "body_html": null,
+  "hidden_from_agents": false,
   "caption": "…",
   "location": { "label": "Oak Ridge Living Room", "lat": null, "lon": null },
   "sources": [{ "url": "https://…", "citation": "NASA Apollo 11 mission page", "note": null }],
@@ -260,6 +261,7 @@ An `EntrySummary` plus:
 ```
 
 - `text` is always plain text. When the person wrote the entry in the writing editor, `body_html` holds the formatted version: a strict HTML subset (`p`, `h2`, `h3`, `ul`, `ol`, `li`, `blockquote`, `hr`, `br`, `strong`, `em`, `u`, `s`, `span data-size="small|large|x-large"` and `a href` to `http(s)`/`mailto` only), checked by the server, with no scripts, styles or event handlers, so a theme may set it as `innerHTML`. Otherwise it is `null`; show `text`. The grammar is `SCHEMA.md` §11.8.
+- `hidden_from_agents` is `true` when the owner hid the entry from every AI agent and connected app (`SCHEMA.md` §12.5). You may mark it ("Hidden from AI"); changing it is the shell's Edit screen.
 - In `Entry`, `media[].transcript` is an object rather than a status string. `origin` is `server`, `supplied` (from the person's agent) or `corrected` (by a person). Word timings come from `media {kind: "words"}`.
 - `seal` is a `Seal` object rather than a status string.
 - `world` is that day's world, the same as `day.world`. `world_pins` are the items someone marked as mattering to this memory.
@@ -437,7 +439,7 @@ The first shell (Phase 3, before 17 Dec 2026) passed the server's raw route outp
 | `action` `prefill` | Missing | New. |
 | `open_link` | Missing | New, limited to links the shell returned. |
 | Errors | A plain string. | `{code, message}`. |
-| `changed` event | Without `archive`. | Carries `archive`. Changes made elsewhere follow with the sync feed (Phase 4). |
+| `changed` event | Without `archive`. | Carries `archive`, and also comes for changes made elsewhere (the shell follows the sync feed). |
 | Theme kit | Missing | `timestamp theme serve` and `timestamp theme check`. |
 | Palettes | Colours came only with a whole theme. | Colour-only palettes laid over any theme; two built-ins. |
 | Light and dark | One look per theme. | A theme may carry both; each person picks Auto, Light or Dark; `tokens` event. |
@@ -445,4 +447,4 @@ The first shell (Phase 3, before 17 Dec 2026) passed the server's raw route outp
 | Group by day | Missing | A per-person Days switch; the `days` op, `session.theme.group_by_day` and the `view` event for themes that opt in (`SCHEMA.md` §11.11). |
 | People and owners | Themes hashed ids into colours; no link from an entry's owner to a person. | `Person.color`, `EntrySummary.owner.person_id` and `author` (`SCHEMA.md` §11.6). |
 
-Not done yet: `changed` for changes made outside this browser tab. The sync feed it needs is built (`GET .../changes`, `SCHEMA.md` §12.2); the shell doesn't follow it yet.
+`changed` for changes made outside this browser tab: the shell follows the sync feed (`GET .../changes?start=now`, then every 20 seconds while visible; `SCHEMA.md` §12.2, live updates).

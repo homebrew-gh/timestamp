@@ -743,11 +743,18 @@ func (s *Server) handleViewEntry(w http.ResponseWriter, r *http.Request, p *auth
 		"correct_transcript": canWrite && writable && hasAV && (it.Mine || memberWriter),
 	}
 
+	// SCHEMA §12.5: always false for a key, which never sees a hidden entry.
+	var agentHidden int
+	if err := s.db.QueryRowContext(ctx, `SELECT hidden_from_agents FROM entries WHERE id = ?`, it.ID).Scan(&agentHidden); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	location := map[string]any{"label": it.Place, "lat": it.lat, "lon": it.lon}
 	s.writeJSON(w, http.StatusOK, struct {
 		viewEntrySummary
 		Text      *string         `json:"text"`
 		BodyHTML  *string         `json:"body_html"`
+		AgentHide bool            `json:"hidden_from_agents"`
 		Caption   *string         `json:"caption"`
 		Location  map[string]any  `json:"location"`
 		Sources   []source        `json:"sources"`
@@ -760,6 +767,7 @@ func (s *Server) handleViewEntry(w http.ResponseWriter, r *http.Request, p *auth
 		viewEntrySummary: it,
 		Text:             it.body,
 		BodyHTML:         it.bodyHTML,
+		AgentHide:        agentHidden == 1,
 		Caption:          it.caption,
 		Location:         location,
 		Sources:          sources,

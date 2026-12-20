@@ -57,6 +57,9 @@ type invPrivTarget struct {
 	// it, so they are not probed (time-locked family, soft-deleted family).
 	ownerTokenSees bool
 	disk           string // rule 21: the disk field that alone hides it
+	// agentHidden: hidden from agents only (SCHEMA §12.5, rule 32): every
+	// key caller must find it missing; people's sessions see it as usual.
+	agentHidden bool
 }
 
 func (tg invPrivTarget) fakeID() string {
@@ -77,6 +80,9 @@ func (tg invPrivTarget) fakeID() string {
 
 // invPrivHiddenFrom: may c not see tg?
 func invPrivHiddenFrom(c invPrivCaller, tg invPrivTarget) bool {
+	if tg.agentHidden {
+		return c.kind == "famtok" || c.kind == "mcp"
+	}
 	if c.user != tg.owner {
 		return true
 	}
@@ -700,6 +706,14 @@ func invPrivSweepWorld(t *testing.T) (*invPrivEnv, *invPrivSweepFixture, []invPr
 	adr := e.mustOK(201, "POST", "/drafts", e.alex, map[string]any{"record_type": "entry", "content": map[string]any{
 		"visibility": "private", "title": "ALEXHIDDEN-draft", "times": invPrivTimes()}})
 
+	// Entries hidden from agents (SCHEMA §12.5): sam's own, alex's, and alex's
+	// with an unreadable value written on disk (fails closed).
+	ahSam := e.mustEntry(e.sam, map[string]any{"visibility": "family", "type": "photo", "title": "AGENTHIDDEN-sam", "external_id": "invpriv:ext:agent_hidden",
+		"hidden_from_agents": true, "media": []any{invPrivPhotoMedia(invPrivNewUUID(), sha("4"))}})
+	ahAlex := e.mustEntry(e.alex, map[string]any{"visibility": "family", "title": "AGENTHIDDEN-alex", "external_id": "alex:ext:agent_hidden", "hidden_from_agents": true})
+	ahDisk := e.mustEntry(e.alex, map[string]any{"visibility": "family", "title": "AGENTHIDDEN-diskalex", "external_id": "alex:ext:disk_agent_hidden"})
+	e.editManifest(ahDisk, func(m map[string]any) { m["hidden_from_agents"] = "yes" })
+
 	// Entries hidden only by a field on disk (rule 21): family entries alex wrote,
 	// then edited on disk, then picked up by a restart.
 	disk := invPrivDiskOddCases()
@@ -739,6 +753,12 @@ func invPrivSweepWorld(t *testing.T) (*invPrivEnv, *invPrivSweepFixture, []invPr
 		{name: "alex_private_draft", kind: "draft", id: adr["id"].(string), marker: "ALEXHIDDEN-draft", owner: "alex"},
 		{name: "alex_media_private", kind: "media", id: e.mediaIDs(aPriv)[0], owner: "alex"},
 	}
+	targets = append(targets,
+		invPrivTarget{name: "agent_hidden", kind: "entry", id: ahSam, ext: "invpriv:ext:agent_hidden", marker: "AGENTHIDDEN-sam", owner: "sam", agentHidden: true},
+		invPrivTarget{name: "media_agent_hidden", kind: "media", id: e.mediaIDs(ahSam)[0], owner: "sam", agentHidden: true},
+		invPrivTarget{name: "alex_agent_hidden", kind: "entry", id: ahAlex, ext: "alex:ext:agent_hidden", marker: "AGENTHIDDEN-alex", owner: "alex", agentHidden: true},
+		invPrivTarget{name: "alex_agent_hidden_disk", kind: "entry", id: ahDisk, ext: "alex:ext:disk_agent_hidden", marker: "AGENTHIDDEN-diskalex", owner: "alex", agentHidden: true, disk: "hidden_from_agents"},
+	)
 	for _, dc := range disk {
 		targets = append(targets, invPrivTarget{name: "alex_disk_" + dc.name, kind: "entry", id: diskIDs[dc.name], ext: "alex:ext:" + dc.name,
 			marker: "ALEXHIDDEN-" + dc.name, owner: "alex", disk: dc.field})

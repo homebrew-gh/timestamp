@@ -782,6 +782,7 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 	next.Title = src.Title
 	next.Body = src.Body
 	next.BodyFormat = src.BodyFormat
+	next.HiddenFromAgents = src.HiddenFromAgents
 	next.Caption = src.Caption
 	next.Location = src.Location
 	next.Tags = src.Tags
@@ -911,11 +912,15 @@ func mergeEntryManifestPreservingUnknown(curRaw map[string]any, next EntryManife
 	// body_format is a known field written only when set (SCHEMA §11.8): when
 	// next has none, an old value in curRaw must not be carried over as if it
 	// were unknown.
-	if next.BodyFormat == nil && curRaw != nil {
-		if _, has := curRaw["body_format"]; has {
+	// hidden_from_agents likewise (SCHEMA §12.5): written only as true.
+	for key, unset := range map[string]bool{"body_format": next.BodyFormat == nil, "hidden_from_agents": len(next.HiddenFromAgents) == 0} {
+		if !unset || curRaw == nil {
+			continue
+		}
+		if _, has := curRaw[key]; has {
 			trimmed := make(map[string]any, len(curRaw))
 			for k, v := range curRaw {
-				if k != "body_format" {
+				if k != key {
 					trimmed[k] = v
 				}
 			}

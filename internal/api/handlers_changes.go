@@ -187,6 +187,20 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request, p *auth.P
 	}
 	fp := syncFingerprint(acc.ArchiveID, p)
 	cur := syncCursor{pos: 0, floor: top, fp: fp}
+	if q.Has("start") {
+		// Starting from now: the cursor a full listing would end with.
+		if q.Get("start") != "now" || q.Has("cursor") {
+			s.viewError(w, "invalid start")
+			return
+		}
+		nc, err := encodeSyncCursor(epoch, syncCursor{pos: top, floor: top, fp: fp})
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+		s.writeJSON(w, http.StatusOK, map[string]any{"changed": []any{}, "removed": []syncRemoved{}, "next_cursor": nc, "more": false})
+		return
+	}
 	if raw := q.Get("cursor"); raw != "" {
 		c, err := decodeSyncCursor(epoch, raw)
 		switch {
@@ -284,14 +298,19 @@ func (s *Server) syncCandidates(ctx context.Context, acc archiveAccess, p *auth.
 	}
 
 	activeCond, activeArgs := visibleEntryWhere("e", p, nowStr, "all")
+	// SCHEMA §12.5: a key gets no deleted marker for an entry hidden from agents.
+	agentCond := "1=1"
+	if p.IsAgentKey() {
+		agentCond = "e.hidden_from_agents = 0"
+	}
 	q := fmt.Sprintf(`SELECT e.id, e.change_seq, CASE WHEN e.deleted_utc IS NULL THEN 0 ELSE 1 END
 	        FROM entries e
 	       WHERE e.archive_id = ? AND e.change_seq > ? AND e.change_seq <= ?
 	         AND ((%s)
-	           OR (e.deleted_utc IS NOT NULL AND e.change_seq > ? AND e.visibility IN (%s)
+	           OR (e.deleted_utc IS NOT NULL AND e.change_seq > ? AND e.visibility IN (%s) AND %s
 	               AND (e.owner_user_id = ?
 	                    OR (e.visibility IN ('family', 'public') AND (e.unlock_at_utc IS NULL OR e.unlock_at_utc <= e.deleted_utc)))))
-	       ORDER BY e.change_seq LIMIT ?`, activeCond, visPH)
+	       ORDER BY e.change_seq LIMIT ?`, activeCond, visPH, agentCond)
 	args := []any{acc.ArchiveID, cur.pos, top}
 	args = append(args, activeArgs...)
 	args = append(args, cur.floor)
