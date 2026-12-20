@@ -6,6 +6,8 @@
   --ts-accent: #1d4ed8;
   --ts-on-accent: #ffffff;
   --ts-danger: #b91c1c;
+  --ts-font-body: system-ui, -apple-system, sans-serif;
+  --ts-font-heading: var(--ts-font-body);
   --ts-border: color-mix(in srgb, var(--ts-text) 20%, var(--ts-bg));
   --ts-radius: 6px;
   --ts-space: 8px;
@@ -13,53 +15,191 @@
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body {
-  font-family: system-ui, -apple-system, sans-serif;
+  font-family: var(--ts-font-body);
   background: var(--ts-bg);
   color: var(--ts-text);
   display: flex;
   flex-direction: column;
 }
+h1, h2, .brand { font-family: var(--ts-font-heading); }
 .topbar {
   position: relative;
   display: flex;
   align-items: center;
-  gap: var(--ts-space);
-  padding: calc(var(--ts-space) * 1.2) calc(var(--ts-space) * 2);
-  background: var(--ts-surface);
-  border-bottom: 1px solid var(--ts-border);
+  gap: 8px;
+  min-height: 38px;
+  padding: 5px 12px;
+  background: var(--ts-bg);
+  border-bottom: 1px solid color-mix(in srgb, var(--ts-text) 12%, transparent);
+  font-size: 13px;
 }
-.topbar-menu {
-  flex: 1;
+.topbar .brand {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  color: var(--ts-text);
+}
+.topbar button,
+.topbar select {
+  padding: 4px 9px;
+  background: transparent;
+  border-color: color-mix(in srgb, var(--ts-text) 16%, transparent);
+  color: color-mix(in srgb, var(--ts-text) 88%, transparent);
+  font-size: 12.5px;
+  line-height: 1.3;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+.topbar button:hover,
+.topbar select:hover {
+  border-color: color-mix(in srgb, var(--ts-accent) 65%, transparent);
+  background: color-mix(in srgb, var(--ts-text) 6%, transparent);
+  color: var(--ts-text);
+}
+.topbar button:focus-visible,
+.topbar select:focus-visible,
+.topbar a.btn-link:focus-visible {
+  outline: 2px solid var(--ts-accent);
+  outline-offset: 1px;
+}
+.topbar button[aria-pressed="true"] {
+  background: var(--ts-accent);
+  color: var(--ts-on-accent);
+  border-color: var(--ts-accent);
+}
+.topbar select option {
+  background: var(--ts-surface);
+  color: var(--ts-text);
+}
+.topbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+.topbar-menu-group { display: flex; flex-direction: column; gap: 2px; }
+.menu-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+.menu-btn #user-name:empty { display: none; }
+.menu-btn.signed-in .menu-fallback { display: none; }
+.menu-btn .caret { font-size: 10px; opacity: 0.72; }
+.menu-btn[aria-expanded="true"] {
+  border-color: var(--ts-accent);
+  color: var(--ts-text);
+  background: color-mix(in srgb, var(--ts-accent) 14%, transparent);
+}
+.menu-row-select {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--ts-space);
+  gap: 8px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  color: var(--ts-muted);
 }
-.topbar-group { display: flex; align-items: center; gap: var(--ts-space); flex-wrap: wrap; }
-.menu-btn { display: none; margin-left: auto; }
+.menu-row-select select {
+  padding: 3px 6px;
+  background: var(--ts-bg);
+  border-color: var(--ts-border);
+  color: var(--ts-text);
+}
+.topbar .menu-item,
+.topbar .topbar-menu a.btn-link {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ts-text);
+  border-radius: var(--ts-radius);
+  font-size: 13px;
+}
+.topbar .menu-item:hover,
+.topbar .topbar-menu a.btn-link:hover {
+  background: color-mix(in srgb, var(--ts-text) 8%, transparent);
+  border-color: transparent;
+  color: var(--ts-text);
+}
+.topbar .menu-item.danger-item {
+  color: var(--ts-danger);
+  border-top: 1px solid color-mix(in srgb, var(--ts-text) 10%, transparent);
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+.topbar .menu-item.danger-item:hover {
+  background: color-mix(in srgb, var(--ts-danger) 12%, transparent);
+  color: var(--ts-danger);
+}
+
+/* Desktop: slim single row with primary controls inline and secondary controls in a floating popover. */
+@media (min-width: 600px) {
+  .topbar-drawer { display: contents; }
+  .topbar-primary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1;
+    min-width: 0;
+  }
+  #archive-select { max-width: 240px; text-overflow: ellipsis; }
+  #user-primary { margin-left: auto; }
+  .topbar-menu {
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 12px;
+    width: 232px;
+    z-index: 30;
+    padding: 8px;
+    background: var(--ts-surface);
+    border: 1px solid var(--ts-border);
+    border-radius: var(--ts-radius);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  }
+  .topbar-menu.open { display: flex; }
+}
 
 /* Phones: one row, with the controls behind a menu that opens over the
    theme instead of pushing it down (docs/THEME_API_PROPOSALS.md finding 15). */
 @media (max-width: 599px) {
-  .menu-btn { display: inline-block; }
-  .topbar-menu {
+  .topbar-drawer {
     display: none;
     position: absolute;
     top: 100%;
     left: 0;
     right: 0;
-    z-index: 10;
+    z-index: 30;
     flex-direction: column;
     align-items: stretch;
-    padding: var(--ts-space) calc(var(--ts-space) * 2) calc(var(--ts-space) * 2);
+    gap: 8px;
+    padding: 10px 14px 14px;
     background: var(--ts-surface);
     border-bottom: 1px solid var(--ts-border);
-    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.25);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.32);
   }
-  .topbar-menu.open { display: flex; }
-  .topbar-menu .topbar-group { flex-direction: column; align-items: stretch; }
-  .topbar-menu .btn-link { text-align: center; }
+  .topbar-drawer.open { display: flex; }
+  .topbar-primary,
+  .topbar-menu,
+  .topbar-group,
+  .topbar-menu-group {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .topbar-menu {
+    padding-top: 8px;
+    border-top: 1px solid color-mix(in srgb, var(--ts-text) 12%, transparent);
+    gap: 2px;
+  }
+  .topbar-drawer select { width: 100%; background: var(--ts-bg); border-color: var(--ts-border); }
+  .topbar-drawer .topbar-group button { text-align: left; padding: 7px 10px; }
+  .topbar .menu-row-select select { width: auto; }
 }
 button, input, select, textarea {
   font: inherit;

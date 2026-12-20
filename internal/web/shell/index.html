@@ -8,29 +8,39 @@
   <link rel="stylesheet" href="/shell/shell.css">
 </head>
 <body>
-  <header class="topbar">
+  <header class="topbar" id="topbar">
     <strong class="brand">TimeStamp</strong>
-    <button id="btn-menu" class="menu-btn" type="button" aria-expanded="false" aria-controls="topbar-menu">Menu</button>
-    <div id="topbar-menu" class="topbar-menu">
-      <div class="topbar-group">
+    <div id="topbar-drawer" class="topbar-drawer">
+      <div class="topbar-primary">
         <select id="archive-select" class="hidden" aria-label="Archive"></select>
-        <a id="fallback-reader-link" class="btn-link" href="/read/family/">Fallback Reader</a>
+        <div id="user-primary" class="topbar-group hidden">
+          <button id="btn-wall" type="button" aria-pressed="false" title="Switch between this theme and the wall, a simple feed in the same style">Wall</button>
+          <button id="btn-days" type="button" aria-pressed="false" class="hidden" title="Group by day: show each day as one card, with its headlines once and a short preview">Days</button>
+          <button id="btn-approvals" type="button" class="hidden" title="Changes your agents and importers proposed, waiting for you to approve">Approvals</button>
+        </div>
       </div>
-      <div id="user-controls" class="topbar-group hidden">
-        <span id="user-name"></span>
-        <select id="mode-select" aria-label="Light or dark" title="Light or dark">
-          <option value="system">Auto</option>
-          <option value="light">Light</option>
-          <option value="dark">Dark</option>
-        </select>
-        <button id="btn-wall" type="button" aria-pressed="false" title="Switch between this theme and the wall, a simple feed in the same style">Wall</button>
-        <button id="btn-days" type="button" aria-pressed="false" class="hidden" title="Group by day: show each day as one card, with its headlines once and a short preview">Days</button>
-        <button id="btn-shell-settings" type="button">Themes</button>
-        <button id="btn-approvals" type="button" class="hidden" title="Changes your agents and importers proposed, waiting for you to approve">Approvals</button>
-        <button id="btn-agent-keys" type="button">Agent keys</button>
-        <button id="btn-logout" type="button">Sign out</button>
+      <div id="topbar-menu" class="topbar-menu">
+        <div id="user-controls" class="topbar-menu-group hidden">
+          <label class="menu-row menu-row-select">
+            <span>Appearance</span>
+            <select id="mode-select" aria-label="Light or dark" title="Light or dark">
+              <option value="system">Auto</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+          <button id="btn-shell-settings" type="button" class="menu-item">Themes</button>
+          <button id="btn-agent-keys" type="button" class="menu-item">Agent keys</button>
+        </div>
+        <a id="fallback-reader-link" class="btn-link menu-item" href="/read/family/">Fallback Reader</a>
+        <button id="btn-logout" type="button" class="menu-item danger-item hidden">Sign out</button>
       </div>
     </div>
+    <button id="btn-menu" class="menu-btn" type="button" aria-expanded="false" aria-controls="topbar-menu">
+      <span id="user-name"></span>
+      <span class="menu-fallback">Menu</span>
+      <span class="caret" aria-hidden="true">▾</span>
+    </button>
   </header>
 
   <section id="login-screen" class="hidden">

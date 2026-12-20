@@ -213,12 +213,14 @@ func evalT[T any](t *testing.T, ctx context.Context, expr string) T {
 const visibleJS = `(function (id) { const el = document.getElementById(id); if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden"; })`
 
 // Finding 15: on a phone the top bar is one row, and its controls are behind
-// a menu button. On a desktop there is no menu button and the controls show.
+// a menu button. On a desktop the bar stays slim: primary controls stay inline
+// and secondary controls open in a floating popover from the menu button.
 func TestShellTopBarOnPhoneAndDesktop(t *testing.T) {
 	if testing.Short() {
 		t.Skip("browser check skipped in -short mode")
 	}
 	controls := []string{"archive-select", "fallback-reader-link", "mode-select", "btn-shell-settings", "btn-agent-keys", "btn-logout"}
+	menuControls := []string{"fallback-reader-link", "mode-select", "btn-shell-settings", "btn-agent-keys", "btn-logout"}
 
 	t.Run("phone", func(t *testing.T) {
 		ctx, _ := shellPage(t, plainTheme, "family", 360, 740, nil)
@@ -261,16 +263,36 @@ func TestShellTopBarOnPhoneAndDesktop(t *testing.T) {
 
 	t.Run("desktop", func(t *testing.T) {
 		ctx, _ := shellPage(t, plainTheme, "family", 1280, 800, nil)
-		if evalT[bool](t, ctx, visibleJS+`("btn-menu")`) {
-			t.Error("menu button shows on a desktop")
+		if h := evalT[float64](t, ctx, `document.querySelector(".topbar").getBoundingClientRect().height`); h > 52 {
+			t.Errorf("desktop top bar is %.0f px tall, want a slim row (at most 52 px)", h)
 		}
-		for _, id := range controls {
+		for _, id := range []string{"archive-select", "btn-wall", "btn-menu"} {
 			if !evalT[bool](t, ctx, visibleJS+`("`+id+`")`) {
 				t.Errorf("%s is hidden on a desktop", id)
 			}
 		}
-		if h := evalT[float64](t, ctx, `document.querySelector(".topbar").getBoundingClientRect().height`); h > 64 {
-			t.Errorf("desktop top bar is %.0f px tall, want one row", h)
+		for _, id := range menuControls {
+			if evalT[bool](t, ctx, visibleJS+`("`+id+`")`) {
+				t.Errorf("%s shows in the closed desktop top bar", id)
+			}
+		}
+		if err := chromedp.Do(ctx, chromedp.Click(chromedp.ID("btn-menu")), chromedp.Sleep(200*time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range menuControls {
+			if !evalT[bool](t, ctx, visibleJS+`("`+id+`")`) {
+				t.Errorf("%s is not reachable from the open desktop menu", id)
+			}
+		}
+		// Opening the popover floats over the theme without shrinking it.
+		if fh := evalT[float64](t, ctx, `document.getElementById("theme-frame").getBoundingClientRect().height`); fh < 800-52 {
+			t.Errorf("opening the desktop menu shrank the theme frame to %.0f px", fh)
+		}
+		if err := chromedp.Do(ctx, chromedp.Click(chromedp.ID("btn-menu")), chromedp.Sleep(200*time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if evalT[bool](t, ctx, visibleJS+`("btn-logout")`) {
+			t.Error("the desktop menu didn't close on a second press")
 		}
 	})
 }

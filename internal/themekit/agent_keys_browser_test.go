@@ -30,6 +30,8 @@ func TestShellEditAgentKeyAccess(t *testing.T) {
 		keyID, _ = res["id"].(string)
 	})
 	if err := chromedp.Do(ctx,
+		chromedp.Click(chromedp.ID("btn-menu")),
+		chromedp.WaitVisible(chromedp.ID("btn-agent-keys")),
 		chromedp.Click(chromedp.ID("btn-agent-keys")),
 		chromedp.WaitVisible(chromedp.CSS(`#action-modal .key-list`)),
 	); err != nil {

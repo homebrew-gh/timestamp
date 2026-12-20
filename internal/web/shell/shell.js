@@ -1,6 +1,8 @@
 (function () {
   const loginScreen = document.getElementById("login-screen");
+  const userPrimary = document.getElementById("user-primary");
   const userControls = document.getElementById("user-controls");
+  const logoutBtn = document.getElementById("btn-logout");
   const archiveSelect = document.getElementById("archive-select");
   const readerLink = document.getElementById("fallback-reader-link");
   const themeFrame = document.getElementById("theme-frame");
@@ -60,6 +62,8 @@
       "color.accent": "--ts-accent",
       "color.on_accent": "--ts-on-accent",
       "color.danger": "--ts-danger",
+      "font.body": "--ts-font-body",
+      "font.heading": "--ts-font-heading",
     };
     const root = document.documentElement.style;
     for (const [k, cssVar] of Object.entries(map)) {
@@ -67,7 +71,9 @@
     }
     if (typeof tokens.radius === "number") root.setProperty("--ts-radius", tokens.radius + "px");
     if (typeof tokens.space === "number") root.setProperty("--ts-space", tokens.space + "px");
-    root.setProperty("color-scheme", tokens.mode === "dark" ? "dark" : "light");
+    const mode = tokens.mode === "dark" ? "dark" : "light";
+    root.setProperty("color-scheme", mode);
+    document.documentElement.dataset.mode = mode;
   }
 
   // Light and dark (SCHEMA §11.2): the set shown is the person's setting when
@@ -266,8 +272,11 @@
       const archRes = await api("GET", "/api/v1/archives");
       archives = archRes.archives || [];
       loginScreen.classList.add("hidden");
+      userPrimary.classList.remove("hidden");
       userControls.classList.remove("hidden");
+      logoutBtn.classList.remove("hidden");
       document.getElementById("user-name").textContent = currentUser.display_name || currentUser.username || "";
+      menuBtn.classList.add("signed-in");
       archiveSelect.innerHTML = "";
       for (const a of archives) {
         const opt = document.createElement("option");
@@ -283,7 +292,11 @@
       }
     } catch (_) {
       currentUser = null;
+      userPrimary.classList.add("hidden");
       userControls.classList.add("hidden");
+      logoutBtn.classList.add("hidden");
+      document.getElementById("user-name").textContent = "";
+      menuBtn.classList.remove("signed-in");
       archiveSelect.classList.add("hidden");
       themeFrame.classList.add("hidden");
       themeFrame.removeAttribute("src");
@@ -1258,20 +1271,23 @@
     });
   }
 
-  // Phone top bar (docs/THEME_API_PROPOSALS.md finding 15): below 600 px
-  // the controls sit behind the menu button and open over the theme.
+  // Top bar menu: on desktop it holds secondary controls in a floating popover;
+  // on phones (below 600 px) it holds every control behind the same button so
+  // the bar stays one row and opens over the theme (finding 15).
   const menuBtn = document.getElementById("btn-menu");
+  const topbarDrawer = document.getElementById("topbar-drawer");
   const topbarMenu = document.getElementById("topbar-menu");
   function setMenuOpen(open) {
+    topbarDrawer.classList.toggle("open", open);
     topbarMenu.classList.toggle("open", open);
     menuBtn.setAttribute("aria-expanded", String(open));
   }
   menuBtn.addEventListener("click", () => setMenuOpen(!topbarMenu.classList.contains("open")));
   // Choosing something closes it; so do Escape and a tap outside it.
-  topbarMenu.addEventListener("click", (ev) => {
+  topbarDrawer.addEventListener("click", (ev) => {
     if (ev.target.closest("button, a")) setMenuOpen(false);
   });
-  topbarMenu.addEventListener("change", () => setMenuOpen(false));
+  topbarDrawer.addEventListener("change", () => setMenuOpen(false));
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && topbarMenu.classList.contains("open")) {
       setMenuOpen(false);

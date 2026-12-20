@@ -7,25 +7,66 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <div class="column">
-    <header class="wall-head">
-      <h1 id="archive-title">TimeStamp</h1>
-      <nav class="tabs" role="tablist" aria-label="Whose posts">
-        <button type="button" role="tab" data-scope="all" aria-selected="true">Everything</button>
-        <button type="button" role="tab" data-scope="family" aria-selected="false">Shared</button>
-        <button type="button" role="tab" data-scope="mine" aria-selected="false">Mine</button>
-      </nav>
-      <input id="search" type="search" placeholder="Search posts and transcripts" aria-label="Search">
-    </header>
+  <div class="wall-backdrop" aria-hidden="true"></div>
+  <div class="wall-shell">
+    <aside id="wall-nav" class="wall-nav" aria-label="Filter and jump to memories">
+      <div class="nav-brand">
+        <h1 id="archive-title">TimeStamp</h1>
+        <div id="summary-count" class="summary-count muted"></div>
+      </div>
 
-    <section id="composer" class="post composer" hidden>
-      <div class="avatar" id="me-avatar" aria-hidden="true"></div>
-      <button id="btn-new" type="button" class="composer-prompt">Share a memory…</button>
-      <button id="btn-record" type="button" class="icon-btn" title="Record a voice memory" aria-label="Record a voice memory">🎙</button>
-    </section>
+      <section class="nav-sec">
+        <div class="tabs" role="tablist" aria-label="Whose posts">
+          <button type="button" role="tab" data-scope="all" aria-selected="true">Everything</button>
+          <button type="button" role="tab" data-scope="family" aria-selected="false">Shared</button>
+          <button type="button" role="tab" data-scope="mine" aria-selected="false">Mine</button>
+        </div>
+        <div class="order-toggle" role="group" aria-label="Sort order">
+          <button type="button" data-order="newest" aria-pressed="true">Newest</button>
+          <button type="button" data-order="oldest" aria-pressed="false">Oldest</button>
+        </div>
+      </section>
 
-    <main id="feed" aria-live="polite"></main>
-    <div id="feed-end" class="feed-end muted"></div>
+      <section id="sec-types" class="nav-sec" hidden>
+        <h2 class="nav-label">Type</h2>
+        <div id="nav-types" class="nav-list"></div>
+      </section>
+
+      <section id="sec-people" class="nav-sec" hidden>
+        <h2 class="nav-label">People</h2>
+        <div id="nav-people" class="nav-list"></div>
+      </section>
+
+      <section id="sec-years" class="nav-sec nav-years-sec" hidden>
+        <h2 class="nav-label">Years</h2>
+        <div id="nav-years" class="nav-years"></div>
+      </section>
+    </aside>
+
+    <div class="wall-main">
+      <header class="wall-bar">
+        <div class="search-wrap">
+          <span class="search-glyph muted" aria-hidden="true">⌕</span>
+          <input id="search" type="search" placeholder="Search memories… (/)" aria-label="Search memories" autocomplete="off">
+          <button id="btn-search-clear" type="button" class="search-clear" aria-label="Clear search" hidden>✕</button>
+        </div>
+        <button id="btn-nav-toggle" type="button" class="nav-toggle" aria-expanded="false" aria-controls="wall-nav">
+          <span>Filters</span>
+          <span id="nav-badge" class="nav-badge" hidden></span>
+        </button>
+      </header>
+
+      <div id="active-filters" class="active-filters" hidden aria-label="Active filters"></div>
+
+      <section id="composer" class="post composer" hidden>
+        <div class="avatar" id="me-avatar" aria-hidden="true"></div>
+        <button id="btn-new" type="button" class="composer-prompt">Share a memory…</button>
+        <button id="btn-record" type="button" class="composer-rec" title="Record a voice or video memory" aria-label="Record a voice or video memory">● Record</button>
+      </section>
+
+      <main id="feed" aria-live="polite"></main>
+      <div id="feed-end" class="feed-end muted"></div>
+    </div>
   </div>
   <script src="app.js"></script>
 </body>
