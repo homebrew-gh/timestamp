@@ -1,4 +1,4 @@
-// Chronicle: an asymmetric Sunday broadsheet newspaper theme for TimeStamp.
+// Chronicle v0.3: an asymmetric broadsheet organized into chronological Issues.
 // Built only from docs/THEME_API.md and theme-api-v1.schema.json.
 (function () {
 "use strict";
@@ -42,9 +42,12 @@ function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const TYPE_WORD = { text: "Dispatch", audio: "Voice", photo: "Photo", video: "Film" };
 const VIS_WORD = { private: "Private", family: "Shared with archive", after_death: "After death", public: "Public" };
+const ISSUE_MODES = ["auto", "year", "month"];
+const ISSUE_MODE_LABEL = { auto: "Auto ▾", year: "Year ▾", month: "Month ▾" };
+const A1_CAPACITY = 9;
+const INSIDE_PAGE_SIZE = 8;
 
 function parts(day) {
   if (!day) return null;
@@ -71,13 +74,6 @@ function dateText(fd) {
     default: return fd.sort || "Undated";
   }
 }
-function editionDateLabel(dayStr) {
-  const s = parts(dayStr);
-  if (!s) return dayStr || "Undated";
-  const d = new Date(Date.UTC(s.y, s.m, s.d));
-  const wk = s.y >= 100 && !isNaN(d.getTime()) ? WEEKDAYS[d.getUTCDay()] + ", " : "";
-  return `${wk}${MONTHS[s.m]} ${s.d}, ${s.y}`;
-}
 function shortDayLabel(dayStr) {
   const s = parts(dayStr);
   if (!s) return dayStr || "Undated";
@@ -86,9 +82,9 @@ function shortDayLabel(dayStr) {
 function dayYearStr(year) {
   return year < 0 ? "-" + String(Math.abs(year)).padStart(4, "0") : String(year).padStart(4, "0");
 }
-function primaryPhoto(entry) {
+function displayablePhoto(entry) {
   if (!entry || !Array.isArray(entry.media)) return null;
-  return entry.media.find((m) => m.kind === "photo") || null;
+  return entry.media.find((m) => m.kind === "photo" && m.has_thumb) || null;
 }
 
 // ---------- state ----------
@@ -98,21 +94,24 @@ let session = null;
 let archTitle = "Archive";
 let peopleById = new Map();
 let filters = { q: "", type: "", person: "", year: null };
-let prefs = { order: "newest" };
+let prefs = { order: "newest", issueMode: "auto" };
 let summaryAll = null;
 let loadedDays = [];
-let storyList = [];
+let dayByDate = new Map();
+let issues = [];
+let issueIdx = 0;
+let pageIdx = 0;
+let autoPickIssue = true;
 let nextCursor = null;
 let openEntryId = null;
 let feedToken = 0;
+let sheetToken = 0;
 let articleToken = 0;
-let feedURLs = [];
+let sheetURLs = [];
 let articleURLs = [];
 let feedError = null;
 let loadingMore = false;
-let openDrawer = null; // "years" | "people" | null
-let bandCursor = 0;    // tracks alternating Band A / Band B on pagination
-let frontUsedIds = new Set();
+let openDrawer = null; // "issues" | "people" | null
 
 function revokeURLs(list) { while (list.length) URL.revokeObjectURL(list.pop()); }
 function trackURL(blob, list) { const u = URL.createObjectURL(blob); list.push(u); return u; }
@@ -168,23 +167,314 @@ function setFilters(patch) {
   for (const b of $("sections").children) b.classList.toggle("on", b.dataset.type === filters.type);
   if (openEntryId) closeArticle();
   openDrawer = null;
+  issueIdx = 0;
+  pageIdx = 0;
+  autoPickIssue = true;
   reloadFeed(false);
 }
 
-// ---------- masthead & drawers ----------
-function updateMasthead() {
+// ---------- Issue bucketing & content-driven editorial scoring ----------
+function scoreStory(entry) {
+  let score = 0;
+  if (displayablePhoto(entry)) score += 45;
+  const exLen = (entry.excerpt || "").length;
+  score += Math.min(30, Math.floor(exLen / 8));
+  if (entry.type === "text" && exLen >= 100) score += 10;
+  const hasReadyTranscript = Array.isArray(entry.media) && entry.media.some((m) => m.transcript === "ready");
+  if (hasReadyTranscript) score += 18;
+  const d = entry.date && entry.date.sort ? dayByDate.get(entry.date.sort) : null;
+  if (d) {
+    if ((d.count || (d.entries && d.entries.length) || 0) > 1) score += 10;
+    if (d.world && d.world.length) score += 12;
+  }
+  score += Math.min(16, (entry.people || []).length * 4);
+  if (entry.seal === "verified") score += 4;
+  return score;
+}
+
+function makeIssue(key, title, subtitle, sortKey) {
+  return {
+    key, title, subtitle, sortKey,
+    entries: [],
+    ranked: [],
+    world: [],
+    worldKeys: new Set(),
+    peopleCounts: new Map(),
+    totalPages: 1,
+  };
+}
+
+function addEntryToIssue(iss, entry) {
+  iss.entries.push(entry);
+  for (const pid of entry.people || []) {
+    iss.peopleCounts.set(pid, (iss.peopleCounts.get(pid) || 0) + 1);
+  }
+  const d = entry.date && entry.date.sort ? dayByDate.get(entry.date.sort) : null;
+  if (d && Array.isArray(d.world)) {
+    for (const w of d.world) {
+      const wk = w.id || `${d.date}:${w.headline}`;
+      if (!iss.worldKeys.has(wk)) {
+        iss.worldKeys.add(wk);
+        iss.world.push({ w, date: d.date });
+      }
+    }
+  }
+}
+
+function finalizeIssue(iss) {
+  iss.entries.sort((a, b) => {
+    const sa = (a.date && a.date.sort) || "";
+    const sb = (b.date && b.date.sort) || "";
+    return prefs.order === "oldest" ? sa.localeCompare(sb) : sb.localeCompare(sa);
+  });
+  iss.ranked = iss.entries.slice().sort((a, b) => {
+    const diff = scoreStory(b) - scoreStory(a);
+    if (diff !== 0) return diff;
+    const sa = (a.date && a.date.sort) || "";
+    const sb = (b.date && b.date.sort) || "";
+    return prefs.order === "oldest" ? sa.localeCompare(sb) : sb.localeCompare(sa);
+  });
+  if (iss.ranked.length <= A1_CAPACITY) {
+    iss.totalPages = 1;
+  } else {
+    iss.totalPages = 1 + Math.ceil((iss.ranked.length - A1_CAPACITY) / INSIDE_PAGE_SIZE);
+  }
+  return iss;
+}
+
+function buildIssues() {
+  const seen = new Set();
+  const allEntries = [];
+  dayByDate = new Map();
+  for (const d of loadedDays) {
+    if (d.date) dayByDate.set(d.date, d);
+    for (const e of d.entries || []) {
+      if (!seen.has(e.id)) {
+        seen.add(e.id);
+        allEntries.push(e);
+      }
+    }
+  }
+
+  const byKey = new Map();
+  const getOrMake = (key, title, subtitle, sortKey) => {
+    if (!byKey.has(key)) byKey.set(key, makeIssue(key, title, subtitle, sortKey));
+    return byKey.get(key);
+  };
+
+  if (prefs.issueMode === "month") {
+    for (const e of allEntries) {
+      const p = parts(e.date && e.date.sort);
+      if (!p) {
+        addEntryToIssue(getOrMake("undated", "Undated Supplement", "Without date", -999999), e);
+      } else {
+        const key = `${dayYearStr(p.y)}-${String(p.m + 1).padStart(2, "0")}`;
+        addEntryToIssue(getOrMake(key, `${MONTHS[p.m]} ${p.y} Edition`, "Monthly Issue", p.y * 100 + (p.m + 1)), e);
+      }
+    }
+  } else if (prefs.issueMode === "year") {
+    for (const e of allEntries) {
+      const p = parts(e.date && e.date.sort);
+      if (!p) {
+        addEntryToIssue(getOrMake("undated", "Undated Supplement", "Without date", -999999), e);
+      } else {
+        const key = `y-${dayYearStr(p.y)}`;
+        addEntryToIssue(getOrMake(key, `${p.y} Annual Edition`, "Year in Review", p.y * 100), e);
+      }
+    }
+  } else {
+    // Auto mode: busy months (>= 6) -> Monthly; moderate years (>= 3) -> Annual; sparse years -> Decade
+    const byYear = new Map();
+    const undated = [];
+    for (const e of allEntries) {
+      const p = parts(e.date && e.date.sort);
+      if (!p) undated.push(e);
+      else {
+        if (!byYear.has(p.y)) byYear.set(p.y, []);
+        byYear.get(p.y).push({ e, p });
+      }
+    }
+
+    for (const [y, rows] of byYear.entries()) {
+      const byMonth = new Map();
+      for (const r of rows) {
+        if (!byMonth.has(r.p.m)) byMonth.set(r.p.m, []);
+        byMonth.get(r.p.m).push(r);
+      }
+      const leftover = [];
+      for (const [m, mRows] of byMonth.entries()) {
+        if (mRows.length >= 6) {
+          const iss = getOrMake(
+            `m-${dayYearStr(y)}-${String(m + 1).padStart(2, "0")}`,
+            `${MONTHS[m]} ${y} Edition`,
+            "Monthly Issue",
+            y * 100 + (m + 1)
+          );
+          for (const r of mRows) addEntryToIssue(iss, r.e);
+        } else {
+          leftover.push(...mRows);
+        }
+      }
+      if (leftover.length >= 3) {
+        const iss = getOrMake(`y-${dayYearStr(y)}`, `${y} Edition`, "Annual Issue", y * 100);
+        for (const r of leftover) addEntryToIssue(iss, r.e);
+      } else if (leftover.length > 0) {
+        const dec = Math.floor(y / 10) * 10;
+        const label = dec >= 1000 ? `The ${dec}s Edition` : `${dec}–${dec + 9} Edition`;
+        const iss = getOrMake(`d-${dayYearStr(dec)}`, label, "Decade Issue", dec * 100 + 50);
+        for (const r of leftover) addEntryToIssue(iss, r.e);
+      }
+    }
+    if (undated.length) {
+      const iss = getOrMake("undated", "Undated Supplement", "Without date", -999999);
+      for (const e of undated) addEntryToIssue(iss, e);
+    }
+  }
+
+  issues = [...byKey.values()].map(finalizeIssue);
+  issues.sort((a, b) => prefs.order === "oldest" ? a.sortKey - b.sortKey : b.sortKey - a.sortKey);
+
+  // On initial unfiltered load in Auto mode, land on the newest/first rich
+  // multi-story issue (>= 4 stories, else >= 3, else largest) so page one
+  // isn't a lone stub when the latest decade only has one entry.
+  if (autoPickIssue && issues.length > 1) {
+    autoPickIssue = false;
+    let pick = issues.findIndex((i) => i.entries.length >= 4);
+    if (pick < 0) pick = issues.findIndex((i) => i.entries.length >= 3);
+    if (pick < 0) pick = 0;
+    issueIdx = pick;
+    pageIdx = 0;
+  } else {
+    autoPickIssue = false;
+    if (issueIdx >= issues.length) issueIdx = Math.max(0, issues.length - 1);
+    if (issues.length && pageIdx >= issues[issueIdx].totalPages) pageIdx = 0;
+  }
+}
+
+function currentIssue() {
+  return issues[issueIdx] || null;
+}
+
+// ---------- loading ----------
+async function fetchDaysPage(cursor) {
+  const args = { order: prefs.order, limit: 50, preview: 50, ...baseFilterArgs(true) };
+  if (cursor) args.cursor = cursor;
+  if (opSet.has("days")) return call("days", args);
+
+  const tlArgs = { order: prefs.order, limit: 200, ...baseFilterArgs(true) };
+  if (cursor) tlArgs.cursor = cursor;
+  const page = await call("timeline", tlArgs);
+  const byDate = new Map();
+  const ordered = [];
+  for (const e of page.entries || []) {
+    const d = (e.date && e.date.sort) || "undated";
+    if (!byDate.has(d)) {
+      const card = { date: d, count: 0, world: [], entries: [], photos: [] };
+      byDate.set(d, card);
+      ordered.push(card);
+    }
+    const card = byDate.get(d);
+    card.count++;
+    card.entries.push(e);
+  }
+  return { days: ordered, next_cursor: page.next_cursor };
+}
+
+async function reloadFeed(append) {
+  const tok = ++feedToken;
+  feedError = null;
+  if (append) {
+    if (!nextCursor || loadingMore) return;
+    loadingMore = true;
+    const prevKey = currentIssue() ? currentIssue().key : null;
+    try {
+      const res = await fetchDaysPage(nextCursor);
+      if (tok !== feedToken) return;
+      loadedDays.push(...(res.days || []));
+      nextCursor = res.next_cursor || null;
+      buildIssues();
+      if (prevKey) {
+        const found = issues.findIndex((i) => i.key === prevKey);
+        if (found >= 0) issueIdx = found;
+      }
+      updateChrome();
+      renderDrawers();
+    } catch (err) {
+      if (tok !== feedToken) return;
+      console.warn("load more issues failed", err);
+    } finally {
+      if (tok === feedToken) loadingMore = false;
+    }
+    return;
+  }
+
+  loadingMore = false;
+  const reqSummary = opSet.has("summary")
+    ? call("summary", baseFilterArgs(false)).catch(() => null)
+    : Promise.resolve(null);
+  const reqDays = fetchDaysPage(null);
+
+  let resDays;
+  try {
+    const [sum, dp] = await Promise.all([reqSummary, reqDays]);
+    if (tok !== feedToken) return;
+    summaryAll = sum;
+    resDays = dp;
+  } catch (err) {
+    if (tok !== feedToken) return;
+    feedError = err;
+    loadedDays = [];
+    issues = [];
+    nextCursor = null;
+    renderCurrentSheet();
+    updateChrome();
+    return;
+  }
+
+  loadedDays = (resDays && resDays.days) || [];
+  nextCursor = (resDays && resDays.next_cursor) || null;
+  buildIssues();
+  renderCurrentSheet();
+  updateChrome();
+}
+
+// ---------- navigation ----------
+function goToIssue(idx, pIdx) {
+  if (!issues.length) return;
+  autoPickIssue = false;
+  issueIdx = Math.max(0, Math.min(issues.length - 1, idx));
+  pageIdx = Math.max(0, Math.min(issues[issueIdx].totalPages - 1, pIdx || 0));
+  openDrawer = null;
+  if (openEntryId) closeArticle();
+  window.scrollTo(0, 0);
+  renderCurrentSheet();
+  updateChrome();
+}
+
+function stepPrev() {
+  const iss = currentIssue();
+  if (!iss) return;
+  if (pageIdx > 0) goToIssue(issueIdx, pageIdx - 1);
+  else if (issueIdx > 0) goToIssue(issueIdx - 1, issues[issueIdx - 1].totalPages - 1);
+}
+
+function stepNext() {
+  const iss = currentIssue();
+  if (!iss) return;
+  if (pageIdx < iss.totalPages - 1) goToIssue(issueIdx, pageIdx + 1);
+  else if (issueIdx < issues.length - 1) goToIssue(issueIdx + 1, 0);
+}
+
+// ---------- chrome & drawers ----------
+function updateChrome() {
   const clean = archTitle.trim() || "Archive";
   if (clean.length <= 28 && !/^the\s+/i.test(clean)) {
-    $("masthead-kicker").textContent = "Sunday Archive Edition";
+    $("masthead-kicker").textContent = "Chronicle Archive Press";
     $("masthead-title").textContent = `The ${clean} Chronicle`;
   } else {
     $("masthead-kicker").textContent = "Chronicle · Archive Broadsheet";
     $("masthead-title").textContent = clean;
   }
-
-  $("btn-order").textContent = prefs.order === "oldest" ? "Oldest ▾" : "Newest ▾";
-  $("ear-right-val").textContent = session && session.display_name ? session.display_name : "Sunday Edition";
-  $("ear-right-sub").textContent = prefs.order === "oldest" ? "Earliest first" : "Latest first";
 
   if (summaryAll && typeof summaryAll.total === "number") {
     $("ear-left-val").textContent = plural(summaryAll.total, "Dispatch", "Dispatches");
@@ -196,21 +486,79 @@ function updateMasthead() {
       $("ear-left-sub").textContent = hasAnyFilter() ? "Filtered" : "Press ready";
     }
   } else {
-    $("ear-left-val").textContent = storyList.length ? plural(storyList.length, "Story", "Stories") : "Press Ready";
-    $("ear-left-sub").textContent = loadedDays.length ? plural(loadedDays.length, "edition", "editions") : "Archive";
+    const total = issues.reduce((acc, i) => acc + i.entries.length, 0);
+    $("ear-left-val").textContent = total ? plural(total, "Story", "Stories") : "Press Ready";
+    $("ear-left-sub").textContent = issues.length ? plural(issues.length, "issue", "issues") : "Archive";
   }
 
-  if (loadedDays.length) {
-    $("dateline-text").textContent = shortDayLabel(loadedDays[0].date);
+  const iss = currentIssue();
+  if (iss) {
+    $("ear-right-val").textContent = session && session.display_name ? session.display_name : iss.subtitle;
+    $("ear-right-sub").textContent = `Issue ${issueIdx + 1} of ${issues.length}` + (nextCursor ? "+" : "");
+    $("issue-title-btn").textContent = `${iss.title} · ${plural(iss.entries.length, "story", "stories")} ▾`;
+    $("issue-title-btn").disabled = false;
   } else if (feedError) {
-    $("dateline-text").textContent = "Offline";
+    $("ear-right-val").textContent = "Offline";
+    $("ear-right-sub").textContent = "Press halted";
+    $("issue-title-btn").textContent = "Archive Unavailable";
+    $("issue-title-btn").disabled = true;
   } else {
-    $("dateline-text").textContent = hasAnyFilter() ? "No Matches" : "Vol. I";
+    $("ear-right-val").textContent = session && session.display_name ? session.display_name : "Vol. I";
+    $("ear-right-sub").textContent = hasAnyFilter() ? "No matches" : "Press ready";
+    $("issue-title-btn").textContent = hasAnyFilter() ? "No Matching Issues" : "Inaugural Issue";
+    $("issue-title-btn").disabled = true;
   }
 
-  const years = summaryAll && Array.isArray(summaryAll.years) ? summaryAll.years : [];
-  $("btn-years").hidden = years.length < 2;
-  $("btn-surprise").disabled = storyList.length < 2;
+  $("btn-prev-issue").disabled = issueIdx <= 0;
+  $("btn-next-issue").disabled = issueIdx >= issues.length - 1;
+  $("btn-issue-mode").textContent = ISSUE_MODE_LABEL[prefs.issueMode] || "Auto ▾";
+  $("btn-order").textContent = prefs.order === "oldest" ? "Oldest ▾" : "Newest ▾";
+
+  // Page tabs (A1, A2, A3…)
+  const pt = $("page-tabs");
+  clear(pt);
+  if (iss && iss.totalPages > 1) {
+    pt.hidden = false;
+    for (let p = 0; p < iss.totalPages; p++) {
+      const b = btn(`A${p + 1}`, "page-tab" + (p === pageIdx ? " on" : ""), () => goToIssue(issueIdx, p));
+      b.title = p === 0 ? "Front Page" : `Inside Page A${p + 1}`;
+      pt.appendChild(b);
+    }
+  } else {
+    pt.hidden = true;
+  }
+
+  // Bottom pager bar
+  const pb = $("pager-bar");
+  if (iss && (iss.totalPages > 1 || issues.length > 1)) {
+    pb.hidden = false;
+    const prevBtn = $("pager-prev");
+    const nextBtn = $("pager-next");
+    if (pageIdx > 0) {
+      prevBtn.disabled = false;
+      prevBtn.textContent = `← Page A${pageIdx}`;
+    } else if (issueIdx > 0) {
+      prevBtn.disabled = false;
+      prevBtn.textContent = `← ${issues[issueIdx - 1].title}`;
+    } else {
+      prevBtn.disabled = true;
+      prevBtn.textContent = "← Start";
+    }
+    if (pageIdx < iss.totalPages - 1) {
+      nextBtn.disabled = false;
+      nextBtn.textContent = `Page A${pageIdx + 2} →`;
+    } else if (issueIdx < issues.length - 1) {
+      nextBtn.disabled = false;
+      nextBtn.textContent = `${issues[issueIdx + 1].title} →`;
+    } else {
+      nextBtn.disabled = true;
+      nextBtn.textContent = "End →";
+    }
+    $("pager-label").textContent = `Page A${pageIdx + 1} of ${iss.totalPages} · ${iss.title}`;
+  } else {
+    pb.hidden = true;
+  }
+
   $("colophon-text").textContent = `TimeStamp Chronicle · ${clean}` + (session && session.display_name ? ` · Kept by ${session.display_name}` : "");
 
   renderDrawers();
@@ -218,25 +566,50 @@ function updateMasthead() {
 }
 
 function renderDrawers() {
-  const yBtn = $("btn-years"), yDrawer = $("years-drawer");
+  const iBtn = $("issue-title-btn"), iDrawer = $("issues-drawer");
   const pBtn = $("btn-people-dir"), pDrawer = $("people-drawer");
-  yBtn.setAttribute("aria-expanded", String(openDrawer === "years"));
+  iBtn.setAttribute("aria-expanded", String(openDrawer === "issues"));
   pBtn.setAttribute("aria-expanded", String(openDrawer === "people"));
-  yDrawer.hidden = openDrawer !== "years";
+  iDrawer.hidden = openDrawer !== "issues";
   pDrawer.hidden = openDrawer !== "people";
 
-  if (openDrawer === "years") {
-    clear(yDrawer);
-    const years = (summaryAll && Array.isArray(summaryAll.years) ? summaryAll.years.slice() : [])
-      .sort((a, b) => prefs.order === "oldest" ? a.year - b.year : b.year - a.year);
-    yDrawer.appendChild(btn("All Years", "drawer-link" + (filters.year === null ? " on" : ""), () => setFilters({ year: null })));
-    for (const y of years) {
-      const b = btn("", "drawer-link" + (filters.year === y.year ? " on" : ""), () => {
-        setFilters({ year: filters.year === y.year ? null : y.year });
-      });
-      b.appendChild(el("span", "", String(y.year)));
-      b.appendChild(el("span", "drawer-cnt", `(${y.count})`));
-      yDrawer.appendChild(b);
+  if (openDrawer === "issues") {
+    clear(iDrawer);
+    const top = el("div");
+    top.appendChild(el("div", "drawer-section-label", `Back Issues (${ISSUE_MODE_LABEL[prefs.issueMode].replace(" ▾", "")} grouping)`));
+    const grid = el("div", "issues-list");
+    issues.forEach((iss, idx) => {
+      const b = btn("", "issue-card-link" + (idx === issueIdx ? " on" : ""), () => goToIssue(idx, 0));
+      b.appendChild(el("span", "", iss.title));
+      b.appendChild(el("span", "issue-card-cnt", plural(iss.entries.length, "story", "stories")));
+      grid.appendChild(b);
+    });
+    top.appendChild(grid);
+    if (nextCursor) {
+      const moreWrap = el("div");
+      moreWrap.style.marginTop = "8px";
+      moreWrap.appendChild(btn(loadingMore ? "Loading older issues…" : "Load older back issues", "linkish", () => reloadFeed(true)));
+      top.appendChild(moreWrap);
+    }
+    iDrawer.appendChild(top);
+
+    const years = summaryAll && Array.isArray(summaryAll.years) ? summaryAll.years.slice() : [];
+    if (years.length > 1) {
+      years.sort((a, b) => prefs.order === "oldest" ? a.year - b.year : b.year - a.year);
+      const yWrap = el("div");
+      yWrap.appendChild(el("div", "drawer-section-label", "Jump to Year"));
+      const row = el("div", "years-inline");
+      row.appendChild(btn("All Years", "drawer-link" + (filters.year === null ? " on" : ""), () => setFilters({ year: null })));
+      for (const y of years) {
+        const b = btn("", "drawer-link" + (filters.year === y.year ? " on" : ""), () => {
+          setFilters({ year: filters.year === y.year ? null : y.year });
+        });
+        b.appendChild(el("span", "", String(y.year)));
+        b.appendChild(el("span", "drawer-cnt", `(${y.count})`));
+        row.appendChild(b);
+      }
+      yWrap.appendChild(row);
+      iDrawer.appendChild(yWrap);
     }
   } else if (openDrawer === "people") {
     clear(pDrawer);
@@ -286,115 +659,11 @@ function renderActiveFilters() {
   bar.appendChild(btn("Clear all", "linkish", () => setFilters({ q: "", type: "", person: "", year: null })));
 }
 
-// ---------- loading ----------
-function rebuildStoryList() {
-  const seen = new Set();
-  storyList = [];
-  for (const d of loadedDays) {
-    for (const e of d.entries || []) {
-      if (!seen.has(e.id)) { seen.add(e.id); storyList.push(e); }
-    }
-  }
-}
-
-async function fetchDaysPage(cursor) {
-  const args = { order: prefs.order, limit: 24, preview: 6, ...baseFilterArgs(true) };
-  if (cursor) args.cursor = cursor;
-  if (opSet.has("days")) return call("days", args);
-
-  const tlArgs = { order: prefs.order, limit: 120, ...baseFilterArgs(true) };
-  if (cursor) tlArgs.cursor = cursor;
-  const page = await call("timeline", tlArgs);
-  const byDate = new Map();
-  const ordered = [];
-  for (const e of page.entries || []) {
-    const d = (e.date && e.date.sort) || "undated";
-    if (!byDate.has(d)) {
-      const card = { date: d, count: 0, world: [], entries: [], photos: [] };
-      byDate.set(d, card);
-      ordered.push(card);
-    }
-    const card = byDate.get(d);
-    card.count++;
-    card.entries.push(e);
-    const ph = primaryPhoto(e);
-    if (ph && card.photos.length < 8) card.photos.push({ entry_id: e.id, media_id: ph.id });
-  }
-  return { days: ordered, next_cursor: page.next_cursor };
-}
-
-async function reloadFeed(append) {
-  const tok = ++feedToken;
-  feedError = null;
-  if (append) {
-    if (!nextCursor || loadingMore) return;
-    loadingMore = true;
-    $("btn-load-more").disabled = true;
-    $("btn-load-more").textContent = "— Printing… —";
-    try {
-      const res = await fetchDaysPage(nextCursor);
-      if (tok !== feedToken) return;
-      const newDays = res.days || [];
-      loadedDays.push(...newDays);
-      nextCursor = res.next_cursor || null;
-      rebuildStoryList();
-      appendBands(newDays, tok);
-      updateEditionsFooter();
-      updateMasthead();
-    } catch (err) {
-      if (tok !== feedToken) return;
-      console.warn("load more failed", err);
-    } finally {
-      if (tok === feedToken) {
-        loadingMore = false;
-        $("btn-load-more").disabled = false;
-        $("btn-load-more").textContent = "— Load Earlier Editions —";
-      }
-    }
-    return;
-  }
-
-  revokeURLs(feedURLs);
-  loadingMore = false;
-  bandCursor = 0;
-  frontUsedIds = new Set();
-
-  const reqSummary = opSet.has("summary")
-    ? call("summary", baseFilterArgs(false)).catch(() => null)
-    : Promise.resolve(null);
-  const reqDays = fetchDaysPage(null);
-
-  let resDays;
-  try {
-    const [sum, dp] = await Promise.all([reqSummary, reqDays]);
-    if (tok !== feedToken) return;
-    summaryAll = sum;
-    resDays = dp;
-  } catch (err) {
-    if (tok !== feedToken) return;
-    feedError = err;
-    loadedDays = [];
-    storyList = [];
-    nextCursor = null;
-    renderFrontPage(tok);
-    updateMasthead();
-    return;
-  }
-
-  loadedDays = (resDays && resDays.days) || [];
-  nextCursor = (resDays && resDays.next_cursor) || null;
-  rebuildStoryList();
-  renderFrontPage(tok);
-  updateMasthead();
-}
-
-// ---------- Front Page: Asymmetric 6-Column Broadsheet ----------
-function loadThumb(mediaId, size, imgEl, token, bucket, fallbackEl) {
+// ---------- Sheet Rendering (A1 Front Page & A2+ Inside Pages) ----------
+function loadThumb(mediaId, size, imgEl, tok, bucket, fallbackEl) {
   call("media", { mediaId, kind: "thumb", size })
-    .then((b) => { if (token === feedToken) imgEl.src = trackURL(b, bucket); })
-    .catch(() => {
-      if (token === feedToken && fallbackEl && fallbackEl.parentNode) fallbackEl.remove();
-    });
+    .then((b) => { if (tok === sheetToken) imgEl.src = trackURL(b, bucket); })
+    .catch(() => { if (tok === sheetToken && fallbackEl && fallbackEl.parentNode) fallbackEl.remove(); });
 }
 
 function makeSlug(entry, showDate) {
@@ -404,27 +673,9 @@ function makeSlug(entry, showDate) {
   return s;
 }
 
-function displayablePhoto(entry) {
-  if (!entry || !Array.isArray(entry.media)) return null;
-  return entry.media.find((m) => m.kind === "photo" && m.has_thumb) || null;
-}
-
-function findDayThumb(day) {
-  if (!day) return null;
-  const photos = Array.isArray(day.photos) ? day.photos : [];
-  if (!photos.length) return null;
-  const entries = Array.isArray(day.entries) ? day.entries : [];
-  for (const ph of photos) {
-    const owner = entries.find((e) => e.id === ph.entry_id);
-    if (!owner) continue;
-    const m = (owner.media || []).find((x) => x.id === ph.media_id);
-    if (m && m.has_thumb) return ph;
-  }
-  return null;
-}
-
-function makePhotoFigure(photo, entry, compact, tok) {
-  if (!photo || !photo.has_thumb) return null;
+function makePhotoFigure(entry, compact, tok) {
+  const ph = displayablePhoto(entry);
+  if (!ph) return null;
   const fig = el("figure", "news-photo" + (compact ? " compact" : ""));
   const img = el("img");
   img.alt = entry.title || "Photograph";
@@ -436,7 +687,7 @@ function makePhotoFigure(photo, entry, compact, tok) {
     cap.appendChild(el("span", "", entry.owner && entry.owner.display_name ? `Photo: ${entry.owner.display_name}` : "Archive"));
     fig.appendChild(cap);
   }
-  loadThumb(photo.id, compact ? 400 : 1080, img, tok, feedURLs, fig);
+  loadThumb(ph.id, compact ? 400 : 1080, img, tok, sheetURLs, fig);
   return fig;
 }
 
@@ -449,69 +700,69 @@ function renderEnrichedCopy(slot, ent, isBanner) {
     if (isBanner && txtLen < 240) rich.classList.add("single-col");
     if (isBanner && txtLen >= 160 && !rich.querySelector("h2,h3,blockquote")) rich.classList.add("dropcap");
     slot.appendChild(rich);
-    return true;
+    return;
   }
   const body = ent.text || ent.excerpt || "";
-  if (!body) return false;
+  if (!body) return;
   if (isBanner) {
-    const p = el("p", "lead-columns" + (body.length < 240 ? " single-col" : "") + (body.length >= 160 ? " dropcap" : ""), body);
-    slot.appendChild(p);
+    slot.appendChild(el("p", "lead-columns" + (body.length < 240 ? " single-col" : "") + (body.length >= 160 ? " dropcap" : ""), body));
   } else {
     slot.appendChild(el("p", "copy justified", body.length > 420 ? body.slice(0, 417) + "…" : body));
   }
-  return true;
 }
 
-function enrichFrontStory(entryId, slot, isBanner, tok) {
+function enrichStory(entryId, slot, isBanner, tok) {
   if (!opSet.has("entry")) return;
   call("entry", { id: entryId }).then((ent) => {
-    if (tok !== feedToken || !ent || !slot.isConnected) return;
+    if (tok !== sheetToken || !ent || !slot.isConnected) return;
     renderEnrichedCopy(slot, ent, isBanner);
   }).catch(() => {});
 }
 
-function collectWorldItems(limit) {
-  const out = [];
-  for (const d of loadedDays) {
-    for (const w of d.world || []) {
-      out.push({ w, date: d.date });
-      if (out.length >= limit) return out;
-    }
+function makeSubjectLeaders(issue) {
+  const counts = new Map(issue.peopleCounts);
+  if (!counts.size && summaryAll && Array.isArray(summaryAll.people)) {
+    for (const r of summaryAll.people) counts.set(r.id, r.count);
   }
-  return out;
-}
-
-function buildTopSubjects(limit) {
-  if (!summaryAll || !Array.isArray(summaryAll.people)) return [];
-  return summaryAll.people
-    .map((r) => ({ id: r.id, count: r.count, p: personOf(r.id), name: personName(r.id) }))
+  const list = [...counts.entries()]
+    .map(([id, count]) => ({ id, count, name: personName(id) }))
     .filter((x) => x.name)
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
-    .slice(0, limit);
+    .slice(0, 8);
+  if (!list.length) return null;
+  const wrap = el("div", "index-leader-list");
+  for (const s of list) {
+    const b = btn("", "index-leader" + (filters.person === s.id ? " on" : ""), () => {
+      setFilters({ person: filters.person === s.id ? "" : s.id });
+    });
+    b.appendChild(el("span", "index-name", s.name));
+    b.appendChild(el("span", "index-dots"));
+    b.appendChild(el("span", "index-num", String(s.count)));
+    wrap.appendChild(b);
+  }
+  return wrap;
 }
 
-function renderFrontPage(tok) {
-  const leadZone = $("lead-zone");
-  const edZone = $("editions-zone");
-  const edBands = $("editions-bands");
-  clear(leadZone);
-  clear(edBands);
+function renderCurrentSheet() {
+  const tok = ++sheetToken;
+  revokeURLs(sheetURLs);
+  const zone = $("sheet-zone");
+  clear(zone);
 
   if (feedError) {
-    edZone.hidden = true;
     const box = el("div", "press-notice");
     box.appendChild(el("div", "notice-kicker", "Pressroom Interrupted"));
-    box.appendChild(el("h2", "", feedError.code === "unavailable" ? "Archive Offline" : "Could Not Print Edition"));
+    box.appendChild(el("h2", "", feedError.code === "unavailable" ? "Archive Offline" : "Could Not Print Issue"));
     box.appendChild(el("p", "", feedError.message || "Please try again in a moment."));
     const acts = el("div", "notice-actions");
     acts.appendChild(btn("Retry Press", "press-btn accent", () => reloadFeed(false)));
     box.appendChild(acts);
-    leadZone.appendChild(box);
+    zone.appendChild(box);
     return;
   }
 
-  if (!storyList.length) {
-    edZone.hidden = true;
+  const iss = currentIssue();
+  if (!iss || !iss.ranked.length) {
     const filtered = hasAnyFilter();
     const box = el("div", "press-notice");
     box.appendChild(el("div", "notice-kicker", filtered ? "Morgue Search" : "Inaugural Edition — Press Ready"));
@@ -525,49 +776,36 @@ function renderFrontPage(tok) {
       if (caps.can.new) acts.appendChild(btn("+ File First Story", "press-btn", () => doAction({ kind: "new" })));
     }
     box.appendChild(acts);
-    leadZone.appendChild(box);
+    zone.appendChild(box);
     return;
   }
 
-  const worldItems = collectWorldItems(5);
-  const subjects = buildTopSubjects(10);
+  if (pageIdx === 0) renderFrontPageA1(iss, zone, tok);
+  else renderInsidePage(iss, zone, tok);
+}
 
-  // Like a real broadsheet editor, promote the newest story with a displayable
-  // photograph to the Banner Lead when browsing the unfiltered front page.
-  let pool = storyList.slice();
-  if (!hasAnyFilter() && prefs.order === "newest" && pool.length >= 4 && !displayablePhoto(pool[0])) {
-    const photoIdx = pool.findIndex((s) => Boolean(displayablePhoto(s)));
-    if (photoIdx > 0) {
-      const [picked] = pool.splice(photoIdx, 1);
-      pool.unshift(picked);
-    }
-  }
+function renderFrontPageA1(iss, zone, tok) {
+  const ranked = iss.ranked;
+  const lead = ranked[0];
+  const feature = ranked[1] || null;
+  const second = ranked[2] || null;
+  const rightLead = ranked[3] || null;
+  const rightStack = ranked.slice(4, 6);
+  const briefs = ranked.slice(6, 9);
+  const world = iss.world.slice(0, 4);
 
-  const lead = pool[0];
-  const secLeft = pool[1] || null;
-  const secRight = pool[2] || null;
-  const rightColStory = pool[3] || null;
-  const briefs = pool.length >= 6 ? pool.slice(4, 9) : [];
-
-  frontUsedIds = new Set();
-  for (const s of [lead, secLeft, secRight, rightColStory]) if (s) frontUsedIds.add(s.id);
-
-  // Determine layout mode gracefully by archive size
   const sheet = el("div", "front-sheet");
-  if (storyList.length === 1) {
-    sheet.classList.add(worldItems.length ? "solo-with-wire" : "solo-full");
-  } else if (storyList.length <= 3) {
-    sheet.classList.add("compact-23");
-  }
+  if (ranked.length === 1) sheet.classList.add(world.length ? "solo-with-wire" : "solo-full");
+  else if (ranked.length <= 3) sheet.classList.add("compact-23");
 
-  // ---- Column 1: Narrow Left Rail (The Daily Wire + News in Brief) ----
-  const showLeftWire = (storyList.length === 1 && worldItems.length) || storyList.length >= 4;
-  if (showLeftWire) {
-    const colWire = el("aside", "col-cell col-wire");
-    if (worldItems.length) {
-      colWire.appendChild(el("h3", "col-label accent", "The Daily Wire"));
-      worldItems.forEach((entry, idx) => {
-        if (idx > 0) colWire.appendChild(el("div", "short-rule"));
+  // ---- Col 1 (1.15fr): The Daily Wire + News in Brief + Subjects in This Issue ----
+  const showLeft = (ranked.length === 1 && world.length) || ranked.length >= 4;
+  if (showLeft) {
+    const colLeft = el("aside", "col-cell col-left");
+    if (world.length) {
+      colLeft.appendChild(el("h3", "col-label accent", "The Daily Wire"));
+      world.forEach((entry, idx) => {
+        if (idx > 0) colLeft.appendChild(el("div", "short-rule"));
         const wi = el("div", "wire-item");
         const k = [entry.w.topic, shortDayLabel(entry.date)].filter(Boolean).join(" · ");
         if (k) wi.appendChild(el("div", "wire-topic", k));
@@ -576,39 +814,29 @@ function renderFrontPage(tok) {
         if (entry.w.source_url) {
           wi.appendChild(btn("Source ↗", "linkish", () => call("open_link", { url: entry.w.source_url }).catch(() => {})));
         }
-        colWire.appendChild(wi);
+        colLeft.appendChild(wi);
       });
     } else if (briefs.length) {
-      colWire.appendChild(el("h3", "col-label", "Latest Filings"));
-      for (const b of briefs.slice(0, 4)) {
-        const div = el("div", "brief-item");
-        div.appendChild(el("div", "brief-date", dateText(b.date)));
-        const sb = btn("", "story-btn", () => openArticle(b.id));
-        sb.appendChild(el("h4", "hed hed-xs", b.title || dateText(b.date)));
-        div.appendChild(sb);
-        colWire.appendChild(div);
-      }
+      colLeft.appendChild(el("h3", "col-label", "In This Issue"));
+      for (const b of briefs) colLeft.appendChild(makeBriefItem(b));
     }
-    if (worldItems.length && briefs.length) {
-      colWire.appendChild(el("hr", "double-rule"));
-      colWire.appendChild(el("h3", "col-label", "News in Brief"));
-      for (const b of briefs) {
-        const div = el("div", "brief-item");
-        div.appendChild(el("div", "brief-date", dateText(b.date)));
-        const sb = btn("", "story-btn", () => openArticle(b.id));
-        sb.appendChild(el("h4", "hed hed-xs", b.title || dateText(b.date)));
-        div.appendChild(sb);
-        colWire.appendChild(div);
-      }
+
+    if (world.length && briefs.length) {
+      colLeft.appendChild(el("hr", "double-rule"));
+      colLeft.appendChild(el("h3", "col-label", "News in Brief"));
+      for (const b of briefs) colLeft.appendChild(makeBriefItem(b));
     }
-    if (!colWire.children.length && subjects.length) {
-      colWire.appendChild(el("h3", "col-label", "Subjects"));
-      colWire.appendChild(makeSubjectLeaders(subjects.slice(0, 6)));
+
+    const subj = makeSubjectLeaders(iss);
+    if (subj) {
+      if (colLeft.children.length) colLeft.appendChild(el("hr", "double-rule"));
+      colLeft.appendChild(el("h3", "col-label", iss.peopleCounts.size ? "In This Issue" : "Subjects Index"));
+      colLeft.appendChild(subj);
     }
-    if (colWire.children.length) sheet.appendChild(colWire);
+    if (colLeft.children.length) sheet.appendChild(colLeft);
   }
 
-  // ---- Columns 2–5: Dominant Center Lead + Asymmetric Secondary Pair ----
+  // ---- Col 2 (2.85fr): Content-driven Banner Lead + asymmetric 1.35:1 secondary pair ----
   const colCenter = el("div", "col-cell col-center");
   colCenter.appendChild(makeSlug(lead, true));
   const leadBtn = btn("", "story-btn", () => openArticle(lead.id));
@@ -621,246 +849,198 @@ function renderFrontPage(tok) {
   if (lead.place) bits.push(lead.place);
   if (lead.filed_by_agent) bits.push("Filed by agent");
   if (lead.seal === "verified") bits.push("◆ Sealed");
-  by.textContent = bits.join("  ·  ") || editionDateLabel(lead.date && lead.date.sort);
+  by.textContent = bits.join("  ·  ") || iss.subtitle;
   colCenter.appendChild(by);
 
-  const leadPhoto = displayablePhoto(lead);
-  if (leadPhoto) {
-    const fig = makePhotoFigure(leadPhoto, lead, false, tok);
-    if (fig) colCenter.appendChild(fig);
-  }
+  const leadFig = makePhotoFigure(lead, false, tok);
+  if (leadFig) colCenter.appendChild(leadFig);
 
-  const leadCopySlot = el("div");
+  const leadCopy = el("div");
   if (lead.excerpt) {
-    leadCopySlot.appendChild(el(
+    leadCopy.appendChild(el(
       "p",
       "lead-columns" + (lead.excerpt.length < 240 ? " single-col" : "") + (lead.excerpt.length >= 160 ? " dropcap" : ""),
       lead.excerpt
     ));
   }
-  colCenter.appendChild(leadCopySlot);
+  colCenter.appendChild(leadCopy);
   colCenter.appendChild(btn("Read full dispatch →", "cont-link", () => openArticle(lead.id)));
-  // Fetch full entry for the banner lead so the front page reads like a real story, not a stub
-  enrichFrontStory(lead.id, leadCopySlot, true, tok);
+  enrichStory(lead.id, leadCopy, true, tok);
 
-  // Asymmetric 3fr : 2fr secondary pair (for full 6-col view)
-  if (storyList.length >= 4 && (secLeft || secRight)) {
+  if (ranked.length >= 4 && (feature || second)) {
     const pair = el("div", "sec-pair");
-    if (secLeft) {
-      const leftSub = el("article", "sec-left");
-      leftSub.appendChild(makeSlug(secLeft, true));
-      const sb = btn("", "story-btn", () => openArticle(secLeft.id));
-      sb.appendChild(el("h3", "hed hed-italic", secLeft.title || dateText(secLeft.date)));
-      leftSub.appendChild(sb);
-      const sp = displayablePhoto(secLeft);
-      if (sp) {
-        const fig = makePhotoFigure(sp, secLeft, true, tok);
-        if (fig) leftSub.appendChild(fig);
-      }
+    if (feature) {
+      const fCol = el("article", "sec-left");
+      fCol.appendChild(makeSlug(feature, true));
+      const sb = btn("", "story-btn", () => openArticle(feature.id));
+      sb.appendChild(el("h3", "hed hed-italic", feature.title || dateText(feature.date)));
+      fCol.appendChild(sb);
+      const fig = makePhotoFigure(feature, true, tok);
+      if (fig) fCol.appendChild(fig);
       const slot = el("div");
-      if (secLeft.excerpt) slot.appendChild(el("p", "copy justified", secLeft.excerpt));
-      leftSub.appendChild(slot);
-      leftSub.appendChild(btn("Continue →", "cont-link", () => openArticle(secLeft.id)));
-      enrichFrontStory(secLeft.id, slot, false, tok);
-      pair.appendChild(leftSub);
+      if (feature.excerpt) slot.appendChild(el("p", "copy justified", feature.excerpt));
+      fCol.appendChild(slot);
+      fCol.appendChild(btn("Continue →", "cont-link", () => openArticle(feature.id)));
+      enrichStory(feature.id, slot, false, tok);
+      pair.appendChild(fCol);
     }
-    if (secRight) {
-      const rightSub = el("article", "sec-right");
-      rightSub.appendChild(makeSlug(secRight, true));
-      const sb = btn("", "story-btn", () => openArticle(secRight.id));
-      sb.appendChild(el("h3", "hed hed-md", secRight.title || dateText(secRight.date)));
-      rightSub.appendChild(sb);
-      const sp = displayablePhoto(secRight);
-      if (sp) {
-        const fig = makePhotoFigure(sp, secRight, true, tok);
-        if (fig) rightSub.appendChild(fig);
-      }
-      if (secRight.excerpt) rightSub.appendChild(el("p", "copy justified", secRight.excerpt));
-      rightSub.appendChild(btn("Read →", "cont-link", () => openArticle(secRight.id)));
-      pair.appendChild(rightSub);
+    if (second) {
+      const sCol = el("article", "sec-right");
+      sCol.appendChild(makeSlug(second, true));
+      const sb = btn("", "story-btn", () => openArticle(second.id));
+      sb.appendChild(el("h3", "hed hed-md", second.title || dateText(second.date)));
+      sCol.appendChild(sb);
+      const fig = makePhotoFigure(second, true, tok);
+      if (fig) sCol.appendChild(fig);
+      const slot = el("div");
+      if (second.excerpt) slot.appendChild(el("p", "copy justified", second.excerpt));
+      sCol.appendChild(slot);
+      sCol.appendChild(btn("Read →", "cont-link", () => openArticle(second.id)));
+      enrichStory(second.id, slot, false, tok);
+      pair.appendChild(sCol);
     }
     colCenter.appendChild(pair);
   }
   sheet.appendChild(colCenter);
 
-  // ---- Column 6: Far-Right Vertical Column (or stacked 2–3 entries) ----
-  if (storyList.length >= 2) {
+  // ---- Col 3 (1.55fr): Right-Column Lead + Compact Stack + Edition Index Box ----
+  if (ranked.length >= 2) {
     const colRight = el("aside", "col-cell col-right");
-    if (storyList.length <= 3) {
-      [secLeft, secRight].filter(Boolean).forEach((st, idx) => {
+    if (ranked.length <= 3) {
+      [feature, second].filter(Boolean).forEach((st, idx) => {
         if (idx > 0) colRight.appendChild(el("hr", "hair-rule"));
         colRight.appendChild(makeSlug(st, true));
         const sb = btn("", "story-btn", () => openArticle(st.id));
         sb.appendChild(el("h3", idx === 0 ? "hed hed-italic" : "hed hed-md", st.title || dateText(st.date)));
         colRight.appendChild(sb);
-        const ph = displayablePhoto(st);
-        if (ph) {
-          const fig = makePhotoFigure(ph, st, true, tok);
-          if (fig) colRight.appendChild(fig);
-        }
+        const fig = makePhotoFigure(st, true, tok);
+        if (fig) colRight.appendChild(fig);
         if (st.excerpt) colRight.appendChild(el("p", "copy justified", st.excerpt));
         colRight.appendChild(btn("Read →", "cont-link", () => openArticle(st.id)));
       });
-    } else if (rightColStory) {
+    } else if (rightLead) {
       colRight.appendChild(el("h3", "col-label", "Featured"));
-      colRight.appendChild(makeSlug(rightColStory, true));
-      const sb = btn("", "story-btn", () => openArticle(rightColStory.id));
-      sb.appendChild(el("h3", "hed hed-md", rightColStory.title || dateText(rightColStory.date)));
+      colRight.appendChild(makeSlug(rightLead, true));
+      const sb = btn("", "story-btn", () => openArticle(rightLead.id));
+      sb.appendChild(el("h3", "hed hed-md", rightLead.title || dateText(rightLead.date)));
       colRight.appendChild(sb);
-      const ph = displayablePhoto(rightColStory);
-      if (ph) {
-        const fig = makePhotoFigure(ph, rightColStory, true, tok);
-        if (fig) colRight.appendChild(fig);
+      const fig = makePhotoFigure(rightLead, true, tok);
+      if (fig) colRight.appendChild(fig);
+      if (rightLead.excerpt) colRight.appendChild(el("p", "copy justified", rightLead.excerpt));
+      colRight.appendChild(btn("Read →", "cont-link", () => openArticle(rightLead.id)));
+
+      for (const st of rightStack) {
+        colRight.appendChild(el("hr", "hair-rule"));
+        colRight.appendChild(makeSlug(st, true));
+        const sb2 = btn("", "story-btn", () => openArticle(st.id));
+        sb2.appendChild(el("h4", "hed hed-sm", st.title || dateText(st.date)));
+        colRight.appendChild(sb2);
+        if (st.excerpt) colRight.appendChild(el("p", "copy justified", st.excerpt));
       }
-      if (rightColStory.excerpt) colRight.appendChild(el("p", "copy justified", rightColStory.excerpt));
-      colRight.appendChild(btn("Read →", "cont-link", () => openArticle(rightColStory.id)));
     }
 
-    if (subjects.length) {
-      colRight.appendChild(el("hr", "double-rule"));
-      colRight.appendChild(el("h3", "col-label", "Subjects Index"));
-      colRight.appendChild(makeSubjectLeaders(subjects));
+    // Subtle Edition Index box (shows inside pages or neighboring issues)
+    if (iss.totalPages > 1 || issues.length > 1) {
+      const box = el("div", "edition-box");
+      box.appendChild(el("h4", "", "Edition Index"));
+      const list = el("div", "edition-box-list");
+      if (iss.totalPages > 1) {
+        for (let p = 0; p < iss.totalPages; p++) {
+          const label = p === 0 ? "A1 · Front Page" : `A${p + 1} · Continued (${Math.min(INSIDE_PAGE_SIZE, iss.ranked.length - A1_CAPACITY - (p - 1) * INSIDE_PAGE_SIZE)} stories)`;
+          list.appendChild(btn(label, "edition-box-btn" + (p === pageIdx ? " on" : ""), () => goToIssue(issueIdx, p)));
+        }
+      }
+      if (issueIdx > 0) {
+        list.appendChild(btn(`← ${issues[issueIdx - 1].title}`, "edition-box-btn", () => goToIssue(issueIdx - 1, 0)));
+      }
+      if (issueIdx < issues.length - 1) {
+        list.appendChild(btn(`${issues[issueIdx + 1].title} →`, "edition-box-btn", () => goToIssue(issueIdx + 1, 0)));
+      }
+      box.appendChild(list);
+      colRight.appendChild(box);
     }
+
     sheet.appendChild(colRight);
   }
 
-  leadZone.appendChild(sheet);
-
-  // ---- Below the Fold: Remaining editions in alternating asymmetric bands ----
-  const remainingDays = loadedDays.filter((d) => (d.entries || []).some((e) => !frontUsedIds.has(e.id)));
-  if (remainingDays.length) {
-    edZone.hidden = false;
-    appendBands(remainingDays, tok);
-    updateEditionsFooter();
-  } else {
-    edZone.hidden = true;
-  }
+  zone.appendChild(sheet);
 }
 
-function makeSubjectLeaders(subjects) {
-  const wrap = el("div", "index-leader-list");
-  for (const s of subjects) {
-    const b = btn("", "index-leader" + (filters.person === s.id ? " on" : ""), () => {
-      setFilters({ person: filters.person === s.id ? "" : s.id });
+function makeBriefItem(b) {
+  const div = el("div", "brief-item");
+  div.appendChild(el("div", "brief-date", dateText(b.date)));
+  const sb = btn("", "story-btn", () => openArticle(b.id));
+  sb.appendChild(el("h4", "hed hed-xs", b.title || dateText(b.date)));
+  div.appendChild(sb);
+  return div;
+}
+
+function renderInsidePage(iss, zone, tok) {
+  const start = A1_CAPACITY + (pageIdx - 1) * INSIDE_PAGE_SIZE;
+  const items = iss.ranked.slice(start, start + INSIDE_PAGE_SIZE);
+
+  const head = el("div", "inside-head");
+  head.appendChild(el("strong", "", `Page A${pageIdx + 1} · ${iss.title}`));
+  head.appendChild(el("span", "", `Stories ${start + 1}–${start + items.length} of ${iss.ranked.length}`));
+  zone.appendChild(head);
+
+  // Band 1: asymmetric 2.1 : 1 : 1.4
+  if (items.length) {
+    const b1 = el("div", "band band-asym-a");
+    const c1 = el("div", "band-col");
+    c1.appendChild(makeInsideArticle(items[0], tok, { wide: true, photo: true, hedClass: "hed-md" }));
+    b1.appendChild(c1);
+
+    const c2 = el("div", "band-col");
+    if (items[1]) c2.appendChild(makeInsideArticle(items[1], tok, { wide: false, photo: false, hedClass: "hed-xs" }));
+    if (items[3]) {
+      c2.appendChild(el("hr", "hair-rule"));
+      c2.appendChild(makeInsideArticle(items[3], tok, { wide: false, photo: false, hedClass: "hed-xs" }));
+    }
+    b1.appendChild(c2);
+
+    const c3 = el("div", "band-col");
+    if (items[2]) c3.appendChild(makeInsideArticle(items[2], tok, { wide: false, photo: true, hedClass: "hed-italic" }));
+    b1.appendChild(c3);
+
+    zone.appendChild(b1);
+  }
+
+  // Band 2: 4 slender vertical columns
+  const rest = items.slice(4);
+  if (rest.length) {
+    const b2 = el("div", "band band-asym-b");
+    rest.forEach((st, idx) => {
+      const col = el("div", "band-col");
+      col.appendChild(makeInsideArticle(st, tok, {
+        wide: false,
+        photo: idx === 0 || idx === 2,
+        hedClass: idx % 2 === 1 ? "hed-italic" : "hed-sm",
+      }));
+      b2.appendChild(col);
     });
-    b.appendChild(el("span", "index-name", s.name));
-    b.appendChild(el("span", "index-dots"));
-    b.appendChild(el("span", "index-num", String(s.count)));
-    wrap.appendChild(b);
+    zone.appendChild(b2);
   }
-  return wrap;
 }
 
-function makeEditionBlock(day, tok, opts) {
-  const entries = (day.entries || []).filter((e) => !frontUsedIds.has(e.id));
-  if (!entries.length) return null;
-  const lead = entries[0];
-  const block = el("article", opts.sub ? "band-story-sub" : "band-story");
-  const slug = el("div", "slug");
-  slug.appendChild(el("span", "", shortDayLabel(day.date)));
-  if (day.count > 1) slug.appendChild(el("span", "date-note", plural(day.count, "story", "stories")));
-  block.appendChild(slug);
-
+function makeInsideArticle(entry, tok, opts) {
+  const art = el("article");
+  art.appendChild(makeSlug(entry, true));
   if (opts.photo) {
-    const ph = findDayThumb(day);
-    if (ph) {
-      const box = el("div", "ed-thumb");
-      const img = el("img");
-      img.alt = lead.title || "Edition photo";
-      box.appendChild(img);
-      box.addEventListener("click", () => openArticle(ph.entry_id || lead.id));
-      block.appendChild(box);
-      loadThumb(ph.media_id, opts.wide ? 1080 : 400, img, tok, feedURLs, box);
-    }
+    const fig = makePhotoFigure(entry, !opts.wide, tok);
+    if (fig) art.appendChild(fig);
   }
-
-  const sb = btn("", "story-btn", () => openArticle(lead.id));
-  sb.appendChild(el("h3", "hed " + (opts.hedClass || "hed-sm"), lead.title || dateText(lead.date)));
-  block.appendChild(sb);
-
-  if (lead.excerpt) {
-    const p = el("p", opts.wide && lead.excerpt.length > 160 ? "lead-columns copy" : "copy justified", lead.excerpt);
-    block.appendChild(p);
+  const sb = btn("", "story-btn", () => openArticle(entry.id));
+  sb.appendChild(el("h3", "hed " + opts.hedClass, entry.title || dateText(entry.date)));
+  art.appendChild(sb);
+  if (entry.excerpt) {
+    art.appendChild(el("p", opts.wide && entry.excerpt.length > 160 ? "lead-columns copy" : "copy justified", entry.excerpt));
   }
-
-  const extras = entries.slice(1, opts.wide ? 5 : 3);
-  if (extras.length) {
-    const ul = el("ul", "ed-sub-list");
-    for (const ex of extras) {
-      const li = el("li");
-      li.appendChild(btn(ex.title || dateText(ex.date), "ed-sub-btn", () => openArticle(ex.id)));
-      ul.appendChild(li);
-    }
-    block.appendChild(ul);
-  }
-
-  if (opts.showWire && day.world && day.world.length) {
-    const wn = el("div", "ed-wire-note");
-    wn.appendChild(el("strong", "", "Wire: "));
-    wn.appendChild(document.createTextNode(day.world[0].headline));
-    block.appendChild(wn);
-  }
-  return block;
+  art.appendChild(btn("Read →", "cont-link", () => openArticle(entry.id)));
+  return art;
 }
 
-function appendBands(days, tok) {
-  const container = $("editions-bands");
-  let i = 0;
-  while (i < days.length) {
-    if (bandCursor % 2 === 0 && days.length - i >= 3) {
-      // Band A: asymmetric 2.2fr (wide feature) | 1fr (stacked pair) | 1.3fr (italic feature + wire)
-      const band = el("div", "band band-asym");
-      const c1 = el("div", "band-col");
-      const b1 = makeEditionBlock(days[i], tok, { wide: true, photo: true, hedClass: "hed-md", showWire: false });
-      if (b1) c1.appendChild(b1);
-      band.appendChild(c1);
-
-      const c2 = el("div", "band-col");
-      const b2a = makeEditionBlock(days[i + 1], tok, { wide: false, photo: false, hedClass: "hed-xs", showWire: false });
-      if (b2a) c2.appendChild(b2a);
-      if (i + 3 < days.length) {
-        const b2b = makeEditionBlock(days[i + 3], tok, { wide: false, photo: false, hedClass: "hed-xs", showWire: false, sub: true });
-        if (b2b) c2.appendChild(b2b);
-      }
-      band.appendChild(c2);
-
-      const c3 = el("div", "band-col");
-      const b3 = makeEditionBlock(days[i + 2], tok, { wide: false, photo: true, hedClass: "hed-italic", showWire: true });
-      if (b3) c3.appendChild(b3);
-      band.appendChild(c3);
-
-      container.appendChild(band);
-      i += i + 3 < days.length ? 4 : 3;
-    } else {
-      // Band B: 4 slender vertical newspaper columns of natural height
-      const band = el("div", "band band-four");
-      const slice = days.slice(i, i + 4);
-      slice.forEach((d, idx) => {
-        const col = el("div", "band-col");
-        const blk = makeEditionBlock(d, tok, {
-          wide: false,
-          photo: idx === 0 || idx === 2,
-          hedClass: idx % 2 === 1 ? "hed-italic" : "hed-sm",
-          showWire: idx === 3,
-        });
-        if (blk) col.appendChild(blk);
-        band.appendChild(col);
-      });
-      container.appendChild(band);
-      i += slice.length;
-    }
-    bandCursor++;
-  }
-}
-
-function updateEditionsFooter() {
-  const remainingCount = loadedDays.filter((d) => (d.entries || []).some((e) => !frontUsedIds.has(e.id))).length;
-  $("editions-banner-title").textContent = hasAnyFilter() ? "Matching Editions" : "From the Archive";
-  $("editions-banner-count").textContent = plural(remainingCount, "edition", "editions");
-  $("editions-more").hidden = !nextCursor;
-}
-
-// ---------- Full-Sheet Article Reader ----------
+// ---------- Full-Sheet Article View ----------
 function closeArticle() {
   articleToken++;
   openEntryId = null;
@@ -885,14 +1065,17 @@ async function openArticle(entryId) {
   clear(view);
   window.scrollTo(0, 0);
 
+  const iss = currentIssue();
+  const list = iss ? iss.ranked : [];
+  const idx = list.findIndex((e) => e.id === entryId);
+
   const nav = el("div", "article-nav");
-  nav.appendChild(btn("← Back to Front Page", "folio-btn", closeArticle));
+  nav.appendChild(btn(`← Back to ${iss ? iss.title : "Front Page"}`, "folio-btn", closeArticle));
   const navRight = el("div", "article-nav-group");
-  const idx = storyList.findIndex((e) => e.id === entryId);
-  const prevBtn = btn("← Prev", "folio-btn subtle", () => { if (idx > 0) openArticle(storyList[idx - 1].id); });
+  const prevBtn = btn("← Prev", "folio-btn subtle", () => { if (idx > 0) openArticle(list[idx - 1].id); });
   prevBtn.disabled = idx <= 0;
-  const nextBtn = btn("Next →", "folio-btn subtle", () => { if (idx >= 0 && idx < storyList.length - 1) openArticle(storyList[idx + 1].id); });
-  nextBtn.disabled = idx < 0 || idx >= storyList.length - 1;
+  const nextBtn = btn("Next →", "folio-btn subtle", () => { if (idx >= 0 && idx < list.length - 1) openArticle(list[idx + 1].id); });
+  nextBtn.disabled = idx < 0 || idx >= list.length - 1;
   navRight.appendChild(prevBtn);
   navRight.appendChild(nextBtn);
   navRight.appendChild(btn("Reader", "folio-btn subtle", () => call("open_reader", { entryId }).catch(() => {})));
@@ -977,12 +1160,8 @@ async function openArticle(entryId) {
     const noMedia = !ent.media || !ent.media.length;
     bodyCol.appendChild(el("p", "article-text" + (noMedia && ent.text.length >= 180 ? " dropcap" : ""), ent.text));
   }
-  if (ent.caption && ent.caption !== ent.text) {
-    bodyCol.appendChild(el("p", "article-caption", ent.caption));
-  }
-  if (!bodyCol.children.length) {
-    bodyCol.appendChild(el("p", "muted-note", "No text or media attached to this dispatch yet."));
-  }
+  if (ent.caption && ent.caption !== ent.text) bodyCol.appendChild(el("p", "article-caption", ent.caption));
+  if (!bodyCol.children.length) bodyCol.appendChild(el("p", "muted-note", "No text or media attached to this dispatch yet."));
 
   if (ent.world && ent.world.length) {
     const sec = el("div");
@@ -1011,14 +1190,7 @@ async function openArticle(entryId) {
       if (!others.length) return;
       const sec = el("div");
       sec.appendChild(el("h3", "col-label", "Also on This Day"));
-      for (const o of others.slice(0, 6)) {
-        const div = el("div", "brief-item");
-        div.appendChild(el("div", "brief-date", TYPE_WORD[o.type] || String(o.type || "Dispatch")));
-        const sb = btn("", "story-btn", () => openArticle(o.id));
-        sb.appendChild(el("h4", "hed hed-xs", o.title || dateText(o.date)));
-        div.appendChild(sb);
-        sec.appendChild(div);
-      }
+      for (const o of others.slice(0, 6)) sec.appendChild(makeBriefItem(o));
       sibSlot.appendChild(sec);
     }).catch(() => {});
   }
@@ -1065,9 +1237,7 @@ async function openArticle(entryId) {
   }
   if (ent.can && ent.can.delete) acts.appendChild(btn("Delete", "press-btn danger", () => doAction({ kind: "delete", entryId: ent.id })));
   actSec.appendChild(acts);
-  if (ent.revisions && ent.revisions.length > 1) {
-    actSec.appendChild(el("p", "muted-note", `${ent.revisions.length} archived versions`));
-  }
+  if (ent.revisions && ent.revisions.length > 1) actSec.appendChild(el("p", "muted-note", `${ent.revisions.length} archived versions`));
   railCol.appendChild(actSec);
 
   grid.appendChild(bodyCol);
@@ -1116,28 +1286,39 @@ async function doAction(args) {
   }
 }
 
-$("btn-order").addEventListener("click", () => {
-  prefs.order = prefs.order === "oldest" ? "newest" : "oldest";
-  savePrefs();
-  reloadFeed(false);
-});
-$("btn-surprise").addEventListener("click", () => {
-  if (storyList.length < 2) return;
-  let pick = openEntryId;
-  while (pick === openEntryId) pick = storyList[Math.floor(Math.random() * storyList.length)].id;
-  openArticle(pick);
-});
-$("btn-record").addEventListener("click", () => doAction({ kind: "record" }));
-$("btn-new").addEventListener("click", () => doAction({ kind: "new" }));
-$("btn-load-more").addEventListener("click", () => reloadFeed(true));
-$("btn-years").addEventListener("click", () => {
-  openDrawer = openDrawer === "years" ? null : "years";
+$("btn-prev-issue").addEventListener("click", () => goToIssue(issueIdx - 1, 0));
+$("btn-next-issue").addEventListener("click", () => goToIssue(issueIdx + 1, 0));
+$("pager-prev").addEventListener("click", stepPrev);
+$("pager-next").addEventListener("click", stepNext);
+$("issue-title-btn").addEventListener("click", () => {
+  openDrawer = openDrawer === "issues" ? null : "issues";
   renderDrawers();
 });
 $("btn-people-dir").addEventListener("click", () => {
   openDrawer = openDrawer === "people" ? null : "people";
   renderDrawers();
 });
+$("btn-issue-mode").addEventListener("click", () => {
+  const idx = ISSUE_MODES.indexOf(prefs.issueMode);
+  prefs.issueMode = ISSUE_MODES[(idx + 1) % ISSUE_MODES.length];
+  savePrefs();
+  issueIdx = 0;
+  pageIdx = 0;
+  autoPickIssue = false;
+  buildIssues();
+  renderCurrentSheet();
+  updateChrome();
+});
+$("btn-order").addEventListener("click", () => {
+  prefs.order = prefs.order === "oldest" ? "newest" : "oldest";
+  savePrefs();
+  issueIdx = 0;
+  pageIdx = 0;
+  autoPickIssue = true;
+  reloadFeed(false);
+});
+$("btn-record").addEventListener("click", () => doAction({ kind: "record" }));
+$("btn-new").addEventListener("click", () => doAction({ kind: "new" }));
 
 $("q").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter") { ev.preventDefault(); setFilters({ q: $("q").value.trim() }); $("q").blur(); }
@@ -1162,11 +1343,21 @@ document.addEventListener("keydown", (ev) => {
     openDrawer = null;
     renderDrawers();
   } else if (openEntryId && ev.key === "ArrowLeft") {
-    const idx = storyList.findIndex((e) => e.id === openEntryId);
-    if (idx > 0) { ev.preventDefault(); openArticle(storyList[idx - 1].id); }
+    const iss = currentIssue();
+    const list = iss ? iss.ranked : [];
+    const idx = list.findIndex((e) => e.id === openEntryId);
+    if (idx > 0) { ev.preventDefault(); openArticle(list[idx - 1].id); }
   } else if (openEntryId && ev.key === "ArrowRight") {
-    const idx = storyList.findIndex((e) => e.id === openEntryId);
-    if (idx >= 0 && idx < storyList.length - 1) { ev.preventDefault(); openArticle(storyList[idx + 1].id); }
+    const iss = currentIssue();
+    const list = iss ? iss.ranked : [];
+    const idx = list.findIndex((e) => e.id === openEntryId);
+    if (idx >= 0 && idx < list.length - 1) { ev.preventDefault(); openArticle(list[idx + 1].id); }
+  } else if (!openEntryId && ev.key === "ArrowLeft") {
+    ev.preventDefault();
+    stepPrev();
+  } else if (!openEntryId && ev.key === "ArrowRight") {
+    ev.preventDefault();
+    stepNext();
   }
 });
 
@@ -1184,8 +1375,8 @@ async function init() {
     session = await call("session");
   } catch (err) {
     feedError = err;
-    renderFrontPage(++feedToken);
-    updateMasthead();
+    renderCurrentSheet();
+    updateChrome();
     return;
   }
   applyTokens(session.theme.mode, session.theme.tokens || {});
@@ -1202,7 +1393,10 @@ async function init() {
   try {
     if (opSet.has("prefs.get")) {
       const v = (await call("prefs.get")).value;
-      if (v && typeof v === "object" && (v.order === "oldest" || v.order === "newest")) prefs.order = v.order;
+      if (v && typeof v === "object") {
+        if (v.order === "oldest" || v.order === "newest") prefs.order = v.order;
+        if (ISSUE_MODES.includes(v.issueMode)) prefs.issueMode = v.issueMode;
+      }
     }
   } catch (_) {}
   await reloadFeed(false);

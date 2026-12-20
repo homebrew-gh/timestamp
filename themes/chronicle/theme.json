@@ -1,10 +1,10 @@
 {
   "id": "chronicle",
   "name": "Chronicle",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "api": 1,
   "entry": "index.html",
-  "description": "A Sunday broadsheet newspaper for your archive. Lead stories above the fold, The Daily Wire from the world that day, multi-column archived editions, and a full-sheet article reader.",
+  "description": "An asymmetric broadsheet newspaper organized into chronological Issues (adaptive Decade, Year, or Month editions). Inside each issue, stories are laid out by editorial weight with numbered A1/A2 broadsheet pages, The Daily Wire, and a full-sheet article reader.",
   "tokens": {
     "mode": "light",
     "color.bg": "#ece5d5",

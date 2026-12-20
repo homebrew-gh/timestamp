@@ -17,61 +17,60 @@
           </div>
 
           <div class="nameplate-center">
-            <div id="masthead-kicker" class="masthead-kicker">Sunday Archive Edition</div>
+            <div id="masthead-kicker" class="masthead-kicker">Chronicle Archive Press</div>
             <h1 id="masthead-title" class="masthead-title">Chronicle</h1>
           </div>
 
           <div id="ear-right" class="ear-note right">
-            <span id="ear-right-val">Latest Edition</span>
-            <span id="ear-right-sub" class="ear-sub">Newest first</span>
+            <span id="ear-right-val">Edition</span>
+            <span id="ear-right-sub" class="ear-sub">Issue 1</span>
           </div>
         </div>
 
-        <div class="folio-bar">
-          <div class="folio-left">
-            <span id="dateline-text" class="dateline-text">Loading…</span>
-            <span class="folio-sep" aria-hidden="true">|</span>
-            <nav id="sections" class="section-links" aria-label="Newspaper sections">
-              <button type="button" data-type="" class="on">Front Page</button>
-              <button type="button" data-type="text">Dispatches</button>
-              <button type="button" data-type="audio">Voice</button>
-              <button type="button" data-type="photo">Photos</button>
-              <button type="button" data-type="video">Film</button>
-            </nav>
+        <div class="edition-bar">
+          <div class="edition-left">
+            <button id="btn-prev-issue" type="button" class="folio-btn arrow-btn" title="Previous issue" aria-label="Previous issue">◀</button>
+            <button id="issue-title-btn" type="button" class="issue-picker-btn" aria-expanded="false" aria-controls="issues-drawer">Loading Edition… ▾</button>
+            <button id="btn-next-issue" type="button" class="folio-btn arrow-btn" title="Next issue" aria-label="Next issue">▶</button>
+            <nav id="page-tabs" class="page-tabs" aria-label="Issue pages" hidden></nav>
           </div>
 
-          <div class="folio-tools">
+          <div class="edition-tools">
+            <button id="btn-issue-mode" type="button" class="folio-btn subtle" title="Switch issue grouping (Auto / Year / Month)">Auto ▾</button>
             <div class="search-line" role="search">
               <input id="q" type="search" placeholder="Search… (/)" aria-label="Search archive" autocomplete="off">
               <button id="q-clear" type="button" class="search-clear" aria-label="Clear search" hidden>✕</button>
             </div>
-            <button id="btn-years" type="button" class="folio-btn" aria-expanded="false" aria-controls="years-drawer" hidden>Years ▾</button>
             <button id="btn-people-dir" type="button" class="folio-btn" aria-expanded="false" aria-controls="people-drawer">People ▾</button>
-            <button id="btn-order" type="button" class="folio-btn" title="Switch edition order">Newest ▾</button>
-            <button id="btn-surprise" type="button" class="folio-btn subtle" title="Open a random story">Random</button>
+            <button id="btn-order" type="button" class="folio-btn subtle" title="Switch chronological order">Newest ▾</button>
             <button id="btn-record" type="button" class="folio-btn accent" hidden>● Record</button>
             <button id="btn-new" type="button" class="folio-btn" hidden>+ File</button>
           </div>
         </div>
 
-        <div id="years-drawer" class="index-drawer" hidden></div>
+        <div class="section-strip">
+          <nav id="sections" class="section-links" aria-label="Newspaper sections">
+            <button type="button" data-type="" class="on">All</button>
+            <button type="button" data-type="text">Dispatches</button>
+            <button type="button" data-type="audio">Voice</button>
+            <button type="button" data-type="photo">Photos</button>
+            <button type="button" data-type="video">Film</button>
+          </nav>
+          <div id="active-filters" class="active-filters" hidden></div>
+        </div>
+
+        <div id="issues-drawer" class="index-drawer issues-drawer" hidden></div>
         <div id="people-drawer" class="index-drawer" hidden></div>
-        <div id="active-filters" class="active-filters" hidden></div>
       </header>
 
       <main id="front-page" class="front-page">
-        <section id="lead-zone" class="lead-zone" aria-live="polite"></section>
+        <section id="sheet-zone" class="sheet-zone" aria-live="polite"></section>
 
-        <section id="editions-zone" class="editions-zone" hidden>
-          <div class="band-banner">
-            <span id="editions-banner-title">From the Archive</span>
-            <span id="editions-banner-count" class="band-banner-count"></span>
-          </div>
-          <div id="editions-bands" class="editions-bands"></div>
-          <div id="editions-more" class="editions-more" hidden>
-            <button id="btn-load-more" type="button" class="load-more-link">— Load Earlier Editions —</button>
-          </div>
-        </section>
+        <nav id="pager-bar" class="pager-bar" aria-label="Issue page navigation" hidden>
+          <button id="pager-prev" type="button" class="pager-btn">← Previous</button>
+          <span id="pager-label" class="pager-label">Page A1</span>
+          <button id="pager-next" type="button" class="pager-btn">Next →</button>
+        </nav>
       </main>
 
       <section id="article-view" class="article-view" hidden aria-live="polite"></section>
