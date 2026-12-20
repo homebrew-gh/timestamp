@@ -48,12 +48,17 @@ func syncCursorAEAD(epoch string) (cipher.AEAD, error) {
 	return cipher.NewGCM(blk)
 }
 
-// syncFingerprint binds a cursor to one archive, person and set of allowed
-// visibilities, so a cursor made for other access answers 410.
+// syncFingerprint binds a cursor to one archive, person, set of allowed
+// visibilities, and caller kind (person vs agent key), so a cursor made for
+// other access answers 410.
 func syncFingerprint(archiveID string, p *auth.Principal) [16]byte {
 	vis := allowedVisibilitySet(p.AllowedVisibilities)
 	sort.Strings(vis)
-	sum := sha256.Sum256([]byte(archiveID + "|" + p.UserID + "|" + strings.Join(vis, ",")))
+	kind := "person"
+	if p.IsAgentKey() {
+		kind = "agent"
+	}
+	sum := sha256.Sum256([]byte(archiveID + "|" + p.UserID + "|" + strings.Join(vis, ",") + "|" + kind))
 	var fp [16]byte
 	copy(fp[:], sum[:16])
 	return fp
@@ -338,15 +343,20 @@ func (s *Server) syncCandidates(ctx context.Context, acc archiveAccess, p *auth.
 
 	// A narrowed row goes only to callers who can't see the entry now: never to an owner
 	// who still sees it, but to the owner's own key whose visibilities no longer cover it.
+	// SCHEMA §12.5: a removal for an entry already hidden from agents never goes to a key.
+	rAgentCond := "1=1"
+	if p.IsAgentKey() {
+		rAgentCond = "r.was_agent_hidden = 0"
+	}
 	stillCond, stillArgs := visibleEntryWhere("e2", p, nowStr, "all")
 	rq := fmt.Sprintf(`SELECT r.entry_id, r.change_seq FROM entry_removals r
 	       WHERE r.archive_id = ? AND r.change_seq > ? AND r.change_seq <= ? AND r.change_seq > ?
-	         AND r.was_visibility IN (%s)
+	         AND r.was_visibility IN (%s) AND %s
 	         AND (r.owner_user_id = ?
 	           OR (r.was_visibility IN ('family', 'public') AND r.was_locked = 0))
 	         AND (r.reason = 'hard_delete'
 	           OR NOT EXISTS (SELECT 1 FROM entries e2 WHERE e2.id = r.entry_id AND %s))
-	       ORDER BY r.change_seq LIMIT ?`, visPH, stillCond)
+	       ORDER BY r.change_seq LIMIT ?`, visPH, rAgentCond, stillCond)
 	rargs := []any{acc.ArchiveID, cur.pos, top, cur.floor}
 	rargs = append(rargs, visArgs...)
 	rargs = append(rargs, p.UserID)

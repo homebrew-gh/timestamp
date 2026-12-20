@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -17,18 +18,27 @@ type fileBackup struct {
 type EntryDirSnapshot struct {
 	entryJSON  fileBackup
 	stateJSON  fileBackup
+	entryOTS   fileBackup
 	revFiles   map[string]bool
 	mediaFiles map[string]bool
 }
 
-// CaptureEntryDirSnapshot snapshots entry.json, entry.state.json, revisions/, and media/.
+// CaptureEntryDirSnapshot snapshots entry.json, entry.state.json, entry.json.ots, revisions/, and media/.
 func CaptureEntryDirSnapshot(entryDir string) (*EntryDirSnapshot, error) {
 	s := &EntryDirSnapshot{
 		revFiles:   map[string]bool{},
 		mediaFiles: map[string]bool{},
 	}
-	s.entryJSON = captureOneFile(filepath.Join(entryDir, "entry.json"))
-	s.stateJSON = captureOneFile(filepath.Join(entryDir, "entry.state.json"))
+	var err error
+	if s.entryJSON, err = captureOneFileStrict(filepath.Join(entryDir, "entry.json")); err != nil {
+		return nil, err
+	}
+	if s.stateJSON, err = captureOneFileStrict(filepath.Join(entryDir, "entry.state.json")); err != nil {
+		return nil, err
+	}
+	if s.entryOTS, err = captureOneFileStrict(filepath.Join(entryDir, "entry.json.ots")); err != nil {
+		return nil, err
+	}
 	if ents, err := os.ReadDir(filepath.Join(entryDir, "revisions")); err == nil {
 		for _, de := range ents {
 			s.revFiles[de.Name()] = true
@@ -66,6 +76,7 @@ func (s *EntryDirSnapshot) Rollback(currentDir, origDir string) {
 	}
 	restoreOneFile(filepath.Join(targetDir, "entry.json"), s.entryJSON)
 	restoreOneFile(filepath.Join(targetDir, "entry.state.json"), s.stateJSON)
+	restoreOneFile(filepath.Join(targetDir, "entry.json.ots"), s.entryOTS)
 
 	revDir := filepath.Join(targetDir, "revisions")
 	if ents, err := os.ReadDir(revDir); err == nil {
@@ -134,16 +145,30 @@ func (cs *CatalogSnapshot) Rollback() {
 	}
 }
 
-func captureOneFile(path string) fileBackup {
+func captureOneFileStrict(path string) (fileBackup, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return fileBackup{existed: false}
+		if errors.Is(err, os.ErrNotExist) {
+			return fileBackup{existed: false}, nil
+		}
+		return fileBackup{}, err
 	}
 	b, rErr := os.ReadFile(path)
 	if rErr != nil {
+		if errors.Is(rErr, os.ErrNotExist) {
+			return fileBackup{existed: false}, nil
+		}
+		return fileBackup{}, rErr
+	}
+	return fileBackup{existed: true, data: b, perm: info.Mode().Perm()}, nil
+}
+
+func captureOneFile(path string) fileBackup {
+	fb, err := captureOneFileStrict(path)
+	if err != nil {
 		return fileBackup{existed: false}
 	}
-	return fileBackup{existed: true, data: b, perm: info.Mode().Perm()}
+	return fb
 }
 
 func restoreOneFile(path string, fb fileBackup) {

@@ -53,14 +53,14 @@ func (s *Server) serveMediaKind(w http.ResponseWriter, r *http.Request, p *auth.
 	visCond, visArgs := visibleEntryAccessWhere("e", p, nowStr, "all", "any")
 
 	var (
-		archiveSlug, entryRel, ownerUID, vis, encMode string
-		deletedUTC, unlockUTC                         sql.NullString
-		readOnly                                      int
-		origRel, proxyRel, t400Rel, t1080Rel          sql.NullString
-		wordsRel, vttRel                              sql.NullString
+		archiveID, archiveSlug, entryRel, ownerUID, vis, encMode string
+		deletedUTC, unlockUTC                                    sql.NullString
+		readOnly                                                 int
+		origRel, proxyRel, t400Rel, t1080Rel                     sql.NullString
+		wordsRel, vttRel                                         sql.NullString
 	)
 	query := fmt.Sprintf(
-		`SELECT a.slug, e.manifest_relpath, e.owner_user_id, e.visibility, e.encryption_mode,
+		`SELECT a.id, a.slug, e.manifest_relpath, e.owner_user_id, e.visibility, e.encryption_mode,
 		        e.deleted_utc, e.unlock_at_utc, e.read_only,
 		        m.original_relpath, m.proxy_relpath, m.thumb_400_relpath, m.thumb_1080_relpath,
 		        m.words_relpath, m.vtt_relpath
@@ -78,7 +78,7 @@ func (s *Server) serveMediaKind(w http.ResponseWriter, r *http.Request, p *auth.
 	args = append(args, visArgs...)
 
 	err := s.db.QueryRowContext(r.Context(), query, args...).Scan(
-		&archiveSlug, &entryRel, &ownerUID, &vis, &encMode,
+		&archiveID, &archiveSlug, &entryRel, &ownerUID, &vis, &encMode,
 		&deletedUTC, &unlockUTC, &readOnly,
 		&origRel, &proxyRel, &t400Rel, &t1080Rel,
 		&wordsRel, &vttRel,
@@ -89,6 +89,10 @@ func (s *Server) serveMediaKind(w http.ResponseWriter, r *http.Request, p *auth.
 	}
 	if err != nil {
 		s.writeError(w, err)
+		return
+	}
+	if !p.AllowsArchive(archiveID) {
+		s.writeError(w, auth.ErrNotFound)
 		return
 	}
 

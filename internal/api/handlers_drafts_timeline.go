@@ -95,7 +95,7 @@ func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request, p *aut
 		s.writeError(w, err)
 		return
 	}
-	query := `SELECT d.id, d.record_type, d.target_id, d.base_revision, d.content_json, d.content_encrypted, d.drafted_by, d.note, d.created_utc, d.updated_utc, e.visibility
+	query := `SELECT d.id, d.record_type, d.target_id, d.base_revision, d.content_json, d.content_encrypted, d.drafted_by, d.note, d.created_utc, d.updated_utc, e.visibility, COALESCE(e.hidden_from_agents, 0)
 	            FROM drafts d
 	            LEFT JOIN entries e ON e.id = d.target_id AND d.record_type = 'entry'
 	           WHERE d.user_id = ? AND d.archive_id = ?`
@@ -136,12 +136,12 @@ func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request, p *aut
 		targetID, draftedBy, note, tv sql.NullString
 		baseRev                       sql.NullInt64
 		content                       string
-		enc                           int
+		enc, targetAgentHidden        int
 	}
 	var all []draftRow
 	for rows.Next() {
 		var d draftRow
-		if err := rows.Scan(&d.dv.ID, &d.dv.RecordType, &d.targetID, &d.baseRev, &d.content, &d.enc, &d.draftedBy, &d.note, &d.dv.CreatedUTC, &d.dv.UpdatedUTC, &d.tv); err != nil {
+		if err := rows.Scan(&d.dv.ID, &d.dv.RecordType, &d.targetID, &d.baseRev, &d.content, &d.enc, &d.draftedBy, &d.note, &d.dv.CreatedUTC, &d.dv.UpdatedUTC, &d.tv, &d.targetAgentHidden); err != nil {
 			_ = rows.Close()
 			s.writeError(w, err)
 			return
@@ -152,6 +152,9 @@ func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request, p *aut
 	out := []draftView{}
 	for _, d := range all {
 		dv, targetID, draftedBy, note, targetVis, baseRev, contentStr, encInt := d.dv, d.targetID, d.draftedBy, d.note, d.tv, d.baseRev, d.content, d.enc
+		if d.dv.RecordType == "entry" && targetID.Valid && p.IsAgentKey() && d.targetAgentHidden != 0 {
+			continue
+		}
 		if d.dv.RecordType == "entry" && targetVis.Valid && !p.AllowsVisibility(targetVis.String) {
 			continue
 		}
@@ -314,13 +317,14 @@ func (s *Server) handleUpdateDraft(w http.ResponseWriter, r *http.Request, p *au
 	draftID := r.PathValue("id")
 	var oldContent, recType string
 	var targetVis, targetID sql.NullString
+	var targetAgentHidden int
 	err = s.db.QueryRowContext(r.Context(),
-		`SELECT d.content_json, d.record_type, d.target_id, e.visibility
+		`SELECT d.content_json, d.record_type, d.target_id, e.visibility, COALESCE(e.hidden_from_agents, 0)
 		   FROM drafts d
 		   LEFT JOIN entries e ON e.id = d.target_id AND d.record_type = 'entry'
 		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ? AND (? = '' OR d.drafted_by_token_id = ?)`,
 		draftID, p.UserID, acc.ArchiveID, draftTokenScope(p), draftTokenScope(p),
-	).Scan(&oldContent, &recType, &targetID, &targetVis)
+	).Scan(&oldContent, &recType, &targetID, &targetVis, &targetAgentHidden)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, auth.ErrNotFound)
 		return
@@ -329,9 +333,17 @@ func (s *Server) handleUpdateDraft(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, err)
 		return
 	}
-	if (targetVis.Valid && !p.AllowsVisibility(targetVis.String)) || !p.AllowsVisibility(s.draftAudience(r.Context(), acc.ArchiveID, recType, targetID, oldContent, targetVis)) {
+	if (recType == "entry" && targetID.Valid && p.IsAgentKey() && targetAgentHidden != 0) ||
+		(targetVis.Valid && !p.AllowsVisibility(targetVis.String)) ||
+		!p.AllowsVisibility(s.draftAudience(r.Context(), acc.ArchiveID, recType, targetID, oldContent, targetVis)) {
 		s.writeError(w, auth.ErrNotFound)
 		return
+	}
+	if recType == "entry" {
+		if err := refuseAgentHiddenFromKey(p, req.Content); err != nil {
+			s.writeError(w, err)
+			return
+		}
 	}
 	switch {
 	case (recType == "entity" || recType == "shared_event") && targetID.Valid:
@@ -381,13 +393,14 @@ func (s *Server) handleDeleteDraft(w http.ResponseWriter, r *http.Request, p *au
 	draftID := r.PathValue("id")
 	var oldContent, recType string
 	var targetVis, targetID sql.NullString
+	var targetAgentHidden int
 	err = s.db.QueryRowContext(r.Context(),
-		`SELECT d.content_json, d.record_type, d.target_id, e.visibility
+		`SELECT d.content_json, d.record_type, d.target_id, e.visibility, COALESCE(e.hidden_from_agents, 0)
 		   FROM drafts d
 		   LEFT JOIN entries e ON e.id = d.target_id AND d.record_type = 'entry'
 		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ? AND (? = '' OR d.drafted_by_token_id = ?)`,
 		draftID, p.UserID, acc.ArchiveID, draftTokenScope(p), draftTokenScope(p),
-	).Scan(&oldContent, &recType, &targetID, &targetVis)
+	).Scan(&oldContent, &recType, &targetID, &targetVis, &targetAgentHidden)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, auth.ErrNotFound)
 		return
@@ -396,7 +409,9 @@ func (s *Server) handleDeleteDraft(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, err)
 		return
 	}
-	if (targetVis.Valid && !p.AllowsVisibility(targetVis.String)) || !p.AllowsVisibility(s.draftAudience(r.Context(), acc.ArchiveID, recType, targetID, oldContent, targetVis)) {
+	if (recType == "entry" && targetID.Valid && p.IsAgentKey() && targetAgentHidden != 0) ||
+		(targetVis.Valid && !p.AllowsVisibility(targetVis.String)) ||
+		!p.AllowsVisibility(s.draftAudience(r.Context(), acc.ArchiveID, recType, targetID, oldContent, targetVis)) {
 		s.writeError(w, auth.ErrNotFound)
 		return
 	}
@@ -430,14 +445,14 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 	var recType, contentJSON string
 	var targetID, draftedBy, targetVis sql.NullString
 	var baseRev, targetRO sql.NullInt64
-	var contentEnc int
+	var contentEnc, targetAgentHidden int
 	err = s.db.QueryRowContext(r.Context(),
-		`SELECT d.record_type, d.target_id, d.base_revision, d.content_json, d.content_encrypted, d.drafted_by, e.visibility, e.read_only
+		`SELECT d.record_type, d.target_id, d.base_revision, d.content_json, d.content_encrypted, d.drafted_by, e.visibility, e.read_only, COALESCE(e.hidden_from_agents, 0)
 		   FROM drafts d
 		   LEFT JOIN entries e ON e.id = d.target_id AND d.record_type = 'entry'
 		  WHERE d.id = ? AND d.user_id = ? AND d.archive_id = ?`,
 		draftID, p.UserID, acc.ArchiveID,
-	).Scan(&recType, &targetID, &baseRev, &contentJSON, &contentEnc, &draftedBy, &targetVis, &targetRO)
+	).Scan(&recType, &targetID, &baseRev, &contentJSON, &contentEnc, &draftedBy, &targetVis, &targetRO, &targetAgentHidden)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, auth.ErrNotFound)
 		return
@@ -446,9 +461,17 @@ func (s *Server) handleDoneDraft(w http.ResponseWriter, r *http.Request, p *auth
 		s.writeError(w, err)
 		return
 	}
-	if (targetVis.Valid && !p.AllowsVisibility(targetVis.String)) || !p.AllowsVisibility(s.draftAudience(r.Context(), acc.ArchiveID, recType, targetID, contentJSON, targetVis)) {
+	if (recType == "entry" && targetID.Valid && p.IsAgentKey() && targetAgentHidden != 0) ||
+		(targetVis.Valid && !p.AllowsVisibility(targetVis.String)) ||
+		!p.AllowsVisibility(s.draftAudience(r.Context(), acc.ArchiveID, recType, targetID, contentJSON, targetVis)) {
 		s.writeError(w, auth.ErrNotFound)
 		return
+	}
+	if recType == "entry" {
+		if err := refuseAgentHiddenFromKey(p, []byte(contentJSON)); err != nil {
+			s.writeError(w, err)
+			return
+		}
 	}
 	if targetID.Valid && targetRO.Valid && targetRO.Int64 == 1 {
 		s.writeError(w, archive.ErrReadOnlyEntry)

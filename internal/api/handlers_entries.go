@@ -207,7 +207,7 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 // WHERE, ORDER and LIMIT (SCHEMA §8; §11.10 reuses it for ranked lists).
 const entrySummarySelect = `SELECT e.id, e.owner_user_id, u.username, e.entry_type, e.provenance, e.visibility,
 	                       e.shared_from_entry_id, e.shared_from_sha256,
-	                       sf.visibility, COALESCE(sf.unlock_at_utc, ''), COALESCE(sf.deleted_utc, ''),
+	                       sf.visibility, COALESCE(sf.unlock_at_utc, ''), COALESCE(sf.deleted_utc, ''), COALESCE(sf.hidden_from_agents, 0),
 	                       e.date_sort, e.date_start, e.date_end, e.date_precision, e.date_timezone, e.date_display_label,
 	                       e.recorded_utc, e.recorded_timezone, e.title, e.body, e.caption,
 	                       e.location_label, e.tags_json, e.shared_event_id, e.current_revision, e.ots_status,
@@ -246,11 +246,12 @@ func scanEntrySummary(rows *sql.Rows, p *auth.Principal, nowStr string) (entrySu
 	var it entrySummary
 	var ownerUID, ownerName, sharedFromID, sharedFromSHA, sfVis, dateTZ, dispLabel, recTZ, title, body, caption, locLabel, tagsJ, sharedEv sql.NullString
 	var sfUnlock, sfDel string
+	var sfAgentHidden int
 	var bodyFmt sql.NullString
 	if err := rows.Scan(
 		&it.ID, &ownerUID, &ownerName, &it.Type, &it.Provenance, &it.Visibility,
 		&sharedFromID, &sharedFromSHA,
-		&sfVis, &sfUnlock, &sfDel,
+		&sfVis, &sfUnlock, &sfDel, &sfAgentHidden,
 		&it.DateSort, &it.DateStart, &it.DateEnd, &it.DatePrecision, &dateTZ, &dispLabel,
 		&it.RecordedUTC, &recTZ, &title, &body, &caption,
 		&locLabel, &tagsJ, &sharedEv, &it.CurrentRevision, &it.OTSStatus,
@@ -263,7 +264,8 @@ func scanEntrySummary(rows *sql.Rows, p *auth.Principal, nowStr string) (entrySu
 		it.OwnerUsername = ownerName.String
 	}
 	if ownerUID.String == p.UserID && sharedFromID.Valid && sfVis.Valid && sfDel == "" &&
-		p.AllowsVisibility(sfVis.String) && (sfUnlock == "" || sfUnlock <= nowStr) {
+		p.AllowsVisibility(sfVis.String) && (sfUnlock == "" || sfUnlock <= nowStr) &&
+		(!p.IsAgentKey() || sfAgentHidden == 0) {
 		it.SharedFromID = &sharedFromID.String
 	}
 	if dispLabel.Valid {
@@ -408,6 +410,9 @@ func agentHiddenRaw(v *bool) json.RawMessage {
 }
 
 func (s *Server) createEntryOnDiskAndDB(ctx context.Context, acc archiveAccess, p *auth.Principal, req createEntryPayload, draftedBy *string, deleteDraftID string) (archive.EntryManifest, archive.EntryState, string, bool, error) {
+	if p.IsAgentKey() && req.HiddenFromAgents != nil {
+		return archive.EntryManifest{}, archive.EntryState{}, "", false, errAgentHiddenByKey
+	}
 	if req.Type == "" {
 		req.Type = "text"
 	}
@@ -838,6 +843,18 @@ func (s *Server) handleGetEntry(w http.ResponseWriter, r *http.Request, p *auth.
 			entryMap["shared_from"] = nil
 		}
 	}
+	if rawLinks, ok := entryMap["links"].([]any); ok {
+		filtered := make([]any, 0, len(rawLinks))
+		for _, item := range rawLinks {
+			if lm, ok := item.(map[string]any); ok {
+				if ref, _ := lm["ref"].(string); strings.HasPrefix(ref, "timestamp:") && !s.isRefCallerVisible(r.Context(), acc.ArchiveID, p, ref) {
+					continue
+				}
+			}
+			filtered = append(filtered, item)
+		}
+		entryMap["links"] = filtered
+	}
 
 	var st any = archive.EntryState{}
 	var pins any = []archive.WorldPin{}
@@ -906,6 +923,7 @@ type visibleEntryMeta struct {
 	CurrentRev  int
 	SHA256      string
 	ReadOnly    bool
+	AgentHidden bool
 	DeletedUTC  string
 	UnlockAtUTC string
 }
@@ -922,10 +940,10 @@ func (s *Server) loadVisibleEntryMode(ctx context.Context, archiveID, entryID st
 	nowStr := s.now().Format(time.RFC3339)
 	visCond, visArgs := visibleEntryAccessWhere("e", p, nowStr, "all", mode)
 	var meta visibleEntryMeta
-	var ro int
+	var ro, ah int
 	query := fmt.Sprintf(
 		`SELECT e.manifest_relpath, e.owner_user_id, e.visibility, e.current_revision, e.manifest_sha256,
-		        e.read_only, COALESCE(e.deleted_utc, ''), COALESCE(e.unlock_at_utc, '')
+		        e.read_only, e.hidden_from_agents, COALESCE(e.deleted_utc, ''), COALESCE(e.unlock_at_utc, '')
 		   FROM entries e
 		  WHERE e.archive_id = ? AND e.id = ? AND %s`,
 		visCond,
@@ -933,7 +951,7 @@ func (s *Server) loadVisibleEntryMode(ctx context.Context, archiveID, entryID st
 	args := append([]any{archiveID, entryID}, visArgs...)
 	err := s.db.QueryRowContext(ctx, query, args...).Scan(
 		&meta.Relpath, &meta.OwnerUID, &meta.Visibility, &meta.CurrentRev, &meta.SHA256,
-		&ro, &meta.DeletedUTC, &meta.UnlockAtUTC,
+		&ro, &ah, &meta.DeletedUTC, &meta.UnlockAtUTC,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return visibleEntryMeta{}, auth.ErrNotFound
@@ -942,6 +960,7 @@ func (s *Server) loadVisibleEntryMode(ctx context.Context, archiveID, entryID st
 		return visibleEntryMeta{}, err
 	}
 	meta.ReadOnly = ro == 1
+	meta.AgentHidden = ah == 1
 	return meta, nil
 }
 
@@ -957,6 +976,11 @@ func (s *Server) reviseEntryCore(
 	draftedBy *string,
 	deleteDraftID string,
 ) (archive.EntryManifest, error) {
+	if p.IsAgentKey() {
+		if _, has := rawFields["hidden_from_agents"]; has {
+			return archive.EntryManifest{}, errAgentHiddenByKey
+		}
+	}
 	meta, err := s.loadVisibleEntry(ctx, acc.ArchiveID, entryID, p, false)
 	if err != nil {
 		return archive.EntryManifest{}, err
@@ -1100,7 +1124,7 @@ func (s *Server) reviseEntryCore(
 		!archive.OthersCouldSee(afterVis, afterUnlock, afterDeleted, nowStr)
 	owner := meta.OwnerUID
 	if narrowed {
-		if err := archive.RecordRemovalTx(ctx, tx, entryID, acc.ArchiveID, &owner, meta.Visibility, "narrowed", false, nowStr); err != nil {
+		if err := archive.RecordRemovalTx(ctx, tx, entryID, acc.ArchiveID, &owner, meta.Visibility, "narrowed", false, wasAgentHidden, nowStr); err != nil {
 			return archive.EntryManifest{}, err
 		}
 	}
@@ -1108,7 +1132,7 @@ func (s *Server) reviseEntryCore(
 	// is enough when the write also narrowed it for everyone else.
 	if nowAgentHidden, _ := next.AgentHidden(); nowAgentHidden && !wasAgentHidden && !narrowed && afterDeleted == "" {
 		locked := !archive.OthersCouldSee(afterVis, afterUnlock, afterDeleted, nowStr)
-		if err := archive.RecordRemovalTx(ctx, tx, entryID, acc.ArchiveID, &owner, afterVis, "narrowed", locked, nowStr); err != nil {
+		if err := archive.RecordRemovalTx(ctx, tx, entryID, acc.ArchiveID, &owner, afterVis, "narrowed", locked, false, nowStr); err != nil {
 			return archive.EntryManifest{}, err
 		}
 	}
@@ -1234,7 +1258,7 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request, p *au
 		owner := meta.OwnerUID
 		wasLocked := (meta.Visibility == "family" || meta.Visibility == "public") &&
 			!archive.OthersCouldSee(meta.Visibility, meta.UnlockAtUTC, meta.DeletedUTC, nowStr)
-		if err := archive.RecordRemovalTx(r.Context(), tx, entryID, acc.ArchiveID, &owner, meta.Visibility, "hard_delete", wasLocked, nowStr); err != nil {
+		if err := archive.RecordRemovalTx(r.Context(), tx, entryID, acc.ArchiveID, &owner, meta.Visibility, "hard_delete", wasLocked, meta.AgentHidden, nowStr); err != nil {
 			s.writeError(w, err)
 			return
 		}
@@ -1312,14 +1336,14 @@ func (s *Server) handleRestoreEntry(w http.ResponseWriter, r *http.Request, p *a
 	entryID := r.PathValue("id")
 	defer s.locker.Lock(entryID)()
 	var meta visibleEntryMeta
-	var ro int
+	var ro, ah int
 	err = s.db.QueryRowContext(r.Context(),
 		`SELECT manifest_relpath, owner_user_id, visibility, current_revision, manifest_sha256,
-		        read_only, COALESCE(unlock_at_utc, '')
+		        read_only, hidden_from_agents, COALESCE(unlock_at_utc, '')
 		   FROM entries
 		  WHERE archive_id = ? AND id = ? AND deleted_utc IS NOT NULL`,
 		acc.ArchiveID, entryID,
-	).Scan(&meta.Relpath, &meta.OwnerUID, &meta.Visibility, &meta.CurrentRev, &meta.SHA256, &ro, &meta.UnlockAtUTC)
+	).Scan(&meta.Relpath, &meta.OwnerUID, &meta.Visibility, &meta.CurrentRev, &meta.SHA256, &ro, &ah, &meta.UnlockAtUTC)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.writeError(w, auth.ErrNotFound)
 		return
@@ -1328,7 +1352,12 @@ func (s *Server) handleRestoreEntry(w http.ResponseWriter, r *http.Request, p *a
 		s.writeError(w, err)
 		return
 	}
+	if p.IsAgentKey() && ah != 0 {
+		s.writeError(w, auth.ErrNotFound)
+		return
+	}
 	meta.ReadOnly = ro == 1
+	meta.AgentHidden = ah == 1
 
 	isOwner := meta.OwnerUID == p.UserID
 	if !p.AllowsVisibility(meta.Visibility) {
@@ -1556,15 +1585,16 @@ func (s *Server) handleShareEntry(w http.ResponseWriter, r *http.Request, p *aut
 	}
 
 	// Should-Fix: re-sharing revises the existing active shared copy rather than duplicating it.
-	var existingID, existingOwner, existingRel string
-	var existingRev, existingRO int
+	var existingID, existingOwner, existingRel, existingUnlock, existingDel string
+	var existingRev, existingRO, existingAgentHidden int
 	findErr := s.db.QueryRowContext(r.Context(),
-		`SELECT id, owner_user_id, manifest_relpath, current_revision, read_only
+		`SELECT id, owner_user_id, manifest_relpath, current_revision, read_only,
+		        COALESCE(unlock_at_utc, ''), COALESCE(deleted_utc, ''), hidden_from_agents
 		   FROM entries
 		  WHERE archive_id = ? AND shared_from_entry_id = ? AND visibility = ? AND deleted_utc IS NULL
 		  LIMIT 1`,
 		acc.ArchiveID, entryID, req.Visibility,
-	).Scan(&existingID, &existingOwner, &existingRel, &existingRev, &existingRO)
+	).Scan(&existingID, &existingOwner, &existingRel, &existingRev, &existingRO, &existingUnlock, &existingDel, &existingAgentHidden)
 
 	var destDir, resultSHA string
 	var copied archive.EntryManifest
@@ -1631,6 +1661,33 @@ func (s *Server) handleShareEntry(w http.ResponseWriter, r *http.Request, p *aut
 	if err := s.enqueueWorldPromoteForEntryInTx(r.Context(), tx, acc.ArchiveID, acc.Slug, copied, st, s.now().UTC()); err != nil {
 		s.writeError(w, err)
 		return
+	}
+	if !isNewSharedDir {
+		nowStr := s.now().UTC().Format(time.RFC3339)
+		var afterVis, afterUnlock, afterDeleted string
+		var afterAgentHidden int
+		if err := tx.QueryRowContext(r.Context(),
+			`SELECT visibility, COALESCE(unlock_at_utc, ''), COALESCE(deleted_utc, ''), hidden_from_agents FROM entries WHERE id = ?`,
+			existingID,
+		).Scan(&afterVis, &afterUnlock, &afterDeleted, &afterAgentHidden); err != nil {
+			s.writeError(w, err)
+			return
+		}
+		narrowed := archive.OthersCouldSee(req.Visibility, existingUnlock, existingDel, nowStr) &&
+			!archive.OthersCouldSee(afterVis, afterUnlock, afterDeleted, nowStr)
+		owner := existingOwner
+		if narrowed {
+			if err := archive.RecordRemovalTx(r.Context(), tx, existingID, acc.ArchiveID, &owner, req.Visibility, "narrowed", false, existingAgentHidden == 1, nowStr); err != nil {
+				s.writeError(w, err)
+				return
+			}
+		} else if afterAgentHidden == 1 && existingAgentHidden == 0 && afterDeleted == "" {
+			locked := !archive.OthersCouldSee(afterVis, afterUnlock, afterDeleted, nowStr)
+			if err := archive.RecordRemovalTx(r.Context(), tx, existingID, acc.ArchiveID, &owner, afterVis, "narrowed", locked, false, nowStr); err != nil {
+				s.writeError(w, err)
+				return
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		s.writeError(w, err)

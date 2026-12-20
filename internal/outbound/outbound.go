@@ -76,7 +76,7 @@ func mustParsePrefixes(list []string) []netip.Prefix {
 // IPAllowed checks SCHEMA.md §10.4 rule for user-supplied URLs: unmaps IPv4-in-IPv6 first,
 // requires a valid global unicast address not in any of the 24 blocked CIDRs.
 func IPAllowed(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
 	addr = addr.Unmap()
@@ -126,6 +126,12 @@ func compileAllowlist(entries []string) parsedAllowlist {
 			continue
 		}
 		if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
+			if ip, err := netip.ParseAddr(h); err == nil {
+				if ip.Zone() == "" {
+					al.ips[ip.Unmap()] = true
+				}
+				continue
+			}
 			s = h
 		}
 		al.hosts[strings.ToLower(strings.TrimSuffix(s, "."))] = true
@@ -134,6 +140,9 @@ func compileAllowlist(entries []string) parsedAllowlist {
 }
 
 func (al parsedAllowlist) allows(targetHost string, ip netip.Addr) bool {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
 	ip = ip.Unmap()
 	if IPAllowed(ip) {
 		return true

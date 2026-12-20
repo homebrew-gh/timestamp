@@ -102,6 +102,9 @@ func (s *Server) handleJobOTSUpgrade(ctx context.Context, j jobs.Job) error {
 	if err != nil {
 		return jobs.Transient(err)
 	}
+	if p.ManifestSHA256 != "" && curSHA != p.ManifestSHA256 {
+		return nil
+	}
 
 	archDir := filepath.Join(s.cfg.DataDir, "archives", archiveSlug)
 	entryManifestAbs, err := archive.SafeJoinInside(archDir, filepath.FromSlash(relpath))
@@ -113,6 +116,13 @@ func (s *Server) handleJobOTSUpgrade(ctx context.Context, j jobs.Job) error {
 	rawOTS, err := os.ReadFile(otsAbs)
 	if err != nil {
 		return jobs.Permanent(err)
+	}
+	parsedOTS, pErr := ots.Parse(rawOTS)
+	if pErr != nil {
+		return jobs.Permanent(pErr)
+	}
+	if hex.EncodeToString(parsedOTS.Digest[:]) != curSHA {
+		return jobs.Permanent(errors.New("ots proof digest does not match current manifest"))
 	}
 
 	upgraded, block, changed, err := ots.Upgrade(ctx, s.OutboundClient(false), rawOTS)
@@ -234,7 +244,7 @@ func (s *Server) commitOTSState(
 		_, _ = tx.ExecContext(ctx,
 			`INSERT INTO jobs (id, kind, dedupe_key, payload_json, status, attempts, max_attempts, run_after_utc, created_utc)
 			 VALUES (?, 'ots_upgrade', ?, ?, 'queued', 0, 10, ?, ?) ON CONFLICT DO NOTHING`,
-			uuid.NewString(), "ots_upgrade:"+entryID, fmt.Sprintf(`{"entry_id":%q}`, entryID), nowStr, nowStr,
+			uuid.NewString(), "ots_upgrade:"+entryID+":"+expectedSHA, fmt.Sprintf(`{"entry_id":%q,"manifest_sha256":%q}`, entryID, expectedSHA), nowStr, nowStr,
 		)
 	}
 	if err := s.worker.FinishFencedDoneTx(ctx, tx, jobID); err != nil {

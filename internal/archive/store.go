@@ -306,11 +306,14 @@ func reviseEntryWithBaseRaw(entryDir string, baseRawOverride map[string]any, nex
 		}
 	}
 
-	// Step 3: Rename temporary file over entry.json.
+	// Step 3: Rename temporary file over entry.json, then drop superseded root proof.
 	if err := os.Rename(tmpPath, curPath); err != nil {
 		return "", fmt.Errorf("rename new entry.json: %w", err)
 	}
 	cleanupTmp = false
+	if err := os.Remove(otsPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("remove superseded entry.json.ots: %w", err)
+	}
 	syncDir(entryDir)
 
 	// Step 4: Update derived entry.state.json.
@@ -322,7 +325,7 @@ func reviseEntryWithBaseRaw(entryDir string, baseRawOverride map[string]any, nex
 		_ = DecodeJSONUseNumber(rawSt, &st)
 	}
 	normalizeEntryState(&st, next.ID, next.Revision.Version, nextSHA)
-	st.OTS.Status = "pending"
+	st.OTS.Status = "none"
 	st.OTS.ProofRelpath = nil
 	st.OTS.BTCBlock = nil
 	st.OTS.VerifiedUTC = nil
@@ -818,7 +821,7 @@ func ReviseSharedCopy(srcDir, sharedDir string, expectedSharedRev int, opts Shar
 	}
 	dstState.Media = newDestMediaState
 	normalizeEntryState(&dstState, next.ID, expectedSharedRev+1, newSHA)
-	dstState.OTS.Status = "pending"
+	dstState.OTS.Status = "none"
 	dstState.OTS.ProofRelpath = nil
 	dstState.OTS.BTCBlock = nil
 	dstState.OTS.VerifiedUTC = nil

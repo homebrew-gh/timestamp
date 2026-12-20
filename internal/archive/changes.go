@@ -42,7 +42,7 @@ func OthersCouldSee(visibility, unlockAtUTC, deletedUTC, nowUTC string) bool {
 }
 
 // RecordRemovalTx writes one entry_removals row with a fresh change number.
-func RecordRemovalTx(ctx context.Context, tx *sql.Tx, entryID, archiveID string, ownerUID *string, wasVisibility, reason string, wasLocked bool, removedUTC string) error {
+func RecordRemovalTx(ctx context.Context, tx *sql.Tx, entryID, archiveID string, ownerUID *string, wasVisibility, reason string, wasLocked, wasAgentHidden bool, removedUTC string) error {
 	seq, err := db.NextChangeSeq(ctx, tx)
 	if err != nil {
 		return err
@@ -51,9 +51,13 @@ func RecordRemovalTx(ctx context.Context, tx *sql.Tx, entryID, archiveID string,
 	if wasLocked {
 		locked = 1
 	}
+	agentHidden := 0
+	if wasAgentHidden {
+		agentHidden = 1
+	}
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO entry_removals (change_seq, entry_id, archive_id, owner_user_id, was_visibility, reason, removed_utc, was_locked)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		seq, entryID, archiveID, ownerUID, wasVisibility, reason, removedUTC, locked)
+		`INSERT INTO entry_removals (change_seq, entry_id, archive_id, owner_user_id, was_visibility, reason, removed_utc, was_locked, was_agent_hidden)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		seq, entryID, archiveID, ownerUID, wasVisibility, reason, removedUTC, locked, agentHidden)
 	return err
 }

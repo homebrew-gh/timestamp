@@ -109,8 +109,8 @@ func RequeueMissingJobs(ctx context.Context, sqlDB *sql.DB, isReindex, otsEnable
 			case "pending":
 				addSpec(jobSpec{
 					kind:      "ots_upgrade",
-					dedupeKey: "ots_upgrade:" + entryID,
-					payload:   map[string]any{"entry_id": entryID},
+					dedupeKey: "ots_upgrade:" + entryID + ":" + manifestSHA,
+					payload:   map[string]any{"entry_id": entryID, "manifest_sha256": manifestSHA},
 				})
 			}
 		}
@@ -197,8 +197,8 @@ func EnqueueEntryJobsInTx(ctx context.Context, tx *sql.Tx, m EntryManifest, st E
 		} else if otsStatus == "pending" {
 			specs = append(specs, jobSpec{
 				kind:      "ots_upgrade",
-				dedupeKey: "ots_upgrade:" + m.ID,
-				payload:   map[string]any{"entry_id": m.ID},
+				dedupeKey: "ots_upgrade:" + m.ID + ":" + manifestSHA,
+				payload:   map[string]any{"entry_id": m.ID, "manifest_sha256": manifestSHA},
 			})
 		}
 	}

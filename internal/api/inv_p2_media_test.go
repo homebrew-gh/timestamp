@@ -574,3 +574,103 @@ func TestInvP2MediaEncryptedOriginalOnly(t *testing.T) {
 		t.Errorf("[RULE-23] encrypted-media sweep ran %d cells, its tables list %d", ran, want)
 	}
 }
+
+// TestInvP2MediaCrossArchiveTokenBypass: a token restricted to one archive
+// must receive byte-identical 404 for media belonging to another archive that
+// the same user belongs to (SCHEMA §10.6, INVARIANTS rules 8, 27).
+func TestInvP2MediaCrossArchiveTokenBypass(t *testing.T) {
+	e := invP2MediaSetup(t)
+	var famArchID, otherArchID string
+	if err := e.r.db.QueryRow(`SELECT id FROM archives WHERE slug = 'family'`).Scan(&famArchID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.r.db.QueryRow(`SELECT id FROM archives WHERE slug = 'otherarch'`).Scan(&otherArchID); err != nil {
+		t.Fatal(err)
+	}
+	code, res := e.r.doRoot(e.r.tok, "POST", "/api/v1/archives/otherarch/entries", invStoreEntry(map[string]any{"type": "video", "visibility": "family", "title": "other media"}))
+	e.r.mustOK("create entry in otherarch", code, res, 201)
+	entryID := res["id"].(string)
+	var relpath string
+	if err := e.r.db.QueryRow(`SELECT manifest_relpath FROM entries WHERE id = ?`, entryID).Scan(&relpath); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(filepath.Join(e.r.dataDir, "archives", "otherarch", filepath.FromSlash(relpath)))
+	it := &invP2MediaItem{
+		name:    "otherarch family video",
+		entryID: entryID,
+		mediaID: "0195a8b3-9000-7000-8000-000000000955",
+		ext:     "mp4",
+		mime:    "video/mp4",
+		data:    invP2MediaMP4(41),
+		derived: invP2MediaDerived(t, 42),
+	}
+	mdir := filepath.Join(dir, "media", it.mediaID)
+	if err := os.MkdirAll(mdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orig := "media/" + it.mediaID + "/original." + it.ext
+	if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(orig)), it.data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	invStoreEditJSON(t, filepath.Join(dir, "entry.json"), func(m map[string]any) {
+		m["media"] = []any{map[string]any{
+			"id": it.mediaID, "role": "primary", "origin": "local", "external_ref": nil,
+			"original_relpath": orig, "mime": it.mime, "bytes": len(it.data), "sha256": invP2UpSHA(it.data),
+			"duration_sec": nil, "width": nil, "height": nil, "capture_note": nil,
+		}}
+	})
+	rel := func(route string) any {
+		p := "media/" + it.mediaID + "/" + invP2MediaDerivedFiles[route]
+		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(p)), it.derived[route], 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	invStoreEditJSON(t, filepath.Join(dir, "entry.state.json"), func(st map[string]any) {
+		st["media"] = map[string]any{
+			it.mediaID: map[string]any{
+				"proxy_relpath":      rel("/proxy"),
+				"thumb_400_relpath":  rel("/thumb"),
+				"thumb_1080_relpath": rel("/thumb?w=1080"),
+				"transcript": map[string]any{
+					"status":        "ready",
+					"model":         "test",
+					"text":          "hello",
+					"words_relpath": rel("/words.json"),
+					"vtt_relpath":   rel("/captions.vtt"),
+				},
+			},
+		}
+	})
+	e.restartAndGuard(it)
+
+	mint := func(archID, label string) string {
+		t.Helper()
+		c, m := e.r.doRoot(e.r.tok, "POST", "/api/v1/auth/tokens", map[string]any{
+			"kind":                 "api",
+			"label":                label,
+			"scopes":               []string{"read"},
+			"archive_ids":          []string{archID},
+			"allowed_visibilities": []string{"family", "public", "private"},
+		})
+		e.r.mustOK("mint token "+label, c, m, 201)
+		return m["token"].(string)
+	}
+	famTok := mint(famArchID, "family-only")
+	otherTok := mint(otherArchID, "other-only")
+
+	for _, route := range []string{"/original", "/proxy", "/thumb", "/thumb?w=1080", "/words.json", "/captions.vtt"} {
+		okRes := e.get(otherTok, it.mediaID, route, nil)
+		if okRes.code != 200 {
+			t.Fatalf("[RULE-23] token scoped to otherarch GET %s -> %s, want 200", route, okRes)
+		}
+		got := e.get(famTok, it.mediaID, route, nil)
+		missing := e.get(famTok, invP2MediaMissingID, route, nil)
+		if !invP2UpIsNotFound(missing) {
+			t.Fatalf("[RULE-8] missing media GET %s -> %s, want 404 not found", route, missing)
+		}
+		if ok, diff := invP2UpSame(got, missing); !ok {
+			t.Errorf("[RULE-27][§10.6] family-only token GET %s of otherarch media leaked: %s", route, diff)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"bytes"
+	"errors"
 	"net/netip"
 	"testing"
 )
@@ -56,5 +57,40 @@ func TestReadBodyLimited(t *testing.T) {
 	cl := NewClient(Policy{UserSupplied: true})
 	if _, err := cl.Get("file:///etc/passwd"); err == nil {
 		t.Fatalf("expected file scheme to be refused")
+	}
+}
+
+func TestIPAllowedRejectsIPv6ZonesAndAllowlistIPPort(t *testing.T) {
+	zoned := []string{
+		"fd00::1%eth0",
+		"fe80::1%eth0",
+		"::1%lo",
+		"::%lo",
+		"64:ff9b::127.0.0.1%eth0",
+		"2001:db8::1%eth0",
+		"2002:7f00:0001::%eth0",
+		"2001::1%eth0",
+	}
+	for _, s := range zoned {
+		addr := netip.MustParseAddr(s)
+		if IPAllowed(addr) {
+			t.Errorf("IPAllowed(%s) = true, want false (zoned IPv6 bypass)", s)
+		}
+	}
+
+	cl := NewClient(Policy{UserSupplied: true})
+	if _, err := cl.Get("http://[fd00::1%25eth0]:8080/"); !errors.Is(err, ErrAddressBlocked) {
+		t.Errorf("user client GET zoned IPv6 = %v, want ErrAddressBlocked", err)
+	}
+
+	al := compileAllowlist([]string{"127.0.0.1:8080", "[::1]:8080"})
+	if !al.allows("127.0.0.1", netip.MustParseAddr("127.0.0.1")) {
+		t.Errorf("compileAllowlist did not allow 127.0.0.1 from 127.0.0.1:8080")
+	}
+	if !al.allows("::1", netip.MustParseAddr("::1")) {
+		t.Errorf("compileAllowlist did not allow ::1 from [::1]:8080")
+	}
+	if al.allows("fd00::1%eth0", netip.MustParseAddr("fd00::1%eth0")) {
+		t.Errorf("compileAllowlist allowed zoned IPv6 address")
 	}
 }

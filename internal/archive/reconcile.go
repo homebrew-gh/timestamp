@@ -854,15 +854,15 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 	normalizeEntryState(&st, m.ID, m.Revision.Version, mSHA)
 
 	var dbVis, dbRel, dbSHA, dbType, dbOTS, dbEncMode string
-	var dbDel, dbExt, dbVerUTC sql.NullString
+	var dbDel, dbExt, dbVerUTC, dbBodyFmt sql.NullString
 	var dbBTC sql.NullInt64
-	var dbRev, dbRO int
+	var dbRev, dbRO, dbAgentHidden int
 	var exists bool
 	err := sqlDB.QueryRowContext(ctx,
-		`SELECT visibility, manifest_relpath, manifest_sha256, current_revision, deleted_utc, entry_type, ots_status, ots_btc_block, ots_verified_utc, read_only, external_id, encryption_mode
+		`SELECT visibility, manifest_relpath, manifest_sha256, current_revision, deleted_utc, entry_type, ots_status, ots_btc_block, ots_verified_utc, read_only, external_id, encryption_mode, hidden_from_agents, body_format
 		   FROM entries WHERE id = ?`,
 		m.ID,
-	).Scan(&dbVis, &dbRel, &dbSHA, &dbRev, &dbDel, &dbType, &dbOTS, &dbBTC, &dbVerUTC, &dbRO, &dbExt, &dbEncMode)
+	).Scan(&dbVis, &dbRel, &dbSHA, &dbRev, &dbDel, &dbType, &dbOTS, &dbBTC, &dbVerUTC, &dbRO, &dbExt, &dbEncMode, &dbAgentHidden, &dbBodyFmt)
 	if err == nil {
 		exists = true
 		diskOTS := st.OTS.Status
@@ -871,6 +871,12 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 		}
 		otsExtraMatch := nullInt64PtrMatch(dbBTC, st.OTS.BTCBlock) && nullStrPtrMatch(dbVerUTC, st.OTS.VerifiedUTC)
 		wantRO := boolToInt(parsed.ReadOnly)
+		wantAgentHidden, _ := m.AgentHidden()
+		wantBodyFmt := ""
+		if m.BodyFormat != nil && *m.BodyFormat == "html" {
+			wantBodyFmt = "html"
+		}
+		bodyFmtMatches := (wantBodyFmt == "" && !dbBodyFmt.Valid) || (wantBodyFmt != "" && dbBodyFmt.Valid && dbBodyFmt.String == wantBodyFmt)
 		wantExtStr := ""
 		wantExtValid := opts.wantExternalID != nil
 		if wantExtValid {
@@ -882,6 +888,7 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 			wantEncMode = m.Encryption.Mode
 		}
 		if !opts.forceResync && extMatches && dbEncMode == wantEncMode &&
+			dbAgentHidden == boolToInt(wantAgentHidden) && bodyFmtMatches &&
 			dbVis == parsed.EffectiveVisibility && dbRO == wantRO && dbRel == relManifest && dbSHA == mSHA && dbRev == m.Revision.Version &&
 			dbType == m.Type && dbDel.String == deref(st.DeletedUTC) && dbDel.Valid == (st.DeletedUTC != nil) && dbOTS == diskOTS && otsExtraMatch {
 			var dbEnts, dbLinks, dbMeds, dbRevs int
@@ -1110,16 +1117,24 @@ func reconcileOneEntry(ctx context.Context, dataDir, archDir, archiveID, entryDi
 		return err
 	}
 
-	// Narrowed on disk (SCHEMA §12.2): visible to others before and not after.
+	// Narrowed on disk (SCHEMA §12.2, §12.5): visible to others or agents before and not after.
 	if exists {
 		nowStr := time.Now().UTC().Format(time.RFC3339)
 		var afterVis, afterUnlock, afterDeleted string
-		if err := tx.QueryRowContext(ctx, `SELECT visibility, COALESCE(unlock_at_utc, ''), COALESCE(deleted_utc, '') FROM entries WHERE id = ?`, m.ID).Scan(&afterVis, &afterUnlock, &afterDeleted); err != nil {
+		var afterAgentHidden int
+		if err := tx.QueryRowContext(ctx, `SELECT visibility, COALESCE(unlock_at_utc, ''), COALESCE(deleted_utc, ''), hidden_from_agents FROM entries WHERE id = ?`, m.ID).Scan(&afterVis, &afterUnlock, &afterDeleted, &afterAgentHidden); err != nil {
 			return err
 		}
-		if OthersCouldSee(dbVis, beforeUnlock, beforeDeleted, nowStr) && !OthersCouldSee(afterVis, afterUnlock, afterDeleted, nowStr) {
-			owner := ownerUID
-			if err := RecordRemovalTx(ctx, tx, m.ID, archiveID, &owner, dbVis, "narrowed", false, nowStr); err != nil {
+		owner := ownerUID
+		narrowed := OthersCouldSee(dbVis, beforeUnlock, beforeDeleted, nowStr) && !OthersCouldSee(afterVis, afterUnlock, afterDeleted, nowStr)
+		if narrowed {
+			if err := RecordRemovalTx(ctx, tx, m.ID, archiveID, &owner, dbVis, "narrowed", false, dbAgentHidden == 1, nowStr); err != nil {
+				return err
+			}
+			rep.NarrowedRemovalsCreated++
+		} else if afterAgentHidden == 1 && dbAgentHidden == 0 && afterDeleted == "" {
+			locked := !OthersCouldSee(afterVis, afterUnlock, afterDeleted, nowStr)
+			if err := RecordRemovalTx(ctx, tx, m.ID, archiveID, &owner, afterVis, "narrowed", locked, false, nowStr); err != nil {
 				return err
 			}
 			rep.NarrowedRemovalsCreated++
@@ -1139,13 +1154,17 @@ func reconcileFailClosedSafeguard(ctx context.Context, archiveID string, parsed 
 		defer locker.Lock(m.ID)()
 	}
 	var dbVis string
-	var dbRO int
+	var dbRO, dbAgentHidden, dbCleared int
 	var dbOwner string
 	var dbUnlock, dbDeleted string
-	if err := sqlDB.QueryRowContext(ctx, `SELECT visibility, read_only, COALESCE(owner_user_id, ''), COALESCE(unlock_at_utc, ''), COALESCE(deleted_utc, '') FROM entries WHERE id = ?`, m.ID).Scan(&dbVis, &dbRO, &dbOwner, &dbUnlock, &dbDeleted); err != nil {
+	if err := sqlDB.QueryRowContext(ctx, `SELECT visibility, read_only, hidden_from_agents, CASE WHEN title IS NULL AND body IS NULL THEN 1 ELSE 0 END, COALESCE(owner_user_id, ''), COALESCE(unlock_at_utc, ''), COALESCE(deleted_utc, '') FROM entries WHERE id = ?`, m.ID).Scan(&dbVis, &dbRO, &dbAgentHidden, &dbCleared, &dbOwner, &dbUnlock, &dbDeleted); err != nil {
 		return
 	}
-	if !parsed.AccessFailClosed && !parsed.ReadOnly && dbVis == parsed.EffectiveVisibility {
+	wantAgentHidden, _ := m.AgentHidden()
+	if !parsed.AccessFailClosed && !parsed.ReadOnly && dbVis == parsed.EffectiveVisibility && !(wantAgentHidden && dbAgentHidden == 0) {
+		return
+	}
+	if dbVis == parsed.EffectiveVisibility && dbRO == 1 && (!wantAgentHidden || dbAgentHidden == 1) && (!parsed.AccessFailClosed || dbCleared == 1) {
 		return
 	}
 	tx, err := sqlDB.BeginTx(ctx, nil)
@@ -1153,7 +1172,7 @@ func reconcileFailClosedSafeguard(ctx context.Context, archiveID string, parsed 
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, _ = tx.ExecContext(ctx, `UPDATE entries SET visibility = ?, read_only = 1 WHERE id = ?`, parsed.EffectiveVisibility, m.ID)
+	_, _ = tx.ExecContext(ctx, `UPDATE entries SET visibility = ?, read_only = 1, hidden_from_agents = CASE WHEN ? = 1 THEN 1 ELSE hidden_from_agents END WHERE id = ?`, parsed.EffectiveVisibility, boolToInt(wantAgentHidden), m.ID)
 	if parsed.AccessFailClosed {
 		_, _ = tx.ExecContext(ctx, `UPDATE entries SET title = NULL, body = NULL, caption = NULL, location_label = NULL, location_lat = NULL, location_lon = NULL WHERE id = ?`, m.ID)
 		_, _ = tx.ExecContext(ctx, `DELETE FROM entries_fts WHERE entry_id = ?`, m.ID)
@@ -1165,12 +1184,17 @@ func reconcileFailClosedSafeguard(ctx context.Context, archiveID string, parsed 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	before := dbDeleted == "" && OthersCouldSee(dbVis, dbUnlock, "", nowStr)
 	after := !isDeleted && OthersCouldSee(parsed.EffectiveVisibility, dbUnlock, "", nowStr)
+	var ownerPtr *string
+	if dbOwner != "" {
+		ownerPtr = &dbOwner
+	}
 	if before && !after {
-		var ownerPtr *string
-		if dbOwner != "" {
-			ownerPtr = &dbOwner
+		if err := RecordRemovalTx(ctx, tx, m.ID, archiveID, ownerPtr, dbVis, "narrowed", false, dbAgentHidden == 1, nowStr); err != nil {
+			return
 		}
-		if err := RecordRemovalTx(ctx, tx, m.ID, archiveID, ownerPtr, dbVis, "narrowed", false, nowStr); err != nil {
+	} else if wantAgentHidden && dbAgentHidden == 0 && !isDeleted && dbDeleted == "" {
+		locked := !OthersCouldSee(parsed.EffectiveVisibility, dbUnlock, "", nowStr)
+		if err := RecordRemovalTx(ctx, tx, m.ID, archiveID, ownerPtr, parsed.EffectiveVisibility, "narrowed", locked, false, nowStr); err != nil {
 			return
 		}
 	}

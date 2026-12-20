@@ -8,8 +8,11 @@ package api
 // worker runs it, and the results are read back through the API and from disk.
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -456,5 +459,148 @@ func TestInvP2OTSReferenceClientReadsProof(t *testing.T) {
 	anchored := info("anchored")
 	if !strings.Contains(anchored, "BitcoinBlockHeaderAttestation(850123)") {
 		t.Errorf("[E3] reference client doesn't see the Bitcoin attestation after upgrade:\n%s", anchored)
+	}
+}
+
+// TestInvP2OTSRevisionReSealsCleanly verifies that revising a stamped or
+// unstamped entry archives any prior entry.json.ots into revisions/, removes
+// the stale root proof, resets ots_status to "none" so a fresh ots_stamp runs
+// for the new manifest SHA, rejects mismatched proofs in ots_upgrade, and
+// restores entry.json.ots on DB failure rollback.
+func TestInvP2OTSRevisionReSealsCleanly(t *testing.T) {
+	cal := invP2NewCalendar(t)
+	r := invStoreNewRig(t)
+	clk := invP2UseClock(r, time.Now().UTC().Truncate(time.Second))
+	r.srv.cfg.OTSEnabled = true
+	r.srv.cfg.OTSCalendars = []string{cal.srv.URL}
+	r.srv.AllowOutboundHostForTest("127.0.0.1")
+
+	// 1. Stamp and verify v1.
+	id := r.mustCreate(map[string]any{"visibility": "family", "title": "v1"})
+	invP2Run(t, r, "stamp v1")
+	cal.anchored.Store(true)
+	clk.add(time.Hour)
+	invP2Run(t, r, "upgrade v1")
+	if st, block := invP2EntryOTS(t, r, id); st != "verified" || block != 850123 {
+		t.Fatalf("setup: v1 ots_status=%q block=%d, want verified 850123", st, block)
+	}
+	var v1SHA string
+	if err := r.db.QueryRow(`SELECT manifest_sha256 FROM entries WHERE id = ?`, id).Scan(&v1SHA); err != nil {
+		t.Fatal(err)
+	}
+	v1ProofBytes, err := os.ReadFile(filepath.Join(r.entryDir(id), "entry.json.ots"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. DB-failure rollback of a revision must restore v1's entry.json.ots byte-for-byte.
+	r.db.Exec(`CREATE TEMP TRIGGER fail_rev_idx BEFORE UPDATE ON entries BEGIN SELECT RAISE(ABORT, 'injected'); END`)
+	code, _ := r.do("PATCH", "/entries/"+id, map[string]any{"expected_revision": 1, "title": "rolled back"})
+	if code < 400 {
+		t.Fatalf("setup: expected injected DB failure, got %d", code)
+	}
+	r.db.Exec(`DROP TRIGGER fail_rev_idx`)
+	afterRollbackOTS, err := os.ReadFile(filepath.Join(r.entryDir(id), "entry.json.ots"))
+	if err != nil || !bytes.Equal(afterRollbackOTS, v1ProofBytes) {
+		t.Fatalf("[RULE-3] failed revision did not restore entry.json.ots byte-for-byte (err=%v)", err)
+	}
+
+	// 3. Revise v1 -> v2.
+	code, res := r.do("PATCH", "/entries/"+id, map[string]any{"expected_revision": 1, "title": "v2"})
+	r.mustOK("revise to v2", code, res, 200)
+
+	var v2SHA string
+	if err := r.db.QueryRow(`SELECT manifest_sha256 FROM entries WHERE id = ?`, id).Scan(&v2SHA); err != nil {
+		t.Fatal(err)
+	}
+	if v2SHA == v1SHA {
+		t.Fatal("setup: v2 SHA equals v1 SHA")
+	}
+	if _, err := os.Stat(filepath.Join(r.entryDir(id), "entry.json.ots")); !os.IsNotExist(err) {
+		t.Errorf("stale root entry.json.ots remained after revision (err=%v)", err)
+	}
+	revEnts, err := os.ReadDir(filepath.Join(r.entryDir(id), "revisions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasV1RevOTS := false
+	for _, de := range revEnts {
+		if strings.HasPrefix(de.Name(), "v1_") && strings.HasSuffix(de.Name(), ".json.ots") {
+			hasV1RevOTS = true
+		}
+	}
+	if !hasV1RevOTS {
+		t.Errorf("revisions/ missing archived v1_*.json.ots")
+	}
+	if st, block := invP2EntryOTS(t, r, id); st != "none" || block != 0 {
+		t.Errorf("after revision: ots_status=%q block=%d, want none 0", st, block)
+	}
+	var v2RevProof sql.NullString
+	if err := r.db.QueryRow(`SELECT ots_proof_relpath FROM entry_revisions WHERE entry_id = ? AND version = 2`, id).Scan(&v2RevProof); err != nil {
+		t.Fatal(err)
+	}
+	if v2RevProof.Valid {
+		t.Errorf("v2 entry_revisions.ots_proof_relpath = %q, want NULL before v2 is stamped", v2RevProof.String)
+	}
+
+	// 4. Stamp and upgrade v2: resulting proof digest MUST match v2SHA, not v1SHA.
+	invP2Run(t, r, "stamp v2")
+	clk.add(time.Hour)
+	invP2Run(t, r, "upgrade v2")
+	if st, block := invP2EntryOTS(t, r, id); st != "verified" || block != 850123 {
+		t.Errorf("v2 after stamp+upgrade: ots_status=%q block=%d, want verified 850123", st, block)
+	}
+	v2Raw, err := os.ReadFile(filepath.Join(r.entryDir(id), "entry.json.ots"))
+	if err != nil {
+		t.Fatalf("read v2 entry.json.ots: %v", err)
+	}
+	v2Parsed, err := ots.Parse(v2Raw)
+	if err != nil {
+		t.Fatalf("parse v2 entry.json.ots: %v", err)
+	}
+	if gotDig := fmt.Sprintf("%x", v2Parsed.Digest); gotDig != v2SHA {
+		t.Errorf("v2 entry.json.ots digest = %s, want v2 manifest sha %s (v1 was %s)", gotDig, v2SHA, v1SHA)
+	}
+
+	// 5. Revising an unstamped entry resets cleanly to "none" and stamps v2 without ENOENT.
+	cal.anchored.Store(false)
+	id2 := r.mustCreate(map[string]any{"visibility": "family", "title": "unstamped v1"})
+	code, res = r.do("PATCH", "/entries/"+id2, map[string]any{"expected_revision": 1, "title": "unstamped v2"})
+	r.mustOK("revise unstamped entry", code, res, 200)
+	if st, _ := invP2EntryOTS(t, r, id2); st != "none" {
+		t.Errorf("unstamped revised entry ots_status = %q, want none", st)
+	}
+	invP2Run(t, r, "stamp unstamped v2")
+	if st, _ := invP2EntryOTS(t, r, id2); st != "pending" {
+		t.Errorf("unstamped v2 after stamp: ots_status = %q, want pending", st)
+	}
+
+	// 6. Digest mismatch protection in ots_upgrade: plant v1 proof onto a pending entry with a different SHA.
+	id3 := r.mustCreate(map[string]any{"visibility": "family", "title": "mismatch"})
+	invP2Run(t, r, "stamp id3")
+	if err := os.WriteFile(filepath.Join(r.entryDir(id3), "entry.json.ots"), v1ProofBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.db.Exec(`DELETE FROM jobs WHERE kind = 'ots_upgrade' AND dedupe_key LIKE ?`, "ots_upgrade:"+id3+"%"); err != nil {
+		t.Fatal(err)
+	}
+	nowStr := clk.now().Format(time.RFC3339)
+	if _, err := r.db.Exec(
+		`INSERT INTO jobs (id, kind, dedupe_key, payload_json, status, attempts, max_attempts, run_after_utc, created_utc)
+		 VALUES (?, 'ots_upgrade', ?, ?, 'queued', 0, 5, ?, ?)`,
+		"mismatch-upgrade-job", "ots_upgrade:"+id3+":mismatch", fmt.Sprintf(`{"entry_id":%q}`, id3), nowStr, nowStr,
+	); err != nil {
+		t.Fatal(err)
+	}
+	invP2Run(t, r, "upgrade mismatched proof")
+	var jobStatus, jobErr string
+	if err := r.db.QueryRow(`SELECT status, COALESCE(last_error, '') FROM jobs WHERE id = 'mismatch-upgrade-job'`).Scan(&jobStatus, &jobErr); err != nil {
+		t.Fatal(err)
+	}
+	if jobStatus != "failed" || !strings.Contains(jobErr, "digest") {
+		t.Errorf("mismatched proof ots_upgrade: status=%q err=%q, want failed mentioning digest", jobStatus, jobErr)
+	}
+	if st, _ := invP2EntryOTS(t, r, id3); st != "pending" {
+		t.Errorf("mismatched proof wrongly changed ots_status to %q, want pending", st)
 	}
 }
