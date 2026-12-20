@@ -202,6 +202,15 @@ func runServe(args []string) int {
 	if txModel == "" {
 		txModel = config.DefaultTranscribeModel
 	}
+	smtpPort := 0
+	if rawPort := strings.TrimSpace(os.Getenv("SMTP_PORT")); rawPort != "" {
+		if p, err := strconv.Atoi(rawPort); err == nil && p > 0 && p <= 65535 {
+			smtpPort = p
+		} else {
+			fmt.Fprintf(os.Stderr, "invalid SMTP_PORT %q: want 1-65535\n", rawPort)
+			return 1
+		}
+	}
 	cfg := config.Config{
 		DataDir:                  absData,
 		Timezone:                 homeZone,
@@ -216,6 +225,11 @@ func runServe(args []string) int {
 		OTSEnabled:               *otsEnabled,
 		OTSCalendars:             otsCalendars,
 		OutboundAllowedHosts:     splitCSVList(*allowedHostsCSV),
+		SMTPHost:                 strings.TrimSpace(os.Getenv("SMTP_HOST")),
+		SMTPPort:                 smtpPort,
+		SMTPUser:                 os.Getenv("SMTP_USER"),
+		SMTPPass:                 os.Getenv("SMTP_PASS"),
+		SMTPFrom:                 strings.TrimSpace(os.Getenv("SMTP_FROM")),
 		EmbedURL:                 strings.TrimSpace(*embedURL),
 		EmbedModel:               strings.TrimSpace(*embedModel),
 		EmbedQueryPrefix:         queryPrefixPtr,
@@ -309,6 +323,10 @@ func runServe(args []string) int {
 }
 
 func runBootstrap(args []string) int {
+	reordered := reorderFlagsFirst(args, map[string]bool{
+		"data": true, "username": true, "display-name": true, "email": true,
+		"password": true, "npub": true, "archive": true,
+	})
 	fs := flag.NewFlagSet("bootstrap", flag.ExitOnError)
 	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
 	username := fs.String("username", "", "admin username")
@@ -317,7 +335,13 @@ func runBootstrap(args []string) int {
 	password := fs.String("password", "", "admin password")
 	npub := fs.String("npub", "", "admin Nostr npub or hex pubkey")
 	archSlug := fs.String("archive", "family", "initial archive slug to create (empty to skip)")
-	_ = fs.Parse(args)
+	_ = fs.Parse(reordered)
+
+	slug := strings.TrimSpace(*archSlug)
+	if slug != "" && (strings.ContainsAny(slug, `/\`) || slug == "." || slug == ".." || strings.Contains(slug, "..")) {
+		fmt.Fprintf(os.Stderr, "invalid archive slug %q\n", slug)
+		return 1
+	}
 
 	absData, err := config.ResolveDataDir(*dataDir)
 	if err != nil {
@@ -333,6 +357,13 @@ func runBootstrap(args []string) int {
 		fmt.Fprintf(os.Stderr, "filesystem check failed: %v\n", err)
 		return 1
 	}
+	dataLock, err := archive.AcquireDataDirLock(cfg.DataDir, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lock error: %v\n", err)
+		return 1
+	}
+	defer dataLock.Release()
+
 	sqlDB, err := db.Open(cfg.DBPath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "db error: %v\n", err)
@@ -350,26 +381,64 @@ func runBootstrap(args []string) int {
 		fmt.Fprintf(os.Stderr, "bootstrap error: %v\n", err)
 		return 1
 	}
-	if *archSlug != "" {
-		id, _ := uuid.NewV7()
+	if slug != "" {
+		archPath, err := archive.SafeJoinInside(cfg.ArchivesDir(), slug)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid archive slug %q: %v\n", slug, err)
+			return 1
+		}
+		if _, statErr := os.Stat(archPath); statErr == nil {
+			fmt.Fprintf(os.Stderr, "archive directory %q already exists\n", archPath)
+			return 1
+		}
+		id, err := uuid.NewV7()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "uuid error: %v\n", err)
+			return 1
+		}
 		nowStr := time.Now().UTC().Format(time.RFC3339)
-		_, _ = sqlDB.Exec(
-			`INSERT INTO archives (id, slug, title, kind, disk_dir, world_context_enabled, created_utc) VALUES (?, ?, ?, 'family', ?, 1, ?)`,
-			id.String(), *archSlug, *archSlug, filepath.ToSlash(filepath.Join("archives", *archSlug)), nowStr,
-		)
-		_, _ = sqlDB.Exec(
-			`INSERT INTO archive_members (archive_id, user_id, role) VALUES (?, ?, 'owner')`,
-			id.String(), sess.User.ID,
-		)
-		_, _ = archive.InitArchive(cfg.DataDir, archive.ArchiveManifest{
+		createdDir, err := archive.InitArchive(cfg.DataDir, archive.ArchiveManifest{
 			ID:                  id.String(),
-			Slug:                *archSlug,
-			Title:               *archSlug,
+			Slug:                slug,
+			Title:               slug,
 			Kind:                "family",
 			WorldContextEnabled: true,
 			CreatedUTC:          nowStr,
 			Members:             []archive.ArchiveMember{{Username: sess.User.Username, Role: "owner"}},
 		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "init archive error: %v\n", err)
+			return 1
+		}
+		tx, err := sqlDB.BeginTx(context.Background(), nil)
+		if err != nil {
+			_ = os.RemoveAll(createdDir)
+			fmt.Fprintf(os.Stderr, "db error: %v\n", err)
+			return 1
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO archives (id, slug, title, kind, disk_dir, world_context_enabled, created_utc) VALUES (?, ?, ?, 'family', ?, 1, ?)`,
+			id.String(), slug, slug, filepath.ToSlash(filepath.Join("archives", slug)), nowStr,
+		); err != nil {
+			_ = tx.Rollback()
+			_ = os.RemoveAll(createdDir)
+			fmt.Fprintf(os.Stderr, "insert archive error: %v\n", err)
+			return 1
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO archive_members (archive_id, user_id, role) VALUES (?, ?, 'owner')`,
+			id.String(), sess.User.ID,
+		); err != nil {
+			_ = tx.Rollback()
+			_ = os.RemoveAll(createdDir)
+			fmt.Fprintf(os.Stderr, "insert archive member error: %v\n", err)
+			return 1
+		}
+		if err := tx.Commit(); err != nil {
+			_ = os.RemoveAll(createdDir)
+			fmt.Fprintf(os.Stderr, "commit archive error: %v\n", err)
+			return 1
+		}
 	}
 	fmt.Printf("bootstrapped admin %q (id=%s)\n", sess.User.Username, sess.User.ID)
 	return 0
@@ -802,7 +871,7 @@ func splitCSVList(raw string) []string {
 // folder: every tool call goes over HTTP to --server with TIMESTAMP_TOKEN.
 func runMCP(args []string) int {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
-	server := fs.String("server", "http://127.0.0.1:8080", "TimeStamp server base URL")
+	server := fs.String("server", "http://127.0.0.1:8765", "TimeStamp server base URL")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}

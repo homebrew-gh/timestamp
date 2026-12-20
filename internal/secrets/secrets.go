@@ -318,7 +318,10 @@ func RecoverAndLoadKeys(dataDir string, sqlDB *sql.DB) (*KeyRing, LoadReport, er
 		curExists = true
 	}
 
-	usedKIDs := collectUsedKIDs(sqlDB)
+	usedKIDs, err := collectUsedKIDs(sqlDB)
+	if err != nil {
+		return nil, rep, fmt.Errorf("collect used key ids: %w", err)
+	}
 
 	// Recover missing server.key if crashed between renames in RotateKey step 3.
 	if !curExists {
@@ -570,34 +573,51 @@ func tryLoadKeyFile(path string) (*DerivedKey, bool, error) {
 	return dk, true, nil
 }
 
-func collectUsedKIDs(sqlDB *sql.DB) map[[KIDSize]byte]bool {
+func collectUsedKIDs(sqlDB *sql.DB) (map[[KIDSize]byte]bool, error) {
 	used := make(map[[KIDSize]byte]bool)
 	if sqlDB == nil {
-		return used
+		return used, nil
 	}
-	if rows, err := sqlDB.Query(`SELECT secret_encrypted FROM credentials`); err == nil {
-		for rows.Next() {
-			var blob []byte
-			if rows.Scan(&blob) == nil {
-				if kid, ok := ExtractKID(blob); ok {
-					used[kid] = true
-				}
-			}
+	rows, err := sqlDB.Query(`SELECT secret_encrypted FROM credentials`)
+	if err != nil {
+		return nil, fmt.Errorf("query credentials kids: %w", err)
+	}
+	for rows.Next() {
+		var blob []byte
+		if err := rows.Scan(&blob); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan credentials kid: %w", err)
 		}
-		_ = rows.Close()
-	}
-	if rows, err := sqlDB.Query(`SELECT config_json FROM notification_channels`); err == nil {
-		for rows.Next() {
-			var cfg string
-			if rows.Scan(&cfg) == nil {
-				if kid, ok := ExtractChannelKID(cfg); ok {
-					used[kid] = true
-				}
-			}
+		if kid, ok := ExtractKID(blob); ok {
+			used[kid] = true
 		}
-		_ = rows.Close()
 	}
-	return used
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("iterate credentials kids: %w", err)
+	}
+	_ = rows.Close()
+
+	chRows, err := sqlDB.Query(`SELECT config_json FROM notification_channels`)
+	if err != nil {
+		return nil, fmt.Errorf("query notification_channels kids: %w", err)
+	}
+	for chRows.Next() {
+		var cfg string
+		if err := chRows.Scan(&cfg); err != nil {
+			_ = chRows.Close()
+			return nil, fmt.Errorf("scan notification_channels kid: %w", err)
+		}
+		if kid, ok := ExtractChannelKID(cfg); ok {
+			used[kid] = true
+		}
+	}
+	if err := chRows.Err(); err != nil {
+		_ = chRows.Close()
+		return nil, fmt.Errorf("iterate notification_channels kids: %w", err)
+	}
+	_ = chRows.Close()
+	return used, nil
 }
 
 func countUndecryptable(sqlDB *sql.DB, keys []*DerivedKey) (creds int, channels int) {

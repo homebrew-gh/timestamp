@@ -140,6 +140,7 @@ func buildCaptionsVTT(cleanText string, words []suppliedTranscriptWord, duration
 		if len(cueWords) > 0 && (len(cueWords) >= maxVTTCueWords || w.End-cueStart > maxVTTCueSeconds) {
 			flush()
 			cueStart = w.Start
+			cueEnd = w.End
 		}
 		cueWords = append(cueWords, w.Word)
 		if w.End > cueEnd {
@@ -237,6 +238,18 @@ func (s *Server) handlePutMediaTranscript(w http.ResponseWriter, r *http.Request
 
 	defer s.locker.Lock(entryID)()
 
+	// Re-resolve fresh entry path under lock in case visibility moved it.
+	if err := s.db.QueryRowContext(r.Context(), `SELECT manifest_relpath FROM entries WHERE id = ?`, entryID).Scan(&entryRel); err != nil {
+		s.writeError(w, auth.ErrNotFound)
+		return
+	}
+	entryManifestAbs, err = archive.SafeJoinInside(archDir, filepath.FromSlash(entryRel))
+	if err != nil {
+		s.writeError(w, auth.ErrNotFound)
+		return
+	}
+	entryDir = filepath.Dir(entryManifestAbs)
+
 	// Re-check disk manifest & state under lock before touching any file.
 	entryRaw, err := os.ReadFile(entryManifestAbs)
 	if err != nil {
@@ -253,6 +266,14 @@ func (s *Server) handlePutMediaTranscript(w http.ResponseWriter, r *http.Request
 		return
 	}
 	em := parsed.Manifest
+	if hidden, _ := em.AgentHidden(); hidden && p.IsAgentKey() {
+		s.writeError(w, auth.ErrNotFound)
+		return
+	}
+	if em.OwnerUsername != p.Username && em.Unlock.AtUTC != nil && *em.Unlock.AtUTC > s.now().UTC().Format(time.RFC3339) {
+		s.writeError(w, auth.ErrNotFound)
+		return
+	}
 	if em.Encryption != nil && em.Encryption.Mode != "" && em.Encryption.Mode != "none" {
 		s.writeError(w, archive.ErrReadOnlyEntry)
 		return

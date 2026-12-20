@@ -185,7 +185,11 @@ func (s *Server) handleJobFFmpegProxy(ctx context.Context, j jobs.Job) error {
 	if lm.mediaKind == "audio" {
 		proxyName = "proxy.opus"
 	}
-	tmpDir, err := os.MkdirTemp("", "ts-proxy-*")
+	stagingRoot := filepath.Join(s.cfg.DataDir, "staging")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		return jobs.Transient(err)
+	}
+	tmpDir, err := os.MkdirTemp(stagingRoot, "ts-proxy-*")
 	if err != nil {
 		return jobs.Transient(err)
 	}
@@ -197,15 +201,11 @@ func (s *Server) handleJobFFmpegProxy(ctx context.Context, j jobs.Job) error {
 	if err := media.VerifyNonEmptyFile(tmpOut); err != nil {
 		return jobs.Permanent(err)
 	}
-	proxyBytes, err := os.ReadFile(tmpOut)
-	if err != nil {
-		return jobs.Transient(err)
-	}
 
-	return s.commitDerivedMedia(ctx, j.ID, p.EntryID, p.MediaID, lm, &probeRes, map[string][]byte{
-		filepath.ToSlash(filepath.Join("media", p.MediaID, proxyName)): proxyBytes,
+	rel := filepath.ToSlash(filepath.Join("media", p.MediaID, proxyName))
+	return s.commitDerivedMediaSources(ctx, j.ID, p.EntryID, p.MediaID, lm, &probeRes, nil, map[string]string{
+		rel: tmpOut,
 	}, func(st *archive.EntryState) {
-		rel := filepath.ToSlash(filepath.Join("media", p.MediaID, proxyName))
 		ms := st.Media[p.MediaID]
 		ms.ProxyRelpath = &rel
 		applyProbeToState(&ms, &probeRes)
@@ -305,6 +305,18 @@ func (s *Server) commitDerivedMedia(
 	files map[string][]byte,
 	mutateState func(*archive.EntryState),
 ) error {
+	return s.commitDerivedMediaSources(ctx, jobID, entryID, mediaID, lm, probe, files, nil, mutateState)
+}
+
+func (s *Server) commitDerivedMediaSources(
+	ctx context.Context,
+	jobID, entryID, mediaID string,
+	lm *loadedJobMedia,
+	probe *media.ProbeResult,
+	files map[string][]byte,
+	filePaths map[string]string,
+	mutateState func(*archive.EntryState),
+) error {
 	defer s.locker.Lock(entryID)()
 
 	// Step 1: Re-check entry liveness and active lease inside EntryLocker before touching disk or state.
@@ -370,6 +382,22 @@ func (s *Server) commitDerivedMedia(
 			return jobs.Transient(err)
 		}
 		if err := archive.WriteFileAtomic(destAbs, content, 0o644); err != nil {
+			rollbackDisk()
+			return jobs.Transient(err)
+		}
+		writtenFiles = append(writtenFiles, destAbs)
+	}
+	for rel, srcAbs := range filePaths {
+		destAbs, jErr := archive.SafeJoinInside(entryDir, filepath.FromSlash(rel))
+		if jErr != nil {
+			rollbackDisk()
+			return jobs.Permanent(jErr)
+		}
+		if err := os.MkdirAll(filepath.Dir(destAbs), 0o755); err != nil {
+			rollbackDisk()
+			return jobs.Transient(err)
+		}
+		if err := archive.CopyFileAtomic(srcAbs, destAbs, 0o644); err != nil {
 			rollbackDisk()
 			return jobs.Transient(err)
 		}

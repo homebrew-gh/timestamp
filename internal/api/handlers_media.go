@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,12 +14,6 @@ import (
 	"github.com/homebrew-gh/timestamp/internal/auth"
 	"github.com/homebrew-gh/timestamp/internal/media"
 )
-
-type urlWrapper = url.URL
-
-func parseURLWrapper(raw string) (*url.URL, error) {
-	return url.Parse(raw)
-}
 
 func (s *Server) handleMediaOriginal(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {
 	s.serveMediaKind(w, r, p, "original")

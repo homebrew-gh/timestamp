@@ -205,15 +205,49 @@ func captureFeed(ctx context.Context, client *http.Client, cfg map[string]any, u
 	return out, nil
 }
 
+var feedZoneOffsets = map[string]int{
+	"UTC":  0,
+	"GMT":  0,
+	"EST":  -5 * 3600,
+	"EDT":  -4 * 3600,
+	"CST":  -6 * 3600,
+	"CDT":  -5 * 3600,
+	"MST":  -7 * 3600,
+	"MDT":  -6 * 3600,
+	"PST":  -8 * 3600,
+	"PDT":  -7 * 3600,
+	"CET":  1 * 3600,
+	"CEST": 2 * 3600,
+	"BST":  1 * 3600,
+}
+
 // parseFeedTime reads the date formats feeds use (RFC 822/1123 for RSS, RFC 3339
-// for Atom) and returns the time in UTC.
+// for Atom) and returns the time in UTC. Common RFC 822 named zones use fixed
+// offsets so UTC containers do not misinterpret EST/PST as UTC.
 func parseFeedTime(s string) (time.Time, bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return time.Time{}, false
 	}
-	for _, layout := range []string{time.RFC1123Z, time.RFC1123, time.RFC3339, time.RFC3339Nano,
-		"Mon, 2 Jan 2006 15:04:05 -0700", "Mon, 2 Jan 2006 15:04:05 MST", "2 Jan 2006 15:04:05 -0700"} {
+	for _, layout := range []string{time.RFC1123Z, time.RFC3339, time.RFC3339Nano,
+		"Mon, 2 Jan 2006 15:04:05 -0700", "2 Jan 2006 15:04:05 -0700"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	if sp := strings.LastIndexByte(s, ' '); sp > 0 {
+		zone := s[sp+1:]
+		if off, ok := feedZoneOffsets[zone]; ok {
+			base := strings.TrimSpace(s[:sp])
+			loc := time.FixedZone(zone, off)
+			for _, layout := range []string{"Mon, 02 Jan 2006 15:04:05", "Mon, 2 Jan 2006 15:04:05", "02 Jan 2006 15:04:05", "2 Jan 2006 15:04:05"} {
+				if t, err := time.ParseInLocation(layout, base, loc); err == nil {
+					return t.UTC(), true
+				}
+			}
+		}
+	}
+	for _, layout := range []string{time.RFC1123, "Mon, 2 Jan 2006 15:04:05 MST"} {
 		if t, err := time.Parse(layout, s); err == nil {
 			return t.UTC(), true
 		}

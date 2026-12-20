@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -21,12 +22,45 @@ func (s *Server) createArchiveRecord(ctx context.Context, slug, title, kind stri
 	if kind == "" {
 		kind = "family"
 	}
+	if strings.TrimSpace(slug) == "" || strings.ContainsAny(slug, `/\`) || slug == "." || slug == ".." || strings.Contains(slug, "..") {
+		return "", fmt.Errorf("%w: unsafe archive slug %q", archive.ErrInvalid, slug)
+	}
 	u, err := uuid.NewV7()
 	if err != nil {
 		return "", err
 	}
 	id := u.String()
 	nowStr := s.now().Format(time.RFC3339)
+
+	// Check before creating on disk so a pre-existing directory is never overwritten or removed on rollback.
+	archPath, err := archive.SafeJoinInside(filepath.Join(s.cfg.DataDir, "archives"), slug)
+	if err != nil {
+		return "", fmt.Errorf("%w: unsafe archive slug %q", archive.ErrInvalid, slug)
+	}
+	if _, statErr := os.Stat(archPath); statErr == nil {
+		return "", fmt.Errorf("%w: archive slug %q already exists", auth.ErrConflict, slug)
+	}
+
+	m := archive.ArchiveManifest{
+		ID:                  id,
+		Slug:                slug,
+		Title:               title,
+		Kind:                kind,
+		WorldContextEnabled: worldEnabled,
+		CreatedUTC:          nowStr,
+		Members:             []archive.ArchiveMember{{Username: ownerUsername, Role: "owner"}},
+		WorldAdapters:       []archive.WorldAdapterManifest{},
+	}
+	createdDir, err := archive.InitArchive(s.cfg.DataDir, m)
+	if err != nil {
+		return "", err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(createdDir)
+		}
+	}()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -57,20 +91,7 @@ func (s *Server) createArchiveRecord(ctx context.Context, slug, title, kind stri
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
-
-	m := archive.ArchiveManifest{
-		ID:                  id,
-		Slug:                slug,
-		Title:               title,
-		Kind:                kind,
-		WorldContextEnabled: worldEnabled,
-		CreatedUTC:          nowStr,
-		Members:             []archive.ArchiveMember{{Username: ownerUsername, Role: "owner"}},
-		WorldAdapters:       []archive.WorldAdapterManifest{},
-	}
-	if _, err := archive.InitArchive(s.cfg.DataDir, m); err != nil {
-		return "", err
-	}
+	committed = true
 	return id, nil
 }
 

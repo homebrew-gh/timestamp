@@ -14,15 +14,18 @@ import (
 )
 
 const (
-	nip98Kind         = 27235
-	nip98ClockSkew    = 60 * time.Second
-	nip98ReplayWindow = 120 * time.Second
+	nip98Kind           = 27235
+	nip98ClockSkew      = 60 * time.Second
+	nip98ReplayWindow   = 120 * time.Second
+	maxReplayEntries    = 65536
+	replaySweepInterval = 30 * time.Second
 )
 
 // ReplayCache prevents NIP-98 request replay within the active server process.
 type ReplayCache struct {
 	mu          sync.Mutex
 	serverStart int64
+	lastSweep   int64
 	seen        map[string]int64 // event id -> expire unix sec
 }
 
@@ -44,13 +47,19 @@ func (c *ReplayCache) CheckAndMark(evID string, createdAt int64, now time.Time) 
 		return fmt.Errorf("%w: nip-98 event predates current server start", ErrUnauthorized)
 	}
 	nowSec := now.Unix()
-	for id, exp := range c.seen {
-		if exp <= nowSec {
-			delete(c.seen, id)
+	if nowSec-c.lastSweep >= int64(replaySweepInterval.Seconds()) || len(c.seen) >= maxReplayEntries {
+		for id, exp := range c.seen {
+			if exp <= nowSec {
+				delete(c.seen, id)
+			}
 		}
+		c.lastSweep = nowSec
 	}
 	if exp, exists := c.seen[evID]; exists && exp > nowSec {
 		return fmt.Errorf("%w: nip-98 event replay rejected", ErrUnauthorized)
+	}
+	if len(c.seen) >= maxReplayEntries {
+		return fmt.Errorf("%w: replay cache full", ErrUnauthorized)
 	}
 	c.seen[evID] = nowSec + int64(nip98ReplayWindow.Seconds())
 	return nil

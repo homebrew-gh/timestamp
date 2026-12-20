@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -79,11 +80,11 @@ func (s *Server) verifyUploadCookieCSRF(r *http.Request) error {
 	if origin == "" {
 		return fmt.Errorf("%w: Origin header required for cookie writes", auth.ErrForbidden)
 	}
-	expU, err := urlParseClean(s.ExpectedRequestURL(r))
+	expU, err := url.Parse(s.ExpectedRequestURL(r))
 	if err != nil {
 		return auth.ErrForbidden
 	}
-	origU, err := urlParseClean(origin)
+	origU, err := url.Parse(origin)
 	if err != nil || !originsMatchForCSRF(origU, expU) {
 		return fmt.Errorf("%w: Origin mismatch", auth.ErrForbidden)
 	}
@@ -164,6 +165,7 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request, p *a
 		}
 	}
 
+	defer s.locker.Lock("upload_quota:" + p.UserID)()
 	var curCount int
 	var curBytes int64
 	if err := s.db.QueryRowContext(r.Context(),
@@ -434,8 +436,4 @@ func (s *Server) handleDeleteUpload(w http.ResponseWriter, r *http.Request, p *a
 	}
 	w.Header().Set("Tus-Resumable", "1.0.0")
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func urlParseClean(raw string) (*urlWrapper, error) {
-	return parseURLWrapper(raw)
 }

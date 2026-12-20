@@ -269,7 +269,7 @@ func (s *Server) cardFor(ctx context.Context, p *auth.Principal, t refTarget) (r
 		case d != "":
 			sum += " · died " + d
 		}
-		n, err := s.visibleEntryCount(ctx, t.acc.ArchiveID, p, `JOIN entry_entities ee ON ee.entry_id = e.id`, `ee.entity_id = ?`, t.id)
+		n, err := s.visibleEntryCount(ctx, t.acc.ArchiveID, p, `JOIN entry_entities ee ON ee.entry_id = e.id`, `e.encryption_mode = 'none' AND ee.entity_id = ?`, t.id)
 		if err != nil {
 			return recordCard{}, false, err
 		}

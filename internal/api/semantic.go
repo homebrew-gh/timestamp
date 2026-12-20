@@ -157,7 +157,15 @@ func (s *Server) embedStoreGet(create bool) (*semantic.Store, error) {
 }
 
 func (s *Server) embedClient(c embedConfig) *semantic.Client {
-	return &semantic.Client{URL: c.url, Model: c.model, HTTP: s.outboundClientWithTimeout(false, semantic.RequestTimeout)}
+	pol := s.outboundPolicy(false, semantic.RequestTimeout)
+	key := strings.Join(pol.AllowLocalEntries, "\x00")
+	s.embedHTTPMu.Lock()
+	defer s.embedHTTPMu.Unlock()
+	if s.embedHTTP == nil || s.embedHTTPKey != key {
+		s.embedHTTP = s.outboundClientWithTimeout(false, semantic.RequestTimeout)
+		s.embedHTTPKey = key
+	}
+	return &semantic.Client{URL: c.url, Model: c.model, HTTP: s.embedHTTP}
 }
 
 type embedWork struct {

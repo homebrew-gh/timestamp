@@ -430,6 +430,9 @@ func blockText(n *node) string {
 		return listText(n, "")
 	case "blockquote":
 		inner := blocksText(n.children)
+		if inner == "" {
+			return ""
+		}
 		lines := strings.Split(inner, "\n")
 		for i, l := range lines {
 			if l == "" {

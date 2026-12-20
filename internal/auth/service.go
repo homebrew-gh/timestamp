@@ -1073,6 +1073,41 @@ func (s *Service) AcceptEmailInviteWithProof(ctx context.Context, token, usernam
 func (s *Service) AcceptEmailInviteFull(ctx context.Context, token, username, displayName, password, authenticatedUserID string, issueDeviceLabel *string) (*AcceptInviteResult, error) {
 	nowStr := s.now().Format(time.RFC3339)
 
+	// Compute password hash outside the SQLite write transaction, while still
+	// rejecting invalid tokens and existing verified emails before running argon2 (R4-A1).
+	var preHashedPW string
+	if authenticatedUserID == "" {
+		var preEmail string
+		err := s.db.QueryRowContext(ctx,
+			`SELECT email FROM invitations WHERE token_hash = ? AND accepted_utc IS NULL AND expires_utc > ?`,
+			HashToken(token), nowStr,
+		).Scan(&preEmail)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrUnauthorized
+		}
+		if err != nil {
+			return nil, err
+		}
+		var existingVerifiedUID string
+		err = s.db.QueryRowContext(ctx,
+			`SELECT id FROM users WHERE email = ? AND email_verified_utc IS NOT NULL`,
+			preEmail,
+		).Scan(&existingVerifiedUID)
+		if err == nil {
+			return nil, ErrUnauthorized
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if err := ValidateUsername(username); err != nil {
+			return nil, err
+		}
+		preHashedPW, err = HashPassword(password)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -1124,16 +1159,10 @@ func (s *Service) AcceptEmailInviteFull(ctx context.Context, token, username, di
 			return nil, err
 		}
 
-		if err := ValidateUsername(username); err != nil {
-			return nil, err
-		}
 		if strings.TrimSpace(displayName) == "" {
 			displayName = username
 		}
-		pwHash, err := HashPassword(password)
-		if err != nil {
-			return nil, err
-		}
+		pwHash := preHashedPW
 		uid, err := uuid.NewV7()
 		if err != nil {
 			return nil, err

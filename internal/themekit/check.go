@@ -47,6 +47,20 @@ func CheckPackage(folder string) (problems, warnings []string) {
 	} else if _, err := os.Stat(filepath.Join(folder, filepath.FromSlash(man.Entry))); err != nil {
 		problems = append(problems, fmt.Sprintf("theme.json entry %q does not exist in the folder", man.Entry))
 	}
+	if man.Wall != nil {
+		wStr, ok := man.Wall.(string)
+		wStr = strings.TrimSpace(wStr)
+		if !ok || wStr == "" || strings.HasPrefix(wStr, "/") || strings.Contains(wStr, "..") || strings.ContainsAny(wStr, "\\\x00") || !strings.HasSuffix(strings.ToLower(wStr), ".html") {
+			problems = append(problems, fmt.Sprintf("theme.json wall %v must be a relative .html path inside the folder", man.Wall))
+		} else if _, err := os.Stat(filepath.Join(folder, filepath.FromSlash(wStr))); err != nil {
+			problems = append(problems, fmt.Sprintf("theme.json wall %q does not exist in the folder", wStr))
+		}
+	}
+	if man.GroupByDay != nil {
+		if _, ok := man.GroupByDay.(bool); !ok {
+			problems = append(problems, fmt.Sprintf("theme.json group_by_day %v must be a boolean (true or false)", man.GroupByDay))
+		}
+	}
 	var count int
 	var total int64
 	_ = filepath.WalkDir(folder, func(path string, d fs.DirEntry, err error) error {

@@ -22,11 +22,12 @@ type rateEntry struct {
 }
 
 type rateLimiter struct {
-	mu        sync.Mutex
-	buckets   map[string][]rateEntry
-	bounded   bool
-	maxKeys   int
-	lastSweep time.Time
+	mu           sync.Mutex
+	buckets      map[string][]rateEntry
+	bounded      bool
+	maxKeys      int
+	lastSweep    time.Time
+	lastCapSweep time.Time
 }
 
 func newRateLimiter() *rateLimiter {
@@ -71,7 +72,10 @@ func (rl *rateLimiter) Reserve(key string, now time.Time, limit int, window time
 
 	kept, existed := rl.pruneKeyLocked(key, now)
 	if !existed && rl.bounded && rl.maxKeys > 0 && len(rl.buckets) >= rl.maxKeys {
-		rl.sweepLocked(now)
+		if now.Sub(rl.lastCapSweep) >= time.Second {
+			rl.sweepLocked(now)
+			rl.lastCapSweep = now
+		}
 		if len(rl.buckets) >= rl.maxKeys {
 			return time.Time{}, false
 		}
@@ -96,7 +100,10 @@ func (rl *rateLimiter) ReserveTwo(k1 string, lim1 int, w1 time.Duration, k2 stri
 		var ex1 bool
 		kept1, ex1 = rl.pruneKeyLocked(k1, now)
 		if !ex1 && rl.bounded && rl.maxKeys > 0 && len(rl.buckets) >= rl.maxKeys {
-			rl.sweepLocked(now)
+			if now.Sub(rl.lastCapSweep) >= time.Second {
+				rl.sweepLocked(now)
+				rl.lastCapSweep = now
+			}
 			if len(rl.buckets) >= rl.maxKeys {
 				return time.Time{}, time.Time{}, false
 			}
@@ -114,7 +121,10 @@ func (rl *rateLimiter) ReserveTwo(k1 string, lim1 int, w1 time.Duration, k2 stri
 			extra = 1
 		}
 		if !ex2 && rl.bounded && rl.maxKeys > 0 && len(rl.buckets)+extra >= rl.maxKeys {
-			rl.sweepLocked(now)
+			if now.Sub(rl.lastCapSweep) >= time.Second {
+				rl.sweepLocked(now)
+				rl.lastCapSweep = now
+			}
 			if len(rl.buckets)+extra >= rl.maxKeys {
 				return time.Time{}, time.Time{}, false
 			}

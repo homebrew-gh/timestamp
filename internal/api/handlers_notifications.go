@@ -279,6 +279,23 @@ func (s *Server) handleUpdateNotificationChannel(w http.ResponseWriter, r *http.
 			newCfgSealed = curCfg
 			needsReentry = true
 		} else {
+			if newKind != curKind {
+				var oldCfg notify.ChannelConfig
+				if err := json.Unmarshal(pt, &oldCfg); err != nil {
+					for i := range pt {
+						pt[i] = 0
+					}
+					s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "existing channel config is incompatible with new kind"})
+					return
+				}
+				if err := notify.ValidateChannel(newKind, oldCfg); err != nil {
+					for i := range pt {
+						pt[i] = 0
+					}
+					s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+			}
 			newCfgSealed, err = secrets.SealChannelJSON(s.keyRing.Current, secrets.ChannelAAD(id, p.UserID, newKind), pt)
 			for i := range pt {
 				pt[i] = 0
@@ -290,6 +307,7 @@ func (s *Server) handleUpdateNotificationChannel(w http.ResponseWriter, r *http.
 		}
 	}
 
+	resetVerified := hasCfgInput || newKind != curKind
 	events := eventsReq
 	eventsJSON := curEvents
 	if len(eventsReq) > 0 {
@@ -306,12 +324,23 @@ func (s *Server) handleUpdateNotificationChannel(w http.ResponseWriter, r *http.
 		}
 	}
 
-	if _, err := tx.ExecContext(r.Context(),
-		`UPDATE notification_channels
-		    SET kind = ?, label = ?, config_json = ?, events_json = ?, enabled = ?
-		  WHERE id = ? AND user_id = ?`,
-		newKind, newLabel, newCfgSealed, eventsJSON, enabledInt, id, p.UserID,
-	); err != nil {
+	if resetVerified {
+		_, err = tx.ExecContext(r.Context(),
+			`UPDATE notification_channels
+			    SET kind = ?, label = ?, config_json = ?, events_json = ?, enabled = ?, verified_utc = NULL
+			  WHERE id = ? AND user_id = ?`,
+			newKind, newLabel, newCfgSealed, eventsJSON, enabledInt, id, p.UserID,
+		)
+		verUTC = sql.NullString{}
+	} else {
+		_, err = tx.ExecContext(r.Context(),
+			`UPDATE notification_channels
+			    SET kind = ?, label = ?, config_json = ?, events_json = ?, enabled = ?
+			  WHERE id = ? AND user_id = ?`,
+			newKind, newLabel, newCfgSealed, eventsJSON, enabledInt, id, p.UserID,
+		)
+	}
+	if err != nil {
 		s.writeError(w, err)
 		return
 	}

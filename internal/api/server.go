@@ -69,6 +69,9 @@ type Server struct {
 	embedStore          *semantic.Store // the vector cache, opened on first use
 	embedSyncMu         sync.Mutex      // one sync round at a time
 	embedWriteMu        sync.Mutex      // serializes Forget vs SyncEmbeddings flush
+	embedHTTPMu         sync.Mutex      // guards cached embedHTTP client
+	embedHTTPKey        string          // allowlist key for embedHTTP
+	embedHTTP           *http.Client    // reused HTTP client/transport for embeddings
 	bgWg                sync.WaitGroup  // tracks scheduler, worker, and embedder goroutines
 	mailerFn            func(to, subject, body string) error
 	StartupWarnings     []string
@@ -269,11 +272,13 @@ func (s *Server) reservePasswordCheck(r *http.Request, targetUserID, ident strin
 					return nil, ErrRateLimited
 				}
 				return func(refund bool) {
+					bgCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+					defer cancel()
 					if refund {
 						s.pwLimiter.Release(devKey, tok)
-						s.auth.TouchTrustedDevice(r.Context(), devID)
+						s.auth.TouchTrustedDevice(bgCtx, devID)
 					} else {
-						s.auth.RecordTrustedDeviceFailure(r.Context(), devID, s.pwLimitPerDevice)
+						s.auth.RecordTrustedDeviceFailure(bgCtx, devID, s.pwLimitPerDevice)
 					}
 				}, nil
 			}

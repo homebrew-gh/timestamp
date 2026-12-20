@@ -182,7 +182,7 @@ func (s *Store) Forget(ctx context.Context, entryIDs []string) error {
 			return err
 		}
 	}
-	if err := gcTx(ctx, tx); err != nil {
+	if _, err := gcTx(ctx, tx); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -193,16 +193,21 @@ func (s *Store) Forget(ctx context.Context, entryIDs []string) error {
 }
 
 // Prune keeps only modelKey's rows for the entries in keep, and the vectors
-// those rows point at.
+// those rows point at. It bumps the cache generation only when rows are deleted.
 func (s *Store) Prune(ctx context.Context, modelKey string, keep map[string]bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	changed := false
 	for _, tbl := range []string{"entry_passages", "entry_sources", "vectors"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+tbl+` WHERE model_key <> ?`, modelKey); err != nil {
+		res, err := tx.ExecContext(ctx, `DELETE FROM `+tbl+` WHERE model_key <> ?`, modelKey)
+		if err != nil {
 			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			changed = true
 		}
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT entry_id FROM entry_sources WHERE model_key = ?
@@ -231,21 +236,32 @@ func (s *Store) Prune(ctx context.Context, modelKey string, keep map[string]bool
 		if _, err := tx.ExecContext(ctx, `DELETE FROM entry_sources WHERE entry_id = ?`, id); err != nil {
 			return err
 		}
+		changed = true
 	}
-	if err := gcTx(ctx, tx); err != nil {
+	gcDel, err := gcTx(ctx, tx)
+	if err != nil {
 		return err
+	}
+	if gcDel > 0 {
+		changed = true
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.changed()
+	if changed {
+		s.changed()
+	}
 	return nil
 }
 
-func gcTx(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, `DELETE FROM vectors WHERE NOT EXISTS (
+func gcTx(ctx context.Context, tx *sql.Tx) (int64, error) {
+	res, err := tx.ExecContext(ctx, `DELETE FROM vectors WHERE NOT EXISTS (
 		SELECT 1 FROM entry_passages p WHERE p.model_key = vectors.model_key AND p.text_sha256 = vectors.text_sha256)`)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 // EntryVectors returns entry id -> its passage vectors for modelKey. The map

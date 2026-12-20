@@ -1257,10 +1257,8 @@
                   "visibility": {
                     "type": "string",
                     "enum": [
-                      "private",
-                      "family",
-                      "after_death",
-                      "public"
+                      "archive",
+                      "private"
                     ]
                   },
                   "name": {
@@ -3494,10 +3492,8 @@
                   "visibility": {
                     "type": "string",
                     "enum": [
-                      "private",
-                      "family",
-                      "after_death",
-                      "public"
+                      "archive",
+                      "private"
                     ]
                   },
                   "title": {
@@ -4821,6 +4817,62 @@
             "in": "path",
             "required": true,
             "description": "Archive slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Full-text search query.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "description": "Entry type filter (comma-separated).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "people",
+            "in": "query",
+            "description": "Entity ID filter (comma-separated).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Start date inclusive (YYYY-MM-DD).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "End date inclusive (YYYY-MM-DD).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "query",
+            "description": "Owner username filter (comma-separated).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "Visibility scope filter (all, family, mine).",
             "schema": {
               "type": "string"
             }

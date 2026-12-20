@@ -175,6 +175,32 @@ func runHardenedBinary(ctx context.Context, bin string, timeout time.Duration, a
 	return err
 }
 
+const (
+	maxFFmpegStdoutBytes = 4 << 20  // 4 MiB
+	maxFFmpegStderrBytes = 64 << 10 // 64 KiB
+)
+
+// limitedBuffer captures up to max bytes and silently discards overflow so
+// child processes cannot block on full pipes or exhaust memory.
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if rem := b.max - b.buf.Len(); rem > 0 {
+		if len(p) <= rem {
+			b.buf.Write(p)
+		} else {
+			b.buf.Write(p[:rem])
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) Bytes() []byte  { return b.buf.Bytes() }
+func (b *limitedBuffer) String() string { return b.buf.String() }
+
 func runHardenedBinaryOutput(ctx context.Context, bin string, timeout time.Duration, args ...string) ([]byte, error) {
 	if _, err := exec.LookPath(bin); err != nil {
 		return nil, fmt.Errorf("%s not found on PATH: %w", bin, err)
@@ -184,9 +210,10 @@ func runHardenedBinaryOutput(ctx context.Context, bin string, timeout time.Durat
 
 	cmd := exec.Command(bin, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &limitedBuffer{max: maxFFmpegStdoutBytes}
+	stderr := &limitedBuffer{max: maxFFmpegStderrBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", bin, err)

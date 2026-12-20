@@ -103,14 +103,21 @@ func listFilter(q url.Values, archiveID string, p *auth.Principal, nowStr, scope
 	if withFTS {
 		sb.WriteString(` JOIN entries_fts f ON f.entry_id = e.id AND f.archive_id = e.archive_id`)
 	}
-	if ent := strings.TrimSpace(q.Get("entity")); ent != "" {
+	ent := strings.TrimSpace(q.Get("entity"))
+	if ent != "" {
 		sb.WriteString(` JOIN entry_entities ee ON ee.entry_id = e.id AND ee.entity_id = ?`)
 		args = append(args, ent)
+		sb.WriteString(` JOIN entities ent ON ent.id = ee.entity_id AND ent.archive_id = e.archive_id`)
 	}
 	sb.WriteString(` WHERE e.archive_id = ? AND `)
 	args = append(args, archiveID)
 	sb.WriteString(visCond)
 	args = append(args, visArgs...)
+	if ent != "" {
+		visEntCond, visEntArgs := visibleEntitySQL(p)
+		sb.WriteString(` AND e.encryption_mode = 'none' AND ` + visEntCond)
+		args = append(args, visEntArgs...)
+	}
 	if withFTS {
 		sb.WriteString(` AND entries_fts MATCH ?`)
 		args = append(args, sanitizeFTSQuery(ftsQuery))

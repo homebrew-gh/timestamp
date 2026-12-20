@@ -253,12 +253,14 @@ func ZipTheme(folder string) (string, []byte, error) {
 }
 
 type manifest struct {
-	ID      string         `json:"id"`
-	Name    string         `json:"name"`
-	Version string         `json:"version"`
-	API     int            `json:"api"`
-	Entry   string         `json:"entry"`
-	Tokens  map[string]any `json:"tokens"`
+	ID         string         `json:"id"`
+	Name       string         `json:"name"`
+	Version    string         `json:"version"`
+	API        int            `json:"api"`
+	Entry      string         `json:"entry"`
+	Tokens     map[string]any `json:"tokens"`
+	Wall       any            `json:"wall"`
+	GroupByDay any            `json:"group_by_day"`
 }
 
 func readManifest(folder string) (manifest, error) {

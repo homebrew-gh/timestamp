@@ -24,7 +24,10 @@ func systemTimezone(tz, localtime string) string {
 	if target, err := filepath.EvalSymlinks(localtime); err == nil {
 		target = filepath.ToSlash(target)
 		if i := strings.LastIndex(target, "/zoneinfo/"); i >= 0 {
-			if name := target[i+len("/zoneinfo/"):]; CheckTimezone(name) == nil {
+			name := target[i+len("/zoneinfo/"):]
+			name = strings.TrimPrefix(name, "posix/")
+			name = strings.TrimPrefix(name, "right/")
+			if CheckTimezone(name) == nil {
 				return name
 			}
 		}

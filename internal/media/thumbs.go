@@ -7,12 +7,15 @@ import (
 	"image/color"
 	"image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/homebrew-gh/timestamp/internal/archive"
 )
+
+const maxThumbPixels = 100_000_000 // 100 megapixels
 
 // GenerateThumbnail writes a resized JPEG thumbnail (long edge <= maxWidth, preserving aspect ratio)
 // to tmpOutAbs. For JPEG/PNG images it decodes and scales purely in Go; for video or WebP/HEIC
@@ -33,6 +36,17 @@ func GenerateThumbnail(ctx context.Context, entryDir, inputRel, mediaKind string
 	if mediaKind == "image" && (detected == "image/jpeg" || detected == "image/png") {
 		f, err := os.Open(inputAbs)
 		if err != nil {
+			return err
+		}
+		cfg, _, cfgErr := image.DecodeConfig(f)
+		if cfgErr == nil {
+			if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxThumbPixels {
+				_ = f.Close()
+				return fmt.Errorf("image dimensions %dx%d exceed limit (%d pixels)", cfg.Width, cfg.Height, maxThumbPixels)
+			}
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			_ = f.Close()
 			return err
 		}
 		srcImg, _, decErr := image.Decode(f)

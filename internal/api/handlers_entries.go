@@ -134,15 +134,22 @@ func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, p *au
 	if ftsQuery != "" {
 		sb.WriteString(` JOIN entries_fts f ON f.entry_id = e.id AND f.archive_id = e.archive_id`)
 	}
-	if entFilter := strings.TrimSpace(q.Get("entity")); entFilter != "" {
+	entFilter := strings.TrimSpace(q.Get("entity"))
+	if entFilter != "" {
 		sb.WriteString(` JOIN entry_entities ee ON ee.entry_id = e.id AND ee.entity_id = ?`)
 		args = append(args, entFilter)
+		sb.WriteString(` JOIN entities ent ON ent.id = ee.entity_id AND ent.archive_id = e.archive_id`)
 	}
 
 	sb.WriteString(` WHERE e.archive_id = ? AND `)
 	args = append(args, acc.ArchiveID)
 	sb.WriteString(visCond)
 	args = append(args, visArgs...)
+	if entFilter != "" {
+		visEntCond, visEntArgs := visibleEntitySQL(p)
+		sb.WriteString(` AND e.encryption_mode = 'none' AND ` + visEntCond)
+		args = append(args, visEntArgs...)
+	}
 
 	if ftsQuery != "" {
 		sb.WriteString(` AND entries_fts MATCH ?`)

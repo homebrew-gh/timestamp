@@ -282,10 +282,12 @@ func (s *Server) viewEntryFrom(acc archiveAccess, p *auth.Principal, f viewEntry
 		}
 	}
 	if len(f.People) > 0 {
-		sb.WriteString(` AND e.id IN (SELECT ee.entry_id FROM entry_entities ee WHERE ee.entity_id IN (` + placeholders(len(f.People)) + `))`)
+		visEntCond, visEntArgs := visibleEntitySQL(p)
+		sb.WriteString(` AND e.encryption_mode = 'none' AND e.id IN (SELECT ee.entry_id FROM entry_entities ee JOIN entities ent ON ent.id = ee.entity_id AND ent.archive_id = e.archive_id WHERE ee.entity_id IN (` + placeholders(len(f.People)) + `) AND ` + visEntCond + `)`)
 		for _, id := range f.People {
 			args = append(args, id)
 		}
+		args = append(args, visEntArgs...)
 	}
 	if f.From != "" {
 		sb.WriteString(` AND e.date_sort >= ?`)
@@ -890,6 +892,7 @@ func (s *Server) handleViewCapabilities(w http.ResponseWriter, r *http.Request, 
 		s.writeError(w, err)
 		return
 	}
+	txURL, _, _, _ := s.currentTranscriptionConfig()
 	canWrite := p.HasScope("write")
 	memberWriter := acc.Role == "owner" || acc.Role == "contributor"
 	s.writeJSON(w, http.StatusOK, map[string]any{
@@ -902,7 +905,7 @@ func (s *Server) handleViewCapabilities(w http.ResponseWriter, r *http.Request, 
 			"thumb_sizes":        []int{400, 1080},
 		},
 		"features": map[string]bool{
-			"transcription": s.transcribeURL != "",
+			"transcription": txURL != "",
 			"world_context": worldOn == 1,
 			"sealing":       true,
 		},
@@ -929,37 +932,80 @@ func (s *Server) fillViewOwnerAndAuthor(ctx context.Context, acc archiveAccess, 
 	visCond, visArgs := visibleEntitySQL(p)
 	owners := map[string]*string{}
 	authors := map[string]bool{}
+	var ownerIDs, authorIDs []string
 	for _, it := range items {
 		if it.ownerUID != "" {
-			owners[it.ownerUID] = nil
+			if _, seen := owners[it.ownerUID]; !seen {
+				owners[it.ownerUID] = nil
+				ownerIDs = append(ownerIDs, it.ownerUID)
+			}
 		}
 		if !it.encrypted && it.authorID.Valid {
-			authors[it.authorID.String] = false
+			if _, seen := authors[it.authorID.String]; !seen {
+				authors[it.authorID.String] = false
+				authorIDs = append(authorIDs, it.authorID.String)
+			}
 		}
 	}
-	for uid := range owners {
-		var id string
-		err := s.db.QueryRowContext(ctx,
-			`SELECT ent.id FROM entities ent
-			  WHERE ent.archive_id = ? AND ent.kind = 'person' AND ent.linked_user_id = ? AND `+visCond+`
-			  ORDER BY ent.visibility = 'archive' DESC, ent.created_utc ASC, ent.id ASC LIMIT 1`,
-			append([]any{acc.ArchiveID, uid}, visArgs...)...).Scan(&id)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
+	if len(ownerIDs) > 0 {
+		qArgs := make([]any, 0, 1+len(ownerIDs)+len(visArgs))
+		qArgs = append(qArgs, acc.ArchiveID)
+		for _, uid := range ownerIDs {
+			qArgs = append(qArgs, uid)
 		}
+		qArgs = append(qArgs, visArgs...)
+		rows, err := s.db.QueryContext(ctx,
+			`SELECT ent.linked_user_id, ent.id FROM entities ent
+			  WHERE ent.archive_id = ? AND ent.kind = 'person' AND ent.linked_user_id IN (`+placeholders(len(ownerIDs))+`) AND `+visCond+`
+			  ORDER BY ent.visibility = 'archive' DESC, ent.created_utc ASC, ent.id ASC`,
+			qArgs...)
 		if err != nil {
 			return err
 		}
-		owners[uid] = &id
-	}
-	for id := range authors {
-		var n int
-		if err := s.db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM entities ent WHERE ent.archive_id = ? AND ent.id = ? AND `+visCond,
-			append([]any{acc.ArchiveID, id}, visArgs...)...).Scan(&n); err != nil {
+		for rows.Next() {
+			var uid, id string
+			if err := rows.Scan(&uid, &id); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if owners[uid] == nil {
+				v := id
+				owners[uid] = &v
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
 			return err
 		}
-		authors[id] = n > 0
+		_ = rows.Close()
+	}
+	if len(authorIDs) > 0 {
+		qArgs := make([]any, 0, 1+len(authorIDs)+len(visArgs))
+		qArgs = append(qArgs, acc.ArchiveID)
+		for _, id := range authorIDs {
+			qArgs = append(qArgs, id)
+		}
+		qArgs = append(qArgs, visArgs...)
+		rows, err := s.db.QueryContext(ctx,
+			`SELECT ent.id FROM entities ent
+			  WHERE ent.archive_id = ? AND ent.id IN (`+placeholders(len(authorIDs))+`) AND `+visCond,
+			qArgs...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			authors[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
 	}
 	for i := range items {
 		items[i].Owner.PersonID = owners[items[i].ownerUID]
