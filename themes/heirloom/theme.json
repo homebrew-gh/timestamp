@@ -1,0 +1,31 @@
+{
+  "id": "heirloom",
+  "name": "Heirloom",
+  "version": "0.1.0",
+  "api": 1,
+  "entry": "index.html",
+  "description": "A linen-and-leather hardcover family book. Open to a Table of Contents, flip through two-page spreads with photos, stories, and the world that day, or jump straight to any era with the edge tabs.",
+  "tokens": {
+    "mode": "light",
+    "color.bg": "#ede4d3",
+    "color.surface": "#faf5ea",
+    "color.text": "#231b14",
+    "color.muted": "#594b3e",
+    "color.accent": "#8c2d23",
+    "color.on_accent": "#ffffff",
+    "color.danger": "#9e1f1b",
+    "font.body": "'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif",
+    "font.heading": "'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif",
+    "radius": 6,
+    "space": 10,
+    "dark": {
+      "color.bg": "#15110d",
+      "color.surface": "#211b15",
+      "color.text": "#f0e6d2",
+      "color.muted": "#b8a890",
+      "color.accent": "#d49a4a",
+      "color.on_accent": "#1a120a",
+      "color.danger": "#f27c72"
+    }
+  }
+}

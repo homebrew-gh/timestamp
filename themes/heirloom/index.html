@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en" data-mode="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Heirloom</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="desk-glow" aria-hidden="true"></div>
+
+  <div class="workspace">
+    <header class="desk-bar">
+      <div class="brand">
+        <svg class="book-emblem" width="22" height="22" viewBox="0 0 28 28" aria-hidden="true">
+          <path d="M4 6.5C4 5.67 4.67 5 5.5 5H12c1.1 0 2 .9 2 2v15c0-.8-.7-1.4-1.5-1.4H5.5C4.67 20.6 4 19.93 4 19.1V6.5Z" fill="none" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M24 6.5C24 5.67 23.33 5 22.5 5H16c-1.1 0-2 .9-2 2v15c0-.8.7-1.4 1.5-1.4h7c.83 0 1.5-.67 1.5-1.5V6.5Z" fill="none" stroke="currentColor" stroke-width="1.6"/>
+        </svg>
+        <span id="archive-title" class="brand-title">Family Journal</span>
+      </div>
+
+      <div class="search-wrap" role="search">
+        <span class="search-icon" aria-hidden="true">⌕</span>
+        <input id="q" type="search" placeholder="Search the book… (/)" aria-label="Search memories" autocomplete="off">
+        <button id="q-clear" type="button" class="search-clear" aria-label="Clear search" hidden>✕</button>
+      </div>
+
+      <nav id="types" class="type-pills" aria-label="Filter by type">
+        <button type="button" data-type="" class="on">All</button>
+        <button type="button" data-type="text">Written</button>
+        <button type="button" data-type="audio">Voice</button>
+        <button type="button" data-type="photo">Photo</button>
+        <button type="button" data-type="video">Video</button>
+      </nav>
+
+      <div class="desk-actions">
+        <span id="filter-pill" class="filter-pill" hidden></span>
+        <button type="button" id="btn-order" class="ghost-btn" title="Switch reading order">Oldest first</button>
+        <button type="button" id="btn-record" class="ink-btn" hidden>● Record</button>
+        <button type="button" id="btn-new" class="ink-btn alt" hidden>+ Write</button>
+      </div>
+    </header>
+
+    <main class="book-stage" id="book-stage" tabindex="0" aria-label="Memory book. Use arrow keys to turn pages, Home for Contents.">
+      <div class="book-frame">
+        <div class="book-cover">
+          <button type="button" id="ribbon" class="ribbon" title="Toggle between Table of Contents and your current page">
+            <span id="ribbon-label">TOC</span>
+          </button>
+          <div class="edge edge-left" aria-hidden="true"></div>
+          <div class="edge edge-right" aria-hidden="true"></div>
+          <nav id="edge-tabs" class="edge-tabs" aria-label="Jump to chapter"></nav>
+
+          <div id="spread" class="spread">
+            <section id="page-left" class="page page-left" aria-live="polite"></section>
+            <div class="spine" aria-hidden="true"></div>
+            <section id="page-right" class="page page-right" aria-live="polite"></section>
+
+            <button type="button" id="corner-prev" class="corner corner-prev" title="Previous page [←]" aria-label="Previous page"></button>
+            <button type="button" id="corner-next" class="corner corner-next" title="Next page [→]" aria-label="Next page"></button>
+            <div id="flip-leaf" class="flip-leaf" aria-hidden="true"></div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <footer class="book-footer">
+      <button type="button" id="btn-prev" class="ghost-btn">← Previous</button>
+      <button type="button" id="btn-toc" class="ghost-btn">Contents</button>
+      <span id="page-counter" class="page-counter">—</span>
+      <button type="button" id="btn-random" class="ghost-btn" title="Flip to a random memory">✦ Surprise Me</button>
+      <button type="button" id="btn-next" class="ink-btn">Next Page →</button>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
