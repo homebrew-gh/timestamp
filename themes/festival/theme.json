@@ -1,0 +1,31 @@
+{
+  "id": "festival",
+  "name": "Festival",
+  "version": "0.1.0",
+  "api": 1,
+  "entry": "index.html",
+  "description": "A sunlit panoramic hot-air balloon festival. Glide smoothly across a bright cerulean sky of volumetric hand-shaded ripstop-nylon balloons, drifting cumulus clouds, parallax mountain ridges, golden hour light, and a glowing Night Glow mode.",
+  "tokens": {
+    "mode": "light",
+    "color.bg": "#d6ecfc",
+    "color.surface": "#fffdf8",
+    "color.text": "#142334",
+    "color.muted": "#4b6178",
+    "color.accent": "#b83416",
+    "color.on_accent": "#ffffff",
+    "color.danger": "#b42318",
+    "font.body": "'Inter', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif",
+    "font.heading": "'Georgia', 'Iowan Old Style', 'Palatino Linotype', serif",
+    "radius": 10,
+    "space": 10,
+    "dark": {
+      "color.bg": "#0d182b",
+      "color.surface": "#16243d",
+      "color.text": "#f5f1e8",
+      "color.muted": "#a2b4cc",
+      "color.accent": "#f5a536",
+      "color.on_accent": "#101827",
+      "color.danger": "#f06458"
+    }
+  }
+}
