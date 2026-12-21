@@ -943,15 +943,21 @@
   });
 
   document.getElementById("btn-shell-settings").addEventListener("click", async () => {
-    const mine = await api("GET", "/api/v1/me/themes").catch(() => ({ themes: [] }));
+    const mine = await api("GET", "/api/v1/me/themes").catch(() => ({ themes: [], builtins: [] }));
     const list = (mine && mine.themes) || [];
+    const builtins = (mine && Array.isArray(mine.builtins) && mine.builtins.length) ? mine.builtins : [{ id: "plain", name: "Plain" }];
     const pals = await api("GET", "/api/v1/me/palettes").catch(() => ({ palettes: [] }));
     const palList = (pals && pals.palettes) || [];
     let sel, idIn, zipIn, palSel, palIn;
     openModal("Themes", () => {
       sel = addField("Active Theme", document.createElement("select"));
-      sel.appendChild(Object.assign(document.createElement("option"), { value: "plain", textContent: "Plain (built-in)" }));
+      const builtinIDs = new Set();
+      for (const b of builtins) {
+        builtinIDs.add(b.id);
+        sel.appendChild(Object.assign(document.createElement("option"), { value: b.id, textContent: b.name + " (built-in)" }));
+      }
       for (const th of list) {
+        if (builtinIDs.has(th.id)) continue;
         sel.appendChild(Object.assign(document.createElement("option"), { value: th.id, textContent: th.name + " (" + th.id + ")" }));
       }
       if (currentTheme && currentTheme.id) sel.value = currentTheme.id;

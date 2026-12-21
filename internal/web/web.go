@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"io/fs"
 	"maps"
+
+	"github.com/homebrew-gh/timestamp/themes"
 )
 
 //go:embed all:shell
@@ -31,11 +33,21 @@ type BuiltinThemeManifest struct {
 	GroupByDay bool `json:"group_by_day"`
 }
 
+// BuiltinThemeIDs lists the selectable built-in themes in display order.
+// The built-in "wall" theme stays served separately as the shared wall view.
+var BuiltinThemeIDs = []string{"plain", "nightglass", "festival", "chamber", "heirloom"}
+
 // BuiltinThemeFS returns the embedded filesystem for a built-in theme ID.
 func BuiltinThemeFS(id string) (fs.FS, bool) {
 	switch id {
 	case "plain", "wall":
 		sub, err := fs.Sub(embeddedThemes, "themes/"+id)
+		if err != nil {
+			return nil, false
+		}
+		return sub, true
+	case "nightglass", "festival", "chamber", "heirloom":
+		sub, err := fs.Sub(themes.DefaultFS, id)
 		if err != nil {
 			return nil, false
 		}

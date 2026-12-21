@@ -636,7 +636,24 @@ func (s *Server) handleListMeThemes(w http.ResponseWriter, r *http.Request, p *a
 			out = append(out, tr)
 		}
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"themes": out})
+	type builtinRow struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		Version string `json:"version"`
+		URL     string `json:"url"`
+	}
+	builtins := make([]builtinRow, 0, len(web.BuiltinThemeIDs))
+	for _, id := range web.BuiltinThemeIDs {
+		if man, ok := web.BuiltinThemeManifestFor(id); ok {
+			builtins = append(builtins, builtinRow{
+				ID:      man.ID,
+				Name:    man.Name,
+				Version: man.Version,
+				URL:     "/themes/builtin/" + man.ID + "/" + man.Entry,
+			})
+		}
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"themes": out, "builtins": builtins})
 }
 
 func (s *Server) handleDeleteMeTheme(w http.ResponseWriter, r *http.Request, p *auth.Principal, _ []byte) {

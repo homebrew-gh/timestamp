@@ -6573,7 +6573,7 @@
                 "schema": {
                   "type": "object",
                   "additionalProperties": true,
-                  "description": "{themes: [...]}"
+                  "description": "{themes: [...], builtins: [...]}"
                 }
               }
             }

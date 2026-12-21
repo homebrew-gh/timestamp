@@ -7,7 +7,7 @@ A free, open-source, self-hosted personal and family chronological diary and tim
 - **Files outlive software:** Plain folders under `archives/` (`entry.json`, `entry.state.json`, original media, `.ots` proofs) are canonical. SQLite (`modernc.org/sqlite`, WAL + FTS5) is a disposable index that rebuilds cleanly with `timestamp reindex`.
 - **Multi-archive & private-by-default:** Run `family`, `personal`, `research`, and `case` archives on one server with strict on-disk visibility boundaries (`family/`, `private/<user>/`, `legacy/<user>/`), selective sharing onto a merged Family Timeline, opt-in `age` encryption, and invisible OpenTimestamps sealing (*Sealing…* / *Sealed*).
 - **Intentional storytelling & fuzzy dates:** Record audio, video, or text entries about exact or fuzzy historical dates (e.g., `"Summer 1987"`), with local-day dating, optional word-level transcripts, and "The World That Day" local news/weather snapshots attached only to days that have memories.
-- **Sandboxed, swappable themes:** Display-only `<iframe sandbox="allow-scripts">` themes and color palettes over Theme API v1 (see `themes/nightglass`, `themes/chamber`, and the built-in `wall` and `plain` themes), plus a plain fallback reader at `/read/` so a broken theme never locks you out.
+- **Sandboxed, swappable themes:** Display-only `<iframe sandbox="allow-scripts">` themes and color palettes over Theme API v1. Ships with built-in defaults (`plain`, `wall`, `nightglass`, `festival`, `chamber`, and `heirloom`), plus additional themes in `themes/` (`chronicle`, `darkroom`) installable as `.zip` bundles and a plain fallback reader at `/read/` so a broken theme never locks you out.
 - **Scoped AI-agent & suite interop:** Local `stdio` MCP server (`timestamp mcp`), draft approval workflow, optional per-entry `hidden_from_agents` privacy toggle, `/changes` sync feed, and suite-wide `timestamp:<type>:<id>` links and cards.
 
 ## Status
@@ -72,7 +72,7 @@ See [`docs/THEME_API.md`](docs/THEME_API.md) for the Theme API v1 guide and pack
 - [`PLANNING.md`](PLANNING.md) — Product vision and design rationale
 - [`docs/THEME_API.md`](docs/THEME_API.md) — Guide to building sandboxed themes
 - [`docs/openapi.json`](docs/openapi.json) — OpenAPI 3.1 definition
-- [`themes/`](themes/) — Example themes (`nightglass`, `chamber`)
+- [`themes/`](themes/) — Built-in default themes (`nightglass`, `festival`, `chamber`, `heirloom`) plus extra downloadable themes (`chronicle`, `darkroom`)
 
 ## License
 
