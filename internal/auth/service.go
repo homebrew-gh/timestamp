@@ -201,6 +201,7 @@ type StepUpProof struct {
 	HeaderEvent        *nostr.Event
 	BodyBytes          []byte
 	ExpectedURL        string
+	ExpectedURLs       []string
 	ExpectedMethod     string
 }
 
@@ -480,11 +481,16 @@ func (s *Service) VerifyNostrSignIn(ctx context.Context, ev *nostr.Event, expect
 
 // VerifyNostrSignInWithDevice verifies a Nostr sign-in event and optionally links the issued session to a new trusted device.
 func (s *Service) VerifyNostrSignInWithDevice(ctx context.Context, ev *nostr.Event, expectedURL, expectedMethod string, issueDeviceLabel *string) (*VerifyChallengeResult, error) {
+	return s.VerifyNostrSignInWithDeviceURLs(ctx, ev, []string{expectedURL}, expectedMethod, issueDeviceLabel)
+}
+
+// VerifyNostrSignInWithDeviceURLs verifies a Nostr sign-in event against any configured server URL.
+func (s *Service) VerifyNostrSignInWithDeviceURLs(ctx context.Context, ev *nostr.Event, expectedURLs []string, expectedMethod string, issueDeviceLabel *string) (*VerifyChallengeResult, error) {
 	ch := extractTag(ev, "challenge")
 	if ch == "" {
 		return nil, fmt.Errorf("%w: missing challenge tag", ErrUnauthorized)
 	}
-	pubkey, err := VerifyNIP98Event(ev, expectedURL, expectedMethod, nil, ch, s.now(), nil)
+	pubkey, err := VerifyNIP98EventAnyURL(ev, expectedURLs, expectedMethod, nil, ch, s.now(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -725,7 +731,11 @@ func (s *Service) verifyStepUpTx(ctx context.Context, tx *sql.Tx, userID string,
 		return ErrStepUpRequired
 	}
 	if proof.HeaderEvent != nil {
-		pk, ch, verErr := VerifyNIP98StepUpEvent(proof.HeaderEvent, proof.ExpectedURL, proof.ExpectedMethod, proof.BodyBytes, s.now(), s.replay)
+		urls := proof.ExpectedURLs
+		if len(urls) == 0 {
+			urls = []string{proof.ExpectedURL}
+		}
+		pk, ch, verErr := VerifyNIP98StepUpEventAnyURL(proof.HeaderEvent, urls, proof.ExpectedMethod, proof.BodyBytes, s.now(), s.replay)
 		if verErr != nil {
 			return ErrStepUpRequired
 		}
@@ -751,20 +761,25 @@ func (s *Service) verifyStepUpTx(ctx context.Context, tx *sql.Tx, userID string,
 // AddNostrKey verifies an 'add_key' NIP-98 event and attaches the new pubkey to userID.
 // HTTP callers MUST use AddNostrKeyWithStepUpAndDevice so an existing credential is verified first (R3-N5).
 func (s *Service) AddNostrKey(ctx context.Context, userID string, ev *nostr.Event, expectedURL, expectedMethod, label string) (*NostrKeyView, error) {
-	return s.addNostrKey(ctx, userID, ev, expectedURL, expectedMethod, label, nil, "")
+	return s.addNostrKey(ctx, userID, ev, []string{expectedURL}, expectedMethod, label, nil, "")
 }
 
 // AddNostrKeyWithStepUp enforces Rule 14 / R3-N5 step-up from an existing credential.
 func (s *Service) AddNostrKeyWithStepUp(ctx context.Context, userID string, ev *nostr.Event, expectedURL, expectedMethod, label string, stepUp StepUpProof) (*NostrKeyView, error) {
-	return s.addNostrKey(ctx, userID, ev, expectedURL, expectedMethod, label, &stepUp, "")
+	return s.addNostrKey(ctx, userID, ev, []string{expectedURL}, expectedMethod, label, &stepUp, "")
 }
 
 // AddNostrKeyWithStepUpAndDevice enforces step-up and revokes all trusted devices except keepDeviceID.
 func (s *Service) AddNostrKeyWithStepUpAndDevice(ctx context.Context, userID string, ev *nostr.Event, expectedURL, expectedMethod, label string, stepUp StepUpProof, keepDeviceID string) (*NostrKeyView, error) {
-	return s.addNostrKey(ctx, userID, ev, expectedURL, expectedMethod, label, &stepUp, keepDeviceID)
+	return s.addNostrKey(ctx, userID, ev, []string{expectedURL}, expectedMethod, label, &stepUp, keepDeviceID)
 }
 
-func (s *Service) addNostrKey(ctx context.Context, userID string, ev *nostr.Event, expectedURL, expectedMethod, label string, stepUp *StepUpProof, keepDeviceID string) (*NostrKeyView, error) {
+// AddNostrKeyWithStepUpAndDeviceURLs enforces step-up against any configured server URL.
+func (s *Service) AddNostrKeyWithStepUpAndDeviceURLs(ctx context.Context, userID string, ev *nostr.Event, expectedURLs []string, expectedMethod, label string, stepUp StepUpProof, keepDeviceID string) (*NostrKeyView, error) {
+	return s.addNostrKey(ctx, userID, ev, expectedURLs, expectedMethod, label, &stepUp, keepDeviceID)
+}
+
+func (s *Service) addNostrKey(ctx context.Context, userID string, ev *nostr.Event, expectedURLs []string, expectedMethod, label string, stepUp *StepUpProof, keepDeviceID string) (*NostrKeyView, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -781,7 +796,7 @@ func (s *Service) addNostrKey(ctx context.Context, userID string, ev *nostr.Even
 	if ch == "" {
 		return nil, fmt.Errorf("%w: missing challenge tag", ErrUnauthorized)
 	}
-	pubkey, err := VerifyNIP98Event(ev, expectedURL, expectedMethod, nil, ch, s.now(), nil)
+	pubkey, err := VerifyNIP98EventAnyURL(ev, expectedURLs, expectedMethod, nil, ch, s.now(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1389,6 +1404,11 @@ type ProfilePatch struct {
 
 // UpdateProfile applies allowed profile changes while enforcing Rule 14 step-up and sign-in safety.
 func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID, tokenKind string, actorPubkey *string, expectedURL, expectedMethod string, p ProfilePatch) (*UserView, error) {
+	return s.UpdateProfileURLs(ctx, userID, currentTokenID, tokenKind, actorPubkey, []string{expectedURL}, expectedMethod, p)
+}
+
+// UpdateProfileURLs applies allowed profile changes accepting step-up proofs for any configured server URL.
+func (s *Service) UpdateProfileURLs(ctx context.Context, userID, currentTokenID, tokenKind string, actorPubkey *string, expectedURLs []string, expectedMethod string, p ProfilePatch) (*UserView, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -1404,7 +1424,7 @@ func (s *Service) UpdateProfile(ctx context.Context, userID, currentTokenID, tok
 			NIP98HasPayloadTag: p.NIP98HasPayloadTag,
 			HeaderEvent:        p.StepUpHeaderEvent,
 			BodyBytes:          p.BodyBytes,
-			ExpectedURL:        expectedURL,
+			ExpectedURLs:       expectedURLs,
 			ExpectedMethod:     expectedMethod,
 		}); err != nil {
 			return nil, err
@@ -2023,10 +2043,16 @@ func (s *Service) RevokeToken(ctx context.Context, userID, tokenID string) error
 // AuthenticateRequest verifies Bearer token, session cookie, or per-request NIP-98 auth
 // against expectedURL (which must be derived from the configured server PublicURL, never Host).
 func (s *Service) AuthenticateRequest(ctx context.Context, r *http.Request, expectedURL string, bodyBytes []byte) (*Principal, error) {
+	return s.AuthenticateRequestURLs(ctx, r, []string{expectedURL}, bodyBytes)
+}
+
+// AuthenticateRequestURLs verifies Bearer token, session cookie, or per-request NIP-98 auth
+// against any configured server URL (PublicURL or AlsoURLs).
+func (s *Service) AuthenticateRequestURLs(ctx context.Context, r *http.Request, expectedURLs []string, bodyBytes []byte) (*Principal, error) {
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
 	if authz != "" {
 		if strings.HasPrefix(authz, "Nostr ") {
-			return s.authenticateNIP98Request(ctx, r, expectedURL, strings.TrimSpace(strings.TrimPrefix(authz, "Nostr ")), bodyBytes)
+			return s.authenticateNIP98Request(ctx, r, expectedURLs, strings.TrimSpace(strings.TrimPrefix(authz, "Nostr ")), bodyBytes)
 		}
 		if !strings.HasPrefix(authz, "Bearer ") {
 			return nil, ErrUnauthorized
@@ -2079,7 +2105,7 @@ func (s *Service) AuthenticateRequest(ctx context.Context, r *http.Request, expe
 	return &p, nil
 }
 
-func (s *Service) authenticateNIP98Request(ctx context.Context, r *http.Request, expectedURL, encodedEvent string, bodyBytes []byte) (*Principal, error) {
+func (s *Service) authenticateNIP98Request(ctx context.Context, r *http.Request, expectedURLs []string, encodedEvent string, bodyBytes []byte) (*Principal, error) {
 	rawJSON, err := base64.StdEncoding.DecodeString(encodedEvent)
 	if err != nil {
 		rawJSON, err = base64.RawURLEncoding.DecodeString(encodedEvent)
@@ -2091,7 +2117,7 @@ func (s *Service) authenticateNIP98Request(ctx context.Context, r *http.Request,
 	if err := json.Unmarshal(rawJSON, &ev); err != nil {
 		return nil, fmt.Errorf("%w: invalid nip-98 event json", ErrUnauthorized)
 	}
-	pubkey, err := VerifyNIP98Event(&ev, expectedURL, r.Method, bodyBytes, "", s.now(), s.replay)
+	pubkey, err := VerifyNIP98EventAnyURL(&ev, expectedURLs, r.Method, bodyBytes, "", s.now(), s.replay)
 	if err != nil {
 		return nil, err
 	}

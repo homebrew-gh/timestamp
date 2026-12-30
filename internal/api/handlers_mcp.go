@@ -63,7 +63,7 @@ func (s *Server) mcpHandler() http.Handler {
 			s.writeError(w, auth.ErrUnauthorized)
 			return
 		}
-		p, err := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), nil)
+		p, err := s.auth.AuthenticateRequestURLs(r.Context(), r, s.ExpectedRequestURLs(r), nil)
 		if err != nil {
 			s.writeError(w, err)
 			return

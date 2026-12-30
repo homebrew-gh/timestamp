@@ -140,7 +140,7 @@ func readerWriteNotFound(w http.ResponseWriter) {
 }
 
 func (s *Server) authenticateReader(w http.ResponseWriter, r *http.Request) (*auth.Principal, bool) {
-	p, err := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), nil)
+	p, err := s.auth.AuthenticateRequestURLs(r.Context(), r, s.ExpectedRequestURLs(r), nil)
 	if err != nil {
 		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Set("Vary", "Authorization, Cookie")

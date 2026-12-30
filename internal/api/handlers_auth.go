@@ -47,7 +47,7 @@ func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		p, err := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), body)
+		p, err := s.auth.AuthenticateRequestURLs(r.Context(), r, s.ExpectedRequestURLs(r), body)
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -103,7 +103,7 @@ func (s *Server) handleNostrVerify(w http.ResponseWriter, r *http.Request) {
 		devLabel = &l
 	}
 	// Do NOT touch any per-pubkey bucket before verifying the signature (Must-Fix A2 / SM 1).
-	res, err := s.auth.VerifyNostrSignInWithDevice(r.Context(), &ev, s.ExpectedRequestURL(r), r.Method, devLabel)
+	res, err := s.auth.VerifyNostrSignInWithDeviceURLs(r.Context(), &ev, s.ExpectedRequestURLs(r), r.Method, devLabel)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -148,7 +148,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	p, err := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), body)
+	p, err := s.auth.AuthenticateRequestURLs(r.Context(), r, s.ExpectedRequestURLs(r), body)
 	if err != nil {
 		if hasSessCookie {
 			// Expired, revoked, or garbage session cookie: answer 2xx and clear cookies (SCHEMA.md §8 / R4-A8).
@@ -243,7 +243,7 @@ func (s *Server) handleAcceptInvitation(w http.ResponseWriter, r *http.Request) 
 	callerUID := ""
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
 	if authz != "" {
-		p, aErr := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), body)
+		p, aErr := s.auth.AuthenticateRequestURLs(r.Context(), r, s.ExpectedRequestURLs(r), body)
 		if aErr != nil {
 			s.writeError(w, aErr)
 			return
@@ -254,7 +254,7 @@ func (s *Server) handleAcceptInvitation(w http.ResponseWriter, r *http.Request) 
 		}
 		callerUID = p.UserID
 	} else {
-		p, aErr := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), body)
+		p, aErr := s.auth.AuthenticateRequestURLs(r.Context(), r, s.ExpectedRequestURLs(r), body)
 		if aErr == nil {
 			if err := s.verifyCookieCSRF(r, body); err != nil {
 				s.writeError(w, err)
@@ -404,7 +404,7 @@ func (s *Server) verifyStepUp(r *http.Request, p *auth.Principal, body []byte, c
 		return s.auth.VerifyStepUp(r.Context(), p.UserID, auth.StepUpProof{
 			HeaderEvent:    headerEv,
 			BodyBytes:      body,
-			ExpectedURL:    s.ExpectedRequestURL(r),
+			ExpectedURLs:   s.ExpectedRequestURLs(r),
 			ExpectedMethod: r.Method,
 		})
 	}
@@ -442,7 +442,7 @@ func (s *Server) handlePatchProfile(w http.ResponseWriter, r *http.Request, p *a
 	}
 	patch.KeepTrustedDevice = p.TrustedDeviceID
 	patch.AllowEmailVerification = s.currentMailer() != nil
-	u, err := s.auth.UpdateProfile(r.Context(), p.UserID, p.TokenID, p.TokenKind, p.SignedInWithPubkey, s.ExpectedRequestURL(r), r.Method, patch)
+	u, err := s.auth.UpdateProfileURLs(r.Context(), p.UserID, p.TokenID, p.TokenKind, p.SignedInWithPubkey, s.ExpectedRequestURLs(r), r.Method, patch)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -476,7 +476,7 @@ func (s *Server) handleAddNostrKey(w http.ResponseWriter, r *http.Request, p *au
 		s.writeError(w, err)
 		return
 	}
-	k, err := s.auth.AddNostrKeyWithStepUpAndDevice(r.Context(), p.UserID, &req.Event, s.ExpectedRequestURL(r), r.Method, req.Label, auth.StepUpProof{PreVerified: true}, p.TrustedDeviceID)
+	k, err := s.auth.AddNostrKeyWithStepUpAndDeviceURLs(r.Context(), p.UserID, &req.Event, s.ExpectedRequestURLs(r), r.Method, req.Label, auth.StepUpProof{PreVerified: true}, p.TrustedDeviceID)
 	if err != nil {
 		s.writeError(w, err)
 		return

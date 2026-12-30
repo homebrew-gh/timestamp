@@ -45,6 +45,7 @@ type Config struct {
 	Timezone                 string // PHASE4 P4-1: the server's home zone (IANA); empty = UTC
 	ListenAddr               string
 	PublicURL                string
+	AlsoURLs                 []string // additional public URLs accepted for CSRF Origin and NIP-98 u checks (e.g. LAN, Tailscale, Tor)
 	TrustProxy               bool
 	TrustedProxies           []string
 	DefaultArchiveSlug       string

@@ -14,6 +14,8 @@ services:
       TIMESTAMP_TIMEZONE: "America/New_York"
       # Canonical URL clients use to reach TimeStamp (update for HTTPS / Tailscale / reverse proxy).
       TIMESTAMP_PUBLIC_URL: "http://127.0.0.1:8765"
+      # Optional additional addresses accepted for CSRF Origin and NIP-98 u checks (LAN, Tailscale, Tor).
+      # TIMESTAMP_ALSO_URLS: "https://timestamp.local,http://youraddress.onion"
       # Set to "true" when running behind Caddy / Nginx / Traefik / Tailscale Serve.
       TIMESTAMP_TRUST_PROXY: "false"
       # TIMESTAMP_TRUSTED_PROXIES: "127.0.0.1/32,::1/128,172.16.0.0/12"

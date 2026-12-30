@@ -1,25 +1,87 @@
+# Build a TimeStamp release and publish it on GitHub: static server binaries,
+# the multi-arch container image on GHCR, and installable .zip theme packs.
+#
+# Matches the CypherLog and FiatLife release workflow pattern:
+# run it from the Actions tab (Release > Run workflow, on main).
+#
+# Future signing secret slots (once packages/start9/ and Android are added):
+#   TIMESTAMP_STARTOS_DEV_KEY          StartOS developer key (~/.startos/developer.key.pem)
+#   TIMESTAMP_RELEASE_KEYSTORE_BASE64  Android release keystore (.jks), base64-encoded
+#   TIMESTAMP_RELEASE_STORE_PASSWORD   keystore password
+#   TIMESTAMP_RELEASE_KEY_ALIAS        key alias
+#   TIMESTAMP_RELEASE_KEY_PASSWORD     key password
+
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Version tag to release (e.g. v0.1.0-alpha.1)"
+      version:
+        description: "Version to release without leading v (e.g. 0.1.0-alpha.1)"
         required: true
         type: string
+      notes:
+        description: "Release notes (leave blank to auto-generate from commits/PRs)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark as a pre-release"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: write
   packages: write
 
 jobs:
+  version:
+    name: Check version and tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Validate version
+        id: v
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Releases are built from main. Pick main under Run workflow."
+            exit 1
+          fi
+          v="${VERSION_INPUT#v}"
+          if [[ ! "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid version '$VERSION_INPUT' (expected semver like 0.1.0 or 0.1.0-alpha.1)."
+            exit 1
+          fi
+          tag="v$v"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::Tag $tag already exists. Pick a newer version."
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   verify:
+    name: Verify tests
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
 
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
@@ -44,62 +106,52 @@ jobs:
         run: go test -count=1 ./...
 
   binaries:
-    needs: verify
+    name: Binaries & theme packs
+    needs: [version, verify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
-      - name: Determine version
-        id: ver
-        run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
       - name: Build cross-platform binaries
         env:
-          VERSION: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.tag }}
         run: |
-          mkdir -p dist/release
+          mkdir -p out
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
             GOOS="${target%/*}"
             GOARCH="${target#*/}"
-            bin="dist/build/timestamp_${GOOS}_${GOARCH}/timestamp"
+            bin="build/timestamp_${GOOS}_${GOARCH}/timestamp"
             mkdir -p "$(dirname "$bin")"
             echo "Building ${GOOS}/${GOARCH} (${VERSION})..."
             CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
               go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
               -o "$bin" ./cmd/timestamp
-            tar -C "$(dirname "$bin")" -czf "dist/release/timestamp_${VERSION}_${GOOS}_${GOARCH}.tar.gz" timestamp
+            tar -C "$(dirname "$bin")" -czf "out/timestamp_${VERSION}_${GOOS}_${GOARCH}.tar.gz" timestamp
           done
 
       - name: Pack theme zip bundles
-        run: ./scripts/pack-themes.sh dist/release
-
-      - name: Write SHA256SUMS.txt
-        run: |
-          cd dist/release
-          sha256sum *.tar.gz *.zip themes-manifest.json > SHA256SUMS.txt
+        run: ./scripts/pack-themes.sh out
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-assets
-          path: dist/release/*
+          path: out/
+          retention-days: 3
 
   docker:
-    needs: verify
+    name: Multi-arch container image
+    needs: [version, verify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Determine version
-        id: ver
-        run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+        with:
+          ref: ${{ needs.version.outputs.sha }}
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -117,8 +169,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=${{ steps.ver.outputs.tag }}
-            type=raw,value=latest,enable=${{ !contains(steps.ver.outputs.tag, '-') }}
+            type=raw,value=${{ needs.version.outputs.tag }}
+            type=raw,value=latest,enable=${{ inputs.prerelease != true }}
 
       - name: Build and push multi-arch image
         uses: docker/build-push-action@v6
@@ -129,33 +181,48 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VERSION=${{ steps.ver.outputs.tag }}
+            VERSION=${{ needs.version.outputs.tag }}
 
-  release:
-    needs: [binaries, docker]
+  publish:
+    name: Publish
+    needs: [version, binaries, docker]
     runs-on: ubuntu-latest
     steps:
-      - name: Determine version
-        id: ver
-        run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          if echo "$TAG" | grep -q '-'; then
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
 
       - uses: actions/download-artifact@v4
         with:
           name: release-assets
-          path: dist/release
+          path: assets
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.ver.outputs.tag }}
-          name: TimeStamp ${{ steps.ver.outputs.tag }}
-          prerelease: ${{ steps.ver.outputs.prerelease }}
-          generate_release_notes: true
-          files: dist/release/*
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          SHA: ${{ needs.version.outputs.sha }}
+          VERSION: ${{ needs.version.outputs.version }}
+          NOTES_INPUT: ${{ inputs.notes }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd assets
+          sha256sum * > SHA256SUMS
+          {
+            if [[ -n "$NOTES_INPUT" ]]; then printf '%s\n\n' "$NOTES_INPUT"; fi
+            echo "**Docker:** \`docker pull ghcr.io/${REPO}:${TAG}\` (multi-arch \`linux/amd64\`, \`linux/arm64\`)."
+            echo
+            echo "**Binaries:** \`timestamp_${TAG}_<os>_<arch>.tar.gz\` for Linux and macOS (built-in themes: \`plain\`, \`wall\`, \`nightglass\`, \`festival\`, \`chamber\`, \`heirloom\`)."
+            echo
+            echo "**Extra themes:** upload \`timestamp-theme-chronicle-*.zip\` or \`timestamp-theme-darkroom-*.zip\` in **Themes**. All theme bundles and \`themes-manifest.json\` are attached."
+            echo
+            echo "Checksums are in \`SHA256SUMS\`."
+          } > "$RUNNER_TEMP/notes.md"
+          args=(release create "$TAG" ./*
+            --target "$SHA"
+            --title "TimeStamp $VERSION"
+            --notes-file "$RUNNER_TEMP/notes.md")
+          [[ -z "$NOTES_INPUT" ]] && args+=(--generate-notes)
+          [[ "$PRERELEASE" == "true" ]] && args+=(--prerelease)
+          gh "${args[@]}"

@@ -37,7 +37,7 @@ var (
 	ErrBodyTooLarge     = errors.New("response body exceeds limit")
 )
 
-// Exact 24 blocked prefixes from SCHEMA.md §10.4.
+// Exact 26 blocked prefixes from SCHEMA.md §10.4 + homebrew-server IPv6 parity (100::/64, 3fff::/20).
 var blockedPrefixes = mustParsePrefixes([]string{
 	"0.0.0.0/8",
 	"10.0.0.0/8",
@@ -57,9 +57,11 @@ var blockedPrefixes = mustParsePrefixes([]string{
 	"::1/128",
 	"64:ff9b::/96",
 	"64:ff9b:1::/48",
+	"100::/64",
 	"2001::/32",
 	"2001:db8::/32",
 	"2002::/16",
+	"3fff::/20",
 	"fc00::/7",
 	"fe80::/10",
 	"ff00::/8",

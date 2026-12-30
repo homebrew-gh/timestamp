@@ -8,7 +8,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -59,7 +58,7 @@ func (s *Server) withUploadWriteScope(next func(http.ResponseWriter, *http.Reque
 				return
 			}
 		}
-		p, err := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), nil)
+		p, err := s.auth.AuthenticateRequestURLs(r.Context(), r, s.ExpectedRequestURLs(r), nil)
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -80,12 +79,7 @@ func (s *Server) verifyUploadCookieCSRF(r *http.Request) error {
 	if origin == "" {
 		return fmt.Errorf("%w: Origin header required for cookie writes", auth.ErrForbidden)
 	}
-	expU, err := url.Parse(s.ExpectedRequestURL(r))
-	if err != nil {
-		return auth.ErrForbidden
-	}
-	origU, err := url.Parse(origin)
-	if err != nil || !originsMatchForCSRF(origU, expU) {
+	if !s.originAllowedForCSRF(origin, r) {
 		return fmt.Errorf("%w: Origin mismatch", auth.ErrForbidden)
 	}
 	return nil

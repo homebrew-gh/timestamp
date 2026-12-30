@@ -386,7 +386,7 @@ func (s *Server) withThemeUploadScope(next authedHandler) http.HandlerFunc {
 			s.writeError(w, err)
 			return
 		}
-		p, err := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), body)
+		p, err := s.auth.AuthenticateRequestURLs(r.Context(), r, s.ExpectedRequestURLs(r), body)
 		if err != nil {
 			s.writeError(w, err)
 			return

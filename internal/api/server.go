@@ -489,6 +489,26 @@ func (s *Server) SetPublicURL(raw string) {
 	s.cfg.PublicURL = strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
+// SetAlsoURLs updates the server's additional accepted public URLs (LAN, Tailscale, Tor).
+func (s *Server) SetAlsoURLs(urls []string) {
+	out := make([]string, 0, len(urls))
+	for _, raw := range urls {
+		if trimmed := strings.TrimRight(strings.TrimSpace(raw), "/"); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	s.cfg.AlsoURLs = out
+}
+
+func formatExpectedURL(base string, reqURI string) string {
+	b := strings.TrimRight(strings.TrimSpace(base), "/")
+	u, err := url.Parse(b)
+	if err != nil || !u.IsAbs() || u.Host == "" {
+		return b + reqURI
+	}
+	return fmt.Sprintf("%s://%s%s%s", u.Scheme, u.Host, strings.TrimRight(u.Path, "/"), reqURI)
+}
+
 // ExpectedRequestURL computes the canonical absolute URL used for NIP-98 u-tag
 // verification from cfg.PublicURL. PublicURL is always authoritative for scheme
 // and host so forwarded headers can never spoof host binding (Must-Fix A3).
@@ -501,11 +521,37 @@ func (s *Server) ExpectedRequestURL(r *http.Request) string {
 		}
 		base = "http://" + addr
 	}
-	u, err := url.Parse(base)
-	if err != nil || !u.IsAbs() || u.Host == "" {
-		return base + r.URL.RequestURI()
+	return formatExpectedURL(base, r.URL.RequestURI())
+}
+
+// ExpectedRequestURLs returns the primary ExpectedRequestURL followed by any
+// configured AlsoURLs expanded with the request's URI. Forwarded headers are
+// never consulted.
+func (s *Server) ExpectedRequestURLs(r *http.Request) []string {
+	uri := r.URL.RequestURI()
+	urls := make([]string, 1, 1+len(s.cfg.AlsoURLs))
+	urls[0] = s.ExpectedRequestURL(r)
+	for _, raw := range s.cfg.AlsoURLs {
+		b := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if b != "" {
+			urls = append(urls, formatExpectedURL(b, uri))
+		}
 	}
-	return fmt.Sprintf("%s://%s%s%s", u.Scheme, u.Host, strings.TrimRight(u.Path, "/"), r.URL.RequestURI())
+	return urls
+}
+
+func (s *Server) originAllowedForCSRF(origin string, r *http.Request) bool {
+	origU, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	for _, exp := range s.ExpectedRequestURLs(r) {
+		expU, err := url.Parse(exp)
+		if err == nil && originsMatchForCSRF(origU, expU) {
+			return true
+		}
+	}
+	return false
 }
 
 type authedHandler func(w http.ResponseWriter, r *http.Request, p *auth.Principal, body []byte)
@@ -527,7 +573,7 @@ func (s *Server) withAuthMaxBody(maxBytes int64, next authedHandler) http.Handle
 				return
 			}
 		}
-		p, err := s.auth.AuthenticateRequest(r.Context(), r, s.ExpectedRequestURL(r), body)
+		p, err := s.auth.AuthenticateRequestURLs(r.Context(), r, s.ExpectedRequestURLs(r), body)
 		if err != nil {
 			s.writeError(w, err)
 			return
@@ -598,12 +644,7 @@ func (s *Server) verifyJSONOriginCSRF(r *http.Request, body []byte) error {
 	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin != "" {
-		expU, err := url.Parse(s.ExpectedRequestURL(r))
-		if err != nil {
-			return auth.ErrForbidden
-		}
-		origU, err := url.Parse(origin)
-		if err != nil || !originsMatchForCSRF(origU, expU) {
+		if !s.originAllowedForCSRF(origin, r) {
 			return fmt.Errorf("%w: Origin mismatch", auth.ErrForbidden)
 		}
 	}
@@ -622,12 +663,7 @@ func (s *Server) verifyCookieCSRF(r *http.Request, body []byte) error {
 	if origin == "" {
 		return fmt.Errorf("%w: Origin header required for cookie writes", auth.ErrForbidden)
 	}
-	expU, err := url.Parse(s.ExpectedRequestURL(r))
-	if err != nil {
-		return auth.ErrForbidden
-	}
-	origU, err := url.Parse(origin)
-	if err != nil || !originsMatchForCSRF(origU, expU) {
+	if !s.originAllowedForCSRF(origin, r) {
 		return fmt.Errorf("%w: Origin mismatch", auth.ErrForbidden)
 	}
 	ct := strings.TrimSpace(r.Header.Get("Content-Type"))

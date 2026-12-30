@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -41,6 +42,7 @@ type serveEnvDefaults struct {
 	DataDir        string
 	ListenAddr     string
 	PublicURL      string
+	AlsoURLs       string
 	TrustProxy     bool
 	TrustedProxies string
 }
@@ -48,12 +50,29 @@ type serveEnvDefaults struct {
 func serveDefaultsFromEnv() serveEnvDefaults {
 	def := config.Default()
 	return serveEnvDefaults{
-		DataDir:        envOr("TIMESTAMP_DATA_DIR", def.DataDir),
+		DataDir:        envOr("TIMESTAMP_DATA_DIR", envOr("TIMESTAMP_DATA", def.DataDir)),
 		ListenAddr:     envOr("TIMESTAMP_LISTEN", def.ListenAddr),
 		PublicURL:      envOr("TIMESTAMP_PUBLIC_URL", def.PublicURL),
+		AlsoURLs:       envOr("TIMESTAMP_ALSO_URLS", ""),
 		TrustProxy:     strings.EqualFold(strings.TrimSpace(os.Getenv("TIMESTAMP_TRUST_PROXY")), "true"),
 		TrustedProxies: envOr("TIMESTAMP_TRUSTED_PROXIES", "127.0.0.1/32,::1/128"),
 	}
+}
+
+func parseAlsoURLs(raw string) ([]string, error) {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		s := strings.TrimRight(strings.TrimSpace(part), "/")
+		if s == "" {
+			continue
+		}
+		u, err := url.Parse(s)
+		if err != nil || !u.IsAbs() || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+			return nil, fmt.Errorf("invalid URL %q (want absolute http:// or https:// URL)", s)
+		}
+		out = append(out, s)
+	}
+	return out, nil
 }
 
 func main() {
@@ -129,6 +148,7 @@ func runServe(args []string) int {
 		"timezone":               true,
 		"listen":                 true,
 		"public-url":             true,
+		"also-urls":              true,
 		"trusted-proxies":        true,
 		"transcribe-url":         true,
 		"transcribe-model":       true,
@@ -146,6 +166,7 @@ func runServe(args []string) int {
 	dataDir := fs.String("data", envDef.DataDir, "path to TimeStamp data directory (env: TIMESTAMP_DATA_DIR)")
 	listen := fs.String("listen", envDef.ListenAddr, "HTTP listen address (env: TIMESTAMP_LISTEN)")
 	publicURL := fs.String("public-url", envDef.PublicURL, "canonical public base URL for NIP-98 verification and cookies (env: TIMESTAMP_PUBLIC_URL)")
+	alsoURLsCSV := fs.String("also-urls", envDef.AlsoURLs, "comma-separated additional public URLs accepted for CSRF Origin and NIP-98 u checks (env: TIMESTAMP_ALSO_URLS)")
 	trustProxy := fs.Bool("trust-proxy", envDef.TrustProxy, "trust X-Forwarded-For and X-Forwarded-Proto from --trusted-proxies (env: TIMESTAMP_TRUST_PROXY)")
 	trustedProxiesCSV := fs.String("trusted-proxies", envDef.TrustedProxies, "comma-separated proxy IPs/CIDRs trusted when --trust-proxy is enabled (env: TIMESTAMP_TRUSTED_PROXIES)")
 	transcribeURL := fs.String("transcribe-url", os.Getenv("TRANSCRIBE_URL"), "OpenAI-compatible transcription URL")
@@ -215,6 +236,11 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
+	alsoURLs, err := parseAlsoURLs(*alsoURLsCSV)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --also-urls: %v\n", err)
+		return 1
+	}
 	var trustedList []string
 	for _, item := range strings.Split(*trustedProxiesCSV, ",") {
 		if s := strings.TrimSpace(item); s != "" {
@@ -243,6 +269,7 @@ func runServe(args []string) int {
 		Timezone:                 homeZone,
 		ListenAddr:               *listen,
 		PublicURL:                *publicURL,
+		AlsoURLs:                 alsoURLs,
 		TrustProxy:               *trustProxy,
 		TrustedProxies:           trustedList,
 		TranscribeURL:            strings.TrimSpace(*transcribeURL),

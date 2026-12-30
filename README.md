@@ -53,17 +53,18 @@ The container runs as a non-root user (`uid 1000`), includes `ffmpeg` and `tzdat
 
 | Environment Variable | Default | Purpose |
 | --- | --- | --- |
-| `TIMESTAMP_DATA_DIR` | `./data` (`/data` in Docker) | Path to data directory |
+| `TIMESTAMP_DATA_DIR` | `./data` (`/data` in Docker) | Path to data directory (`TIMESTAMP_DATA` also accepted) |
 | `TIMESTAMP_LISTEN` | `127.0.0.1:8765` (`0.0.0.0:8765` in Docker) | HTTP listen address |
 | `TIMESTAMP_PUBLIC_URL` | `http://127.0.0.1:8765` | Canonical URL for NIP-98 & cookies |
+| `TIMESTAMP_ALSO_URLS` | *(empty)* | Comma-separated extra URLs (LAN, Tailscale, Tor) accepted for CSRF `Origin` & NIP-98 `u` checks |
 | `TIMESTAMP_TIMEZONE` | machine zone (else `UTC`) | Home IANA zone for local-day dating & world capture |
 | `TIMESTAMP_TRUST_PROXY` | `false` | Trust `X-Forwarded-*` from `TIMESTAMP_TRUSTED_PROXIES` |
 | `TIMESTAMP_TRUSTED_PROXIES` | `127.0.0.1/32,::1/128` | Comma-separated proxy IPs/CIDRs |
 
 ### Prebuilt Releases & Extra Theme Packs
 
-Tagging `v*` triggers `.github/workflows/release.yml`, which publishes:
-- Static binaries for `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64` (+ `SHA256SUMS.txt`)
+Run **Actions → Release → Run workflow** on `main` (matching CypherLog and FiatLife). It validates tests, creates the `v<version>` tag, and publishes:
+- Static binaries for `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64` (+ `SHA256SUMS`)
 - Multi-arch container image at `ghcr.io/homebrew-gh/timestamp`
 - Installable `.zip` theme bundles (`timestamp-theme-<id>-<version>.zip`) and `themes-manifest.json` (built locally via `./scripts/pack-themes.sh`)
 

@@ -36,6 +36,8 @@ func TestIPAllowedBlockedCIDRsAndMappedV4(t *testing.T) {
 		{"fd12:3456:789a::1", false},
 		{"fe80::1", false},
 		{"ff02::1", false},
+		{"100::1", false},
+		{"3fff::1", false},
 	}
 	for _, tc := range cases {
 		addr := netip.MustParseAddr(tc.ip)

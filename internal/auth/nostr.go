@@ -109,6 +109,17 @@ func VerifyNIP98StepUpEvent(
 	now time.Time,
 	replay *ReplayCache,
 ) (pubkey string, challenge string, err error) {
+	return VerifyNIP98StepUpEventAnyURL(ev, []string{expectedURL}, expectedMethod, bodyBytes, now, replay)
+}
+
+func VerifyNIP98StepUpEventAnyURL(
+	ev *nostr.Event,
+	expectedURLs []string,
+	expectedMethod string,
+	bodyBytes []byte,
+	now time.Time,
+	replay *ReplayCache,
+) (pubkey string, challenge string, err error) {
 	if ev == nil {
 		return "", "", fmt.Errorf("%w: missing nip-98 event", ErrUnauthorized)
 	}
@@ -150,7 +161,7 @@ func VerifyNIP98StepUpEvent(
 			challengeTag = tag[1]
 		}
 	}
-	if !urlsMatch(uTag, expectedURL) {
+	if !urlsMatchAny(uTag, expectedURLs) {
 		return "", "", fmt.Errorf("%w: nip-98 u tag mismatch", ErrUnauthorized)
 	}
 	if !strings.EqualFold(methodTag, expectedMethod) {
@@ -177,6 +188,20 @@ func VerifyNIP98StepUpEvent(
 func VerifyNIP98Event(
 	ev *nostr.Event,
 	expectedURL string,
+	expectedMethod string,
+	bodyBytes []byte,
+	expectedChallenge string,
+	now time.Time,
+	replay *ReplayCache,
+) (string, error) {
+	return VerifyNIP98EventAnyURL(ev, []string{expectedURL}, expectedMethod, bodyBytes, expectedChallenge, now, replay)
+}
+
+// VerifyNIP98EventAnyURL validates a NIP-98 (kind 27235) HTTP auth event locally
+// against any configured server URL (PublicURL or AlsoURLs), with zero relay connections.
+func VerifyNIP98EventAnyURL(
+	ev *nostr.Event,
+	expectedURLs []string,
 	expectedMethod string,
 	bodyBytes []byte,
 	expectedChallenge string,
@@ -228,8 +253,8 @@ func VerifyNIP98Event(
 		}
 	}
 
-	if !urlsMatch(uTag, expectedURL) {
-		return "", fmt.Errorf("%w: nip-98 u tag %q does not match %q", ErrUnauthorized, uTag, expectedURL)
+	if !urlsMatchAny(uTag, expectedURLs) {
+		return "", fmt.Errorf("%w: nip-98 u tag mismatch", ErrUnauthorized)
 	}
 	if !strings.EqualFold(methodTag, expectedMethod) {
 		return "", fmt.Errorf("%w: nip-98 method tag %q does not match %q", ErrUnauthorized, methodTag, expectedMethod)
@@ -257,6 +282,15 @@ func VerifyNIP98Event(
 	}
 
 	return pubkey, nil
+}
+
+func urlsMatchAny(signedURL string, expectedURLs []string) bool {
+	for _, eu := range expectedURLs {
+		if urlsMatch(signedURL, eu) {
+			return true
+		}
+	}
+	return false
 }
 
 func urlsMatch(signedURL, expectedURL string) bool {
