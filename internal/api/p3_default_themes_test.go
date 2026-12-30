@@ -1,6 +1,11 @@
 package api
 
 import (
+	"archive/zip"
+	"bytes"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -116,6 +121,59 @@ func TestDefaultBuiltinThemesServedAndSelectable(t *testing.T) {
 		sm := invP3JSON(t, tag, "admin "+id, e.get(e.r.tok, "/api/v1/archives/family/theme"))
 		if sm["id"] != id || sm["source"] != "builtin" || sm["url"] != wantURL {
 			t.Errorf("admin effective %s = %v, want builtin at %s", id, sm, wantURL)
+		}
+	}
+}
+
+func TestAllRepoThemesZipValidates(t *testing.T) {
+	wantThemes := []string{"chamber", "chronicle", "darkroom", "festival", "heirloom", "nightglass"}
+	themesRoot := filepath.Join("..", "..", "themes")
+	for _, id := range wantThemes {
+		themeDir := filepath.Join(themesRoot, id)
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		fileCount := 0
+		err := filepath.WalkDir(themeDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(themeDir, path)
+			if err != nil {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			w, err := zw.Create(filepath.ToSlash(rel))
+			if err != nil {
+				return err
+			}
+			if _, err := w.Write(data); err != nil {
+				return err
+			}
+			fileCount++
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("zip theme %s: %v", id, err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("close zip %s: %v", id, err)
+		}
+		if fileCount == 0 {
+			t.Fatalf("theme %s had no files", id)
+		}
+		pkg, err := validateThemeZipPackage(id, buf.Bytes())
+		if err != nil {
+			t.Errorf("validateThemeZipPackage(%q): %v", id, err)
+			continue
+		}
+		if pkg.manifest.ID != id || pkg.manifest.API != 1 || pkg.manifest.Name == "" || pkg.manifest.Version == "" {
+			t.Errorf("theme %s invalid manifest: %+v", id, pkg.manifest)
 		}
 	}
 }

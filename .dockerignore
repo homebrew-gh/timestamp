@@ -1,0 +1,12 @@
+.git
+.local
+data
+dist
+Mockup
+*_REVIEW.md
+*_PROPOSALS.md
+*.db
+*.db-wal
+*.db-shm
+*.zip
+.DS_Store

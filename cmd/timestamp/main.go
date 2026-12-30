@@ -28,7 +28,33 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const version = "0.1.0-dev"
+var version = "0.1.0-dev"
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+type serveEnvDefaults struct {
+	DataDir        string
+	ListenAddr     string
+	PublicURL      string
+	TrustProxy     bool
+	TrustedProxies string
+}
+
+func serveDefaultsFromEnv() serveEnvDefaults {
+	def := config.Default()
+	return serveEnvDefaults{
+		DataDir:        envOr("TIMESTAMP_DATA_DIR", def.DataDir),
+		ListenAddr:     envOr("TIMESTAMP_LISTEN", def.ListenAddr),
+		PublicURL:      envOr("TIMESTAMP_PUBLIC_URL", def.PublicURL),
+		TrustProxy:     strings.EqualFold(strings.TrimSpace(os.Getenv("TIMESTAMP_TRUST_PROXY")), "true"),
+		TrustedProxies: envOr("TIMESTAMP_TRUSTED_PROXIES", "127.0.0.1/32,::1/128"),
+	}
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -116,11 +142,12 @@ func runServe(args []string) int {
 		"embed-margin":           true,
 	})
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
-	listen := fs.String("listen", config.Default().ListenAddr, "HTTP listen address")
-	publicURL := fs.String("public-url", config.Default().PublicURL, "canonical public base URL for NIP-98 verification and cookies")
-	trustProxy := fs.Bool("trust-proxy", false, "trust X-Forwarded-For and X-Forwarded-Proto from --trusted-proxies")
-	trustedProxiesCSV := fs.String("trusted-proxies", "127.0.0.1/32,::1/128", "comma-separated proxy IPs/CIDRs trusted when --trust-proxy is enabled")
+	envDef := serveDefaultsFromEnv()
+	dataDir := fs.String("data", envDef.DataDir, "path to TimeStamp data directory (env: TIMESTAMP_DATA_DIR)")
+	listen := fs.String("listen", envDef.ListenAddr, "HTTP listen address (env: TIMESTAMP_LISTEN)")
+	publicURL := fs.String("public-url", envDef.PublicURL, "canonical public base URL for NIP-98 verification and cookies (env: TIMESTAMP_PUBLIC_URL)")
+	trustProxy := fs.Bool("trust-proxy", envDef.TrustProxy, "trust X-Forwarded-For and X-Forwarded-Proto from --trusted-proxies (env: TIMESTAMP_TRUST_PROXY)")
+	trustedProxiesCSV := fs.String("trusted-proxies", envDef.TrustedProxies, "comma-separated proxy IPs/CIDRs trusted when --trust-proxy is enabled (env: TIMESTAMP_TRUSTED_PROXIES)")
 	transcribeURL := fs.String("transcribe-url", os.Getenv("TRANSCRIBE_URL"), "OpenAI-compatible transcription URL")
 	defaultTxModel := strings.TrimSpace(os.Getenv("TRANSCRIBE_MODEL"))
 	if defaultTxModel == "" {
@@ -328,7 +355,7 @@ func runBootstrap(args []string) int {
 		"password": true, "npub": true, "archive": true,
 	})
 	fs := flag.NewFlagSet("bootstrap", flag.ExitOnError)
-	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
+	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
 	username := fs.String("username", "", "admin username")
 	display := fs.String("display-name", "", "admin display name")
 	email := fs.String("email", "", "admin email")
@@ -447,7 +474,7 @@ func runBootstrap(args []string) int {
 func runCheck(args []string) int {
 	reordered := reorderFlagsFirst(args, map[string]bool{"data": true})
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
-	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
+	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
 	_ = fs.Parse(reordered)
 
 	absData, err := config.ResolveDataDir(*dataDir)
@@ -490,7 +517,7 @@ func runCheck(args []string) int {
 func runReindex(args []string) int {
 	reordered := reorderFlagsFirst(args, map[string]bool{"data": true})
 	fs := flag.NewFlagSet("reindex", flag.ExitOnError)
-	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
+	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
 	_ = fs.Parse(reordered)
 
 	absData, err := config.ResolveDataDir(*dataDir)
@@ -549,7 +576,7 @@ func runReindex(args []string) int {
 func runBackup(args []string) int {
 	reordered := reorderFlagsFirst(args, map[string]bool{"data": true})
 	fs := flag.NewFlagSet("backup", flag.ExitOnError)
-	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
+	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
 	_ = fs.Parse(reordered)
 
 	absData, err := config.ResolveDataDir(*dataDir)
@@ -632,7 +659,7 @@ func runReclaim(args []string) int {
 		"npub":     true,
 	})
 	fs := flag.NewFlagSet("reclaim", flag.ExitOnError)
-	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
+	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
 	username := fs.String("username", "", "username to reclaim")
 	password := fs.String("password", "", "new password for account")
 	passwordPrompt := fs.Bool("password-prompt", false, "read new password from stdin without echo")
@@ -711,7 +738,7 @@ func runReclaim(args []string) int {
 func runRestore(args []string) int {
 	reordered := reorderFlagsFirst(args, map[string]bool{"data": true})
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
-	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
+	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
 	_ = fs.Parse(reordered)
 
 	if fs.NArg() == 0 || strings.TrimSpace(fs.Arg(0)) == "" {
@@ -804,7 +831,7 @@ func runSecrets(args []string) int {
 
 	reordered := reorderFlagsFirst(rest, map[string]bool{"data": true})
 	fs := flag.NewFlagSet("secrets", flag.ExitOnError)
-	dataDir := fs.String("data", config.Default().DataDir, "path to TimeStamp data directory")
+	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
 	_ = fs.Parse(reordered)
 
 	if sub == "" && fs.NArg() > 0 {

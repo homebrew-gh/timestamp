@@ -38,6 +38,35 @@ go build -o timestamp ./cmd/timestamp
 
 By default the server listens on `http://127.0.0.1:8765`, with the fallback reader at `/read/`.
 
+### Docker / Self-Hosting
+
+```bash
+# First run: create the admin account and initial archive inside ./data
+docker compose run --rm timestamp bootstrap \
+  --username sam --display-name "Sam" --email you@example.com --password "change-me"
+
+# Start the server
+docker compose up -d
+```
+
+The container runs as a non-root user (`uid 1000`), includes `ffmpeg` and `tzdata`, stores everything in `/data`, and checks `GET /api/v1/health`.
+
+| Environment Variable | Default | Purpose |
+| --- | --- | --- |
+| `TIMESTAMP_DATA_DIR` | `./data` (`/data` in Docker) | Path to data directory |
+| `TIMESTAMP_LISTEN` | `127.0.0.1:8765` (`0.0.0.0:8765` in Docker) | HTTP listen address |
+| `TIMESTAMP_PUBLIC_URL` | `http://127.0.0.1:8765` | Canonical URL for NIP-98 & cookies |
+| `TIMESTAMP_TIMEZONE` | machine zone (else `UTC`) | Home IANA zone for local-day dating & world capture |
+| `TIMESTAMP_TRUST_PROXY` | `false` | Trust `X-Forwarded-*` from `TIMESTAMP_TRUSTED_PROXIES` |
+| `TIMESTAMP_TRUSTED_PROXIES` | `127.0.0.1/32,::1/128` | Comma-separated proxy IPs/CIDRs |
+
+### Prebuilt Releases & Extra Theme Packs
+
+Tagging `v*` triggers `.github/workflows/release.yml`, which publishes:
+- Static binaries for `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64` (+ `SHA256SUMS.txt`)
+- Multi-arch container image at `ghcr.io/homebrew-gh/timestamp`
+- Installable `.zip` theme bundles (`timestamp-theme-<id>-<version>.zip`) and `themes-manifest.json` (built locally via `./scripts/pack-themes.sh`)
+
 ### Theme Development
 
 ```bash

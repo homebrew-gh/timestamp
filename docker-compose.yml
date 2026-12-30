@@ -1,0 +1,29 @@
+services:
+  timestamp:
+    image: ghcr.io/homebrew-gh/timestamp:latest
+    # Uncomment to build locally instead of pulling from GHCR:
+    # build: .
+    container_name: timestamp
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./data:/data
+    environment:
+      # Home time zone (IANA name) used for entry default dates and world capture.
+      TIMESTAMP_TIMEZONE: "America/New_York"
+      # Canonical URL clients use to reach TimeStamp (update for HTTPS / Tailscale / reverse proxy).
+      TIMESTAMP_PUBLIC_URL: "http://127.0.0.1:8765"
+      # Set to "true" when running behind Caddy / Nginx / Traefik / Tailscale Serve.
+      TIMESTAMP_TRUST_PROXY: "false"
+      # TIMESTAMP_TRUSTED_PROXIES: "127.0.0.1/32,::1/128,172.16.0.0/12"
+      # Optional OpenTimestamps sealing:
+      # OTS_ENABLED: "true"
+      # Optional Whisper-compatible transcription sidecar:
+      # TRANSCRIBE_URL: "http://whisper:8000/v1/audio/transcriptions"
+      # TRANSCRIBE_MODEL: "whisper-1"
+      # TRANSCRIBE_LOCAL: "true"
+      # Optional OpenAI-compatible embeddings sidecar for search by meaning:
+      # EMBED_URL: "http://ollama:11434/v1/embeddings"
+      # EMBED_MODEL: "nomic-embed-text"
+      # OUTBOUND_ALLOWED_HOSTS: "ollama"
