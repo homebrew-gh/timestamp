@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -47,10 +48,14 @@ type serveEnvDefaults struct {
 	TrustedProxies string
 }
 
+func defaultDataDir() string {
+	return envOr("TIMESTAMP_DATA_DIR", envOr("TIMESTAMP_DATA", config.Default().DataDir))
+}
+
 func serveDefaultsFromEnv() serveEnvDefaults {
 	def := config.Default()
 	return serveEnvDefaults{
-		DataDir:        envOr("TIMESTAMP_DATA_DIR", envOr("TIMESTAMP_DATA", def.DataDir)),
+		DataDir:        defaultDataDir(),
 		ListenAddr:     envOr("TIMESTAMP_LISTEN", def.ListenAddr),
 		PublicURL:      envOr("TIMESTAMP_PUBLIC_URL", def.PublicURL),
 		AlsoURLs:       envOr("TIMESTAMP_ALSO_URLS", ""),
@@ -379,22 +384,51 @@ func runServe(args []string) int {
 func runBootstrap(args []string) int {
 	reordered := reorderFlagsFirst(args, map[string]bool{
 		"data": true, "username": true, "display-name": true, "email": true,
-		"password": true, "npub": true, "archive": true,
+		"password": true, "npub": true, "archive": true, "title": true,
 	})
 	fs := flag.NewFlagSet("bootstrap", flag.ExitOnError)
-	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
+	dataDir := fs.String("data", defaultDataDir(), "path to TimeStamp data directory")
 	username := fs.String("username", "", "admin username")
 	display := fs.String("display-name", "", "admin display name")
 	email := fs.String("email", "", "admin email")
 	password := fs.String("password", "", "admin password")
+	passwordStdin := fs.Bool("password-stdin", false, "read admin password from stdin")
 	npub := fs.String("npub", "", "admin Nostr npub or hex pubkey")
 	archSlug := fs.String("archive", "family", "initial archive slug to create (empty to skip)")
+	archTitle := fs.String("title", "", "initial archive display title (defaults to archive slug)")
 	_ = fs.Parse(reordered)
+
+	passwordFlagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "password" {
+			passwordFlagSet = true
+		}
+	})
+	if passwordFlagSet && *passwordStdin {
+		fmt.Fprintln(os.Stderr, "bootstrap error: cannot combine --password and --password-stdin")
+		return 1
+	}
+	if *passwordStdin {
+		pw, err := readPasswordFromStdin(os.Stdin)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read password: %v\n", err)
+			return 1
+		}
+		if pw == "" {
+			fmt.Fprintln(os.Stderr, "bootstrap error: password cannot be empty")
+			return 1
+		}
+		*password = pw
+	}
 
 	slug := strings.TrimSpace(*archSlug)
 	if slug != "" && (strings.ContainsAny(slug, `/\`) || slug == "." || slug == ".." || strings.Contains(slug, "..")) {
 		fmt.Fprintf(os.Stderr, "invalid archive slug %q\n", slug)
 		return 1
+	}
+	title := strings.TrimSpace(*archTitle)
+	if title == "" {
+		title = slug
 	}
 
 	absData, err := config.ResolveDataDir(*dataDir)
@@ -454,7 +488,7 @@ func runBootstrap(args []string) int {
 		createdDir, err := archive.InitArchive(cfg.DataDir, archive.ArchiveManifest{
 			ID:                  id.String(),
 			Slug:                slug,
-			Title:               slug,
+			Title:               title,
 			Kind:                "family",
 			WorldContextEnabled: true,
 			CreatedUTC:          nowStr,
@@ -472,7 +506,7 @@ func runBootstrap(args []string) int {
 		}
 		if _, err := tx.Exec(
 			`INSERT INTO archives (id, slug, title, kind, disk_dir, world_context_enabled, created_utc) VALUES (?, ?, ?, 'family', ?, 1, ?)`,
-			id.String(), slug, slug, filepath.ToSlash(filepath.Join("archives", slug)), nowStr,
+			id.String(), slug, title, filepath.ToSlash(filepath.Join("archives", slug)), nowStr,
 		); err != nil {
 			_ = tx.Rollback()
 			_ = os.RemoveAll(createdDir)
@@ -501,7 +535,7 @@ func runBootstrap(args []string) int {
 func runCheck(args []string) int {
 	reordered := reorderFlagsFirst(args, map[string]bool{"data": true})
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
-	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
+	dataDir := fs.String("data", defaultDataDir(), "path to TimeStamp data directory")
 	_ = fs.Parse(reordered)
 
 	absData, err := config.ResolveDataDir(*dataDir)
@@ -544,7 +578,7 @@ func runCheck(args []string) int {
 func runReindex(args []string) int {
 	reordered := reorderFlagsFirst(args, map[string]bool{"data": true})
 	fs := flag.NewFlagSet("reindex", flag.ExitOnError)
-	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
+	dataDir := fs.String("data", defaultDataDir(), "path to TimeStamp data directory")
 	_ = fs.Parse(reordered)
 
 	absData, err := config.ResolveDataDir(*dataDir)
@@ -603,7 +637,7 @@ func runReindex(args []string) int {
 func runBackup(args []string) int {
 	reordered := reorderFlagsFirst(args, map[string]bool{"data": true})
 	fs := flag.NewFlagSet("backup", flag.ExitOnError)
-	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
+	dataDir := fs.String("data", defaultDataDir(), "path to TimeStamp data directory")
 	_ = fs.Parse(reordered)
 
 	absData, err := config.ResolveDataDir(*dataDir)
@@ -659,6 +693,14 @@ func reorderFlagsFirst(args []string, valueFlags map[string]bool) []string {
 	return append(flagsOut, posOut...)
 }
 
+func readPasswordFromStdin(r io.Reader) (string, error) {
+	line, err := bufio.NewReader(r).ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
 func readPasswordNoEcho() (string, error) {
 	fd := int(os.Stdin.Fd())
 	if oldState, err := unix.IoctlGetTermios(fd, unix.TCGETS); err == nil {
@@ -671,11 +713,7 @@ func readPasswordNoEcho() (string, error) {
 			}()
 		}
 	}
-	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-	if err != nil && len(line) == 0 {
-		return "", err
-	}
-	return strings.TrimRight(line, "\r\n"), nil
+	return readPasswordFromStdin(os.Stdin)
 }
 
 func runReclaim(args []string) int {
@@ -686,10 +724,11 @@ func runReclaim(args []string) int {
 		"npub":     true,
 	})
 	fs := flag.NewFlagSet("reclaim", flag.ExitOnError)
-	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
+	dataDir := fs.String("data", defaultDataDir(), "path to TimeStamp data directory")
 	username := fs.String("username", "", "username to reclaim")
 	password := fs.String("password", "", "new password for account")
 	passwordPrompt := fs.Bool("password-prompt", false, "read new password from stdin without echo")
+	passwordStdin := fs.Bool("password-stdin", false, "read new password from stdin")
 	npub := fs.String("npub", "", "Nostr npub or hex pubkey to attach")
 	grantAdmin := fs.Bool("admin", false, "grant admin role to reclaimed user")
 	allowEnable := fs.Bool("enable", false, "re-enable a disabled account")
@@ -699,7 +738,7 @@ func runReclaim(args []string) int {
 		*username = fs.Arg(0)
 	}
 	if strings.TrimSpace(*username) == "" {
-		fmt.Fprintln(os.Stderr, "usage: timestamp reclaim <username> [--data ...] [--password-prompt | --password ...] [--npub ...] [--admin] [--enable]")
+		fmt.Fprintln(os.Stderr, "usage: timestamp reclaim <username> [--data ...] [--password-prompt | --password-stdin | --password ...] [--npub ...] [--admin] [--enable]")
 		return 2
 	}
 	passwordFlagSet := false
@@ -708,7 +747,22 @@ func runReclaim(args []string) int {
 			passwordFlagSet = true
 		}
 	})
-	if *passwordPrompt && *password == "" {
+	if *passwordStdin && (passwordFlagSet || *passwordPrompt) {
+		fmt.Fprintln(os.Stderr, "reclaim failed: cannot combine --password-stdin with --password or --password-prompt")
+		return 1
+	}
+	if *passwordStdin {
+		pw, err := readPasswordFromStdin(os.Stdin)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read password: %v\n", err)
+			return 1
+		}
+		if pw == "" {
+			fmt.Fprintln(os.Stderr, "reclaim failed: password cannot be empty")
+			return 1
+		}
+		*password = pw
+	} else if *passwordPrompt && *password == "" {
 		fmt.Fprint(os.Stderr, "New password: ")
 		pw, err := readPasswordNoEcho()
 		if err != nil {
@@ -717,7 +771,7 @@ func runReclaim(args []string) int {
 		}
 		*password = pw
 	}
-	if (passwordFlagSet || *passwordPrompt) && *password == "" {
+	if (passwordFlagSet || *passwordPrompt || *passwordStdin) && *password == "" {
 		fmt.Fprintln(os.Stderr, "reclaim failed: password cannot be empty")
 		return 1
 	}
@@ -765,7 +819,7 @@ func runReclaim(args []string) int {
 func runRestore(args []string) int {
 	reordered := reorderFlagsFirst(args, map[string]bool{"data": true})
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
-	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
+	dataDir := fs.String("data", defaultDataDir(), "path to TimeStamp data directory")
 	_ = fs.Parse(reordered)
 
 	if fs.NArg() == 0 || strings.TrimSpace(fs.Arg(0)) == "" {
@@ -858,7 +912,7 @@ func runSecrets(args []string) int {
 
 	reordered := reorderFlagsFirst(rest, map[string]bool{"data": true})
 	fs := flag.NewFlagSet("secrets", flag.ExitOnError)
-	dataDir := fs.String("data", envOr("TIMESTAMP_DATA_DIR", config.Default().DataDir), "path to TimeStamp data directory")
+	dataDir := fs.String("data", defaultDataDir(), "path to TimeStamp data directory")
 	_ = fs.Parse(reordered)
 
 	if sub == "" && fs.NArg() > 0 {

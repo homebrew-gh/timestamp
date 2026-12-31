@@ -21,6 +21,19 @@ See [`ROADMAP.md`](ROADMAP.md) for current details and open decisions.
 
 ## Quick Start
 
+### StartOS (Start9)
+
+TimeStamp packages for StartOS 0.4.x live under [`packages/start9/`](packages/start9/).
+
+1. Sideload `timestamp_x86_64.s9pk` (or `timestamp_aarch64.s9pk` on arm64/Pi) from a GitHub release, or build locally:
+   ```bash
+   cd packages/start9 && npm ci && make x86-import && scripts/test-image.sh
+   ```
+2. Before starting the service, run **Create First Account** to create your admin user and initial archive (the generated password is shown once).
+3. Start TimeStamp and open the **Web UI**. Use **Choose Link Address** to pick the canonical URL for links and **Configure TimeStamp** for time zone, OpenTimestamps, or Whisper/embeddings endpoints.
+
+See [`packages/start9/README.md`](packages/start9/README.md) for prerequisites and local build details.
+
 ### Requirements
 
 - **Go** (version listed in [`go.mod`](go.mod))
@@ -63,10 +76,13 @@ The container runs as a non-root user (`uid 1000`), includes `ffmpeg` and `tzdat
 
 ### Prebuilt Releases & Extra Theme Packs
 
-Run **Actions → Release → Run workflow** on `main` (matching CypherLog and FiatLife). It validates tests, creates the `v<version>` tag, and publishes:
-- Static binaries for `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64` (+ `SHA256SUMS`)
-- Multi-arch container image at `ghcr.io/homebrew-gh/timestamp`
+Run **Actions → Release → Run workflow** on `main` (matching CypherLog and FiatLife). It raises/checks the version, verifies Go + StartOS tests, creates the `v<version>` tag, and publishes:
+- StartOS 0.4.x packages: `timestamp_x86_64.s9pk` and `timestamp_aarch64.s9pk` (signed with the `TIMESTAMP_STARTOS_DEV_KEY` repository secret)
 - Installable `.zip` theme bundles (`timestamp-theme-<id>-<version>.zip`) and `themes-manifest.json` (built locally via `./scripts/pack-themes.sh`)
+- Optional (`publish_standalone`): static binaries for `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64`, plus multi-arch container image at `ghcr.io/homebrew-gh/timestamp`
+- Checksums in `SHA256SUMS`
+
+> **Required secret for releases:** add `TIMESTAMP_STARTOS_DEV_KEY` under **Settings → Secrets and variables → Actions** with the full PEM contents of your StartOS developer key (`~/.startos/developer.key.pem`).
 
 ### Theme Development
 

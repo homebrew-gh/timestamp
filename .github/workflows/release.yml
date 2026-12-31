@@ -1,11 +1,18 @@
-# Build a TimeStamp release and publish it on GitHub: static server binaries,
-# the multi-arch container image on GHCR, and installable .zip theme packs.
+# Build a TimeStamp release and publish it on GitHub: StartOS 0.4.x packages for x86_64 and
+# aarch64, extra downloadable .zip theme packs, and (optionally) standalone GHCR Docker image
+# and cross-platform server binaries.
 #
 # Matches the CypherLog and FiatLife release workflow pattern:
 # run it from the Actions tab (Release > Run workflow, on main).
 #
-# Future signing secret slots (once packages/start9/ and Android are added):
-#   TIMESTAMP_STARTOS_DEV_KEY          StartOS developer key (~/.startos/developer.key.pem)
+# Required repository secrets (Settings > Secrets and variables > Actions):
+#   TIMESTAMP_STARTOS_DEV_KEY          StartOS developer key (~/.startos/developer.key.pem) the
+#                                      installed package was signed with; StartOS only installs an
+#                                      update signed by the same key
+# Optional repository variable:
+#   START_CLI_VERSION                  a start-cli release tag to install (default: newest)
+#
+# Future Android signing secret slots:
 #   TIMESTAMP_RELEASE_KEYSTORE_BASE64  Android release keystore (.jks), base64-encoded
 #   TIMESTAMP_RELEASE_STORE_PASSWORD   keystore password
 #   TIMESTAMP_RELEASE_KEY_ALIAS        key alias
@@ -16,10 +23,11 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version to release without leading v (e.g. 0.1.0-alpha.1)"
-        required: true
-        type: string
+      raise:
+        description: "Which part of the version to raise (an unreleased version on main is kept as it is)"
+        type: choice
+        options: [patch, minor, major]
+        default: patch
       notes:
         description: "Release notes (leave blank to auto-generate from commits/PRs)"
         required: false
@@ -28,19 +36,24 @@ on:
         description: "Mark as a pre-release"
         type: boolean
         default: false
+      publish_standalone:
+        description: "Also publish standalone GHCR Docker image and cross-platform binaries"
+        type: boolean
+        default: false
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   version:
-    name: Check version and tag
+    name: Raise and check the version
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
@@ -51,31 +64,29 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Validate version
+      - name: Raise and check the version
         id: v
         env:
-          VERSION_INPUT: ${{ inputs.version }}
+          RAISE: ${{ inputs.raise }}
+          NOTES: ${{ inputs.notes }}
         run: |
           if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
             echo "::error::Releases are built from main. Pick main under Run workflow."
             exit 1
           fi
-          v="${VERSION_INPUT#v}"
-          if [[ ! "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid version '$VERSION_INPUT' (expected semver like 0.1.0 or 0.1.0-alpha.1)."
-            exit 1
+          node scripts/raise-version.mjs "$RAISE"
+          scripts/release-version.sh > "$RUNNER_TEMP/version"
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -qam "Release $(sed -n 's/^version=//p' "$RUNNER_TEMP/version")"
+            git push origin HEAD:main
           fi
-          tag="v$v"
-          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-            echo "::error::Tag $tag already exists. Pick a newer version."
-            exit 1
-          fi
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/version" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   verify:
-    name: Verify tests
+    name: Verify tests and theme packs
     needs: version
     runs-on: ubuntu-latest
     steps:
@@ -90,6 +101,10 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Check gofmt
         run: |
           out="$(gofmt -l internal/ cmd/ themes/)"
@@ -102,12 +117,129 @@ jobs:
       - name: Run go vet
         run: go vet -tags drills ./...
 
-      - name: Run test suite
+      - name: Run Go test suite
         run: go test -count=1 ./...
 
-  binaries:
-    name: Binaries & theme packs
+      - name: Check and test StartOS package
+        working-directory: packages/start9
+        run: |
+          npm ci
+          npm run check
+          npm test
+
+      - name: Pack theme zip bundles
+        run: ./scripts/pack-themes.sh out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: themes
+          path: out/
+          if-no-files-found: error
+          retention-days: 3
+
+  startos:
+    name: StartOS package (${{ matrix.arch }})
     needs: [version, verify]
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            make: x86-import
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            make: arm-import
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+
+      - name: Check signing secret
+        env:
+          DEV_KEY: ${{ secrets.TIMESTAMP_STARTOS_DEV_KEY }}
+        run: |
+          if ! grep -q "BEGIN" <<< "$DEV_KEY"; then
+            echo "::error::Missing or malformed secret TIMESTAMP_STARTOS_DEV_KEY. Paste the whole PEM file, including the BEGIN and END lines."
+            exit 1
+          fi
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq squashfs-tools squashfs-tools-ng jq > /dev/null
+
+      - name: Install start-cli
+        env:
+          GH_TOKEN: ${{ github.token }}
+          START_CLI_VERSION: ${{ vars.START_CLI_VERSION }}
+        run: |
+          asset="start-cli_$(uname -m)-linux"
+          api="https://api.github.com/repos/Start9Labs/start-technologies/releases"
+          if [[ -n "$START_CLI_VERSION" ]]; then
+            url="$(curl -fsS -H "Authorization: token $GH_TOKEN" "$api/tags/$START_CLI_VERSION" | jq -r --arg a "$asset" '[.assets[] | select(.name==$a)] | first | .browser_download_url')"
+          else
+            url="$(curl -fsS -H "Authorization: token $GH_TOKEN" "$api" | jq -r --arg a "$asset" '[.[].assets[] | select(.name==$a)] | first | .browser_download_url')"
+          fi
+          if [[ -z "$url" || "$url" == "null" ]]; then
+            echo "::error::Could not find $asset in Start9Labs/start-technologies releases."
+            exit 1
+          fi
+          curl -fsSL "$url" -o "$RUNNER_TEMP/start-cli"
+          sudo install -m 755 "$RUNNER_TEMP/start-cli" /usr/local/bin/start-cli
+          start-cli --version
+
+      - name: Install signing key
+        env:
+          DEV_KEY: ${{ secrets.TIMESTAMP_STARTOS_DEV_KEY }}
+        run: |
+          umask 077
+          mkdir -p ~/.startos packages/start9/.startos
+          # Older start-cli reads developer.key.pem, newer reads id.key.pem plus a workspace key.
+          printf '%s\n' "$DEV_KEY" > ~/.startos/developer.key.pem
+          cp ~/.startos/developer.key.pem ~/.startos/id.key.pem
+          cp ~/.startos/developer.key.pem packages/start9/.startos/build.key.pem
+
+      - name: Build, test, and pack
+        working-directory: packages/start9
+        env:
+          MAKE_TARGET: ${{ matrix.make }}
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.version.outputs.tag }}
+        run: |
+          npm ci
+          npm run check
+          npm test
+          make "$MAKE_TARGET"
+          scripts/test-image.sh
+          start-cli s9pk inspect "timestamp_$ARCH.s9pk" manifest | jq -r '"\(.id) \(.version)"'
+          mkdir -p ../../out
+          cp "timestamp_$ARCH.s9pk" ../../out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: startos-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Remove signing key
+        if: always()
+        run: rm -f ~/.startos/developer.key.pem ~/.startos/id.key.pem packages/start9/.startos/build.key.pem
+
+  binaries:
+    name: Cross-platform binaries
+    needs: [version, verify]
+    if: inputs.publish_standalone
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -135,19 +267,21 @@ jobs:
             tar -C "$(dirname "$bin")" -czf "out/timestamp_${VERSION}_${GOOS}_${GOARCH}.tar.gz" timestamp
           done
 
-      - name: Pack theme zip bundles
-        run: ./scripts/pack-themes.sh out
-
       - uses: actions/upload-artifact@v4
         with:
-          name: release-assets
+          name: binaries
           path: out/
+          if-no-files-found: error
           retention-days: 3
 
   docker:
     name: Multi-arch container image
     needs: [version, verify]
+    if: inputs.publish_standalone
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -185,8 +319,11 @@ jobs:
 
   publish:
     name: Publish
-    needs: [version, binaries, docker]
+    needs: [version, verify, startos, binaries, docker]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.startos.result == 'success' && (needs.binaries.result == 'success' || (needs.binaries.result == 'skipped' && !inputs.publish_standalone)) && (needs.docker.result == 'success' || (needs.docker.result == 'skipped' && !inputs.publish_standalone)) }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -194,8 +331,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: release-assets
           path: assets
+          merge-multiple: true
 
       - name: Create GitHub release
         env:
@@ -205,17 +342,22 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
           NOTES_INPUT: ${{ inputs.notes }}
           PRERELEASE: ${{ inputs.prerelease }}
+          PUBLISH_STANDALONE: ${{ inputs.publish_standalone }}
           REPO: ${{ github.repository }}
         run: |
           cd assets
           sha256sum * > SHA256SUMS
           {
             if [[ -n "$NOTES_INPUT" ]]; then printf '%s\n\n' "$NOTES_INPUT"; fi
-            echo "**Docker:** \`docker pull ghcr.io/${REPO}:${TAG}\` (multi-arch \`linux/amd64\`, \`linux/arm64\`)."
+            echo "**StartOS:** sideload \`timestamp_x86_64.s9pk\` (most boxes) or \`timestamp_aarch64.s9pk\` (arm boxes such as a Raspberry Pi). Run **Create First Account** before starting the service."
             echo
-            echo "**Binaries:** \`timestamp_${TAG}_<os>_<arch>.tar.gz\` for Linux and macOS (built-in themes: \`plain\`, \`wall\`, \`nightglass\`, \`festival\`, \`chamber\`, \`heirloom\`)."
-            echo
-            echo "**Extra themes:** upload \`timestamp-theme-chronicle-*.zip\` or \`timestamp-theme-darkroom-*.zip\` in **Themes**. All theme bundles and \`themes-manifest.json\` are attached."
+            echo "**Extra themes:** built-in themes (\`plain\`, \`wall\`, \`nightglass\`, \`festival\`, \`chamber\`, \`heirloom\`) are included. Upload \`timestamp-theme-chronicle-*.zip\` or \`timestamp-theme-darkroom-*.zip\` in **Themes**. All theme bundles and \`themes-manifest.json\` are attached."
+            if [[ "$PUBLISH_STANDALONE" == "true" ]]; then
+              echo
+              echo "**Docker:** \`docker pull ghcr.io/${REPO}:${TAG}\` (multi-arch \`linux/amd64\`, \`linux/arm64\`)."
+              echo
+              echo "**Binaries:** \`timestamp_${TAG}_<os>_<arch>.tar.gz\` for Linux and macOS."
+            fi
             echo
             echo "Checksums are in \`SHA256SUMS\`."
           } > "$RUNNER_TEMP/notes.md"

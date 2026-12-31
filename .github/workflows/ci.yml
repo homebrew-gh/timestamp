@@ -51,3 +51,20 @@ jobs:
           load: false
           build-args: |
             VERSION=ci-check
+
+  startos-check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/start9
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run build

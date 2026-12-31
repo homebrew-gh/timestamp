@@ -1,0 +1,12 @@
+# Context is packages/start9/.pack after scripts/build-artifacts.sh.
+FROM alpine:3.21
+RUN apk add --no-cache ffmpeg ca-certificates tzdata
+COPY timestamp /usr/local/bin/timestamp
+COPY entrypoint.sh /usr/local/bin/timestamp-run
+RUN chmod 755 /usr/local/bin/timestamp /usr/local/bin/timestamp-run
+ENV TIMESTAMP_DATA_DIR=/data/server \
+    TIMESTAMP_DATA=/data/server \
+    TIMESTAMP_LISTEN=0.0.0.0:8765
+EXPOSE 8765
+ENTRYPOINT ["/usr/local/bin/timestamp-run"]
+CMD ["serve"]

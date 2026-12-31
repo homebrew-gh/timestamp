@@ -18,3 +18,11 @@ Thumbs.db
 
 # Local model servers and models for trying search by meaning (not committed)
 /.local/
+
+# StartOS package build outputs & secrets
+packages/start9/node_modules/
+packages/start9/.pack/
+packages/start9/.startos/
+packages/start9/javascript/
+packages/start9/*.s9pk
+packages/start9/startos/manifest/index.ts.bak-local
